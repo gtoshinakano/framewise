@@ -3,6 +3,7 @@
 import type { DialogTab, RunSection } from './cutRoute'
 
 export type StageKey = 'prepare' | 'prepare_cuts' | 'evaluate'
+export type CutRange = { from_cut?: number; to_cut?: number }
 export type StepState = 'will_run' | 'done' | 'off' | 'skipped' | 'pending' | 'starting' | 'running' | 'failed' | 'cancelled'
 export type CutRef = { cut: number; cut_id: string }
 export type HeldCut = CutRef & { step: string; reasons: string[] }
@@ -13,14 +14,14 @@ export type PlanStep = {
   errors?: (CutRef & { error: string })[]; start_error?: string
 }
 export type Preview = {
-  stage: StageKey; available: boolean; reason: string; steps: PlanStep[]
+  stage: StageKey; available: boolean; reason: string; options: CutRange; steps: PlanStep[]
   prepared: { id: string; started_at: string; finished_at: string | null } | null
   cuts?: number; held?: HeldCut[]
 }
 export type InboxCount = Record<string, { human: number; claude: number }>
 export type BatchRun = {
   id: string; episode_id: string; stage: StageKey; status: 'running' | 'finished' | 'failed' | 'cancelled'
-  options: Record<string, unknown>; steps: PlanStep[]; summary: { inbox?: InboxCount; failures?: number; held?: HeldCut[] }
+  options: CutRange; steps: PlanStep[]; summary: { inbox?: InboxCount; failures?: number; held?: HeldCut[] }
   error: string | null; created_at: string; updated_at: string; finished_at: string | null
 }
 
@@ -32,6 +33,41 @@ export const STAGE_INTRO: Record<StageKey, string> = {
   evaluate: 'Visual analysis, performance beats and the consistency review, only for cuts that are missing them or are out of date. Cuts already evaluated and current are left alone.',
 }
 export const STATUS_LABEL: Record<BatchRun['status'], string> = { running: 'Running', finished: 'Finished', failed: 'Failed', cancelled: 'Cancelled' }
+
+export function parseCutRange(input: string, lastCut: number): { range: CutRange; error?: never } | { range?: never; error: string } {
+  const value = input.trim()
+  if (!value) return { range: {} }
+  const single = /^\d+$/.test(value)
+  const span = /^(\d*)\s*[-–]\s*(\d*)$/.exec(value)
+  if (!single && !span?.[1] && !span?.[2]) return { error: 'Enter a cut number or a range like 12–24.' }
+  const first = single ? Number(value) : span?.[1] ? Number(span[1]) : undefined
+  const last = single ? first : span?.[2] ? Number(span[2]) : undefined
+  if (!lastCut) return { error: 'This episode has no cuts yet.' }
+  if ([first, last].some(number => number !== undefined && (number < 1 || number > lastCut))) {
+    return { error: `Enter cut numbers from 1 to ${lastCut}.` }
+  }
+  if (first !== undefined && last !== undefined && first > last) return { error: 'The last cut must come after or match the first.' }
+  return { range: { ...(first !== undefined ? { from_cut: first } : {}), ...(last !== undefined ? { to_cut: last } : {}) } }
+}
+
+export function cutRangeInput({ from_cut, to_cut }: CutRange): string {
+  return from_cut === to_cut ? String(from_cut ?? '') : `${from_cut ?? ''}–${to_cut ?? ''}`
+}
+
+export function cutRangeLabel({ from_cut, to_cut }: CutRange): string {
+  if (from_cut === to_cut) return from_cut === undefined ? 'All cuts' : `Cut ${from_cut}`
+  return to_cut === undefined ? `Cuts ${from_cut} onward` : `Cuts ${from_cut ?? 1}–${to_cut}`
+}
+
+export function previewQuery(stage: StageKey, range: CutRange = {}, subtitles = ''): string {
+  const params = new URLSearchParams({ stage })
+  if (stage === 'prepare' && subtitles) params.set('subtitles', subtitles)
+  if (stage === 'evaluate') {
+    if (range.from_cut !== undefined) params.set('from_cut', String(range.from_cut))
+    if (range.to_cut !== undefined) params.set('to_cut', String(range.to_cut))
+  }
+  return params.toString()
+}
 
 /** How the dialog marks a step: done, running, waiting, left out or failed. */
 export function stepTone(state: StepState): 'done' | 'active' | 'waiting' | 'quiet' | 'failed' {
@@ -107,8 +143,10 @@ export function startButton(stage: StageKey, preview: Preview | null): { label: 
   if (!preview.available) return { label: `Run ${STAGE_LABEL[stage]}`, disabled: true, why: preview.reason }
   if (stage === 'evaluate') {
     const cuts = preview.cuts ?? 0
-    return cuts ? { label: `Evaluate ${plural(cuts, 'cut')}`, disabled: false, why: '' }
-      : { label: 'Evaluate', disabled: true, why: (preview.held?.length ? 'Every cut that needs it waits for you' : 'Every cut is evaluated and current') }
+    if (cuts) return { label: `Evaluate ${plural(cuts, 'cut')}`, disabled: false, why: '' }
+    const scoped = preview.options?.from_cut !== undefined || preview.options?.to_cut !== undefined
+    return { label: 'Evaluate', disabled: true, why: preview.held?.length ? 'Every cut that needs it waits for you'
+      : scoped ? 'No cuts in this range need evaluation' : 'Every cut is evaluated and current' }
   }
   const work = preview.steps.filter(step => step.state === 'will_run')
   if (!work.length) return { label: `Run ${STAGE_LABEL[stage]}`, disabled: stage !== 'prepare', why: stage === 'prepare' ? '' : 'No cut changed since Prepare' }

@@ -242,6 +242,46 @@ class BatchRunsTest(unittest.TestCase):
         self.assertEqual(self.states(run_id)['consistency'], 'skipped')
         self.assertEqual([item['cut'] for item in run['summary']['held']], [2])        # what still waits for the person
 
+    def test_evaluate_keeps_its_range_through_preview_queue_and_summary(self):
+        self.prepared()
+        options = {'from_cut': 3, 'to_cut': 3}
+        body = {'stage': 'evaluate', **options}
+        preview = self.client.get('/api/episodes/e/batch-runs/preview', params=body).json()
+        self.assertEqual(preview['options'], options)
+        self.assertEqual(preview['cuts'], 1)
+        self.assertEqual(preview['held'], [])  # c2 waits outside the range
+        with mock.patch.object(batch_runs, 'advance'):
+            response = self.client.post('/api/episodes/e/batch-runs', json=body)
+        self.assertEqual(response.status_code, 200, response.text)
+        run_id = response.json()['id']
+
+        batch_runs.advance(run_id)
+        self.assertEqual(self.states(run_id)['visual'], 'running')
+        analyze = self.jobs('analyze')
+        self.assertEqual(len(analyze), 1)
+        self.assertEqual([item['cut_id'] for item in json.loads(analyze[0]['payload_json'])['cuts']], ['c3'])
+        self.finish('keyframes')
+        self.finish('analyze')
+        with db.connect() as conn:
+            conn.execute("UPDATE analysis_results SET stale_reason=NULL WHERE id='f3'")
+
+        batch_runs.advance(run_id)
+        self.assertEqual(self.states(run_id)['beats'], 'running')
+        self.assertEqual([json.loads(job['payload_json'])['cut_id'] for job in self.jobs('performance_beats')], ['c3'])  # c4 also needs beats
+        self.finish('performance_beats')
+        with db.connect() as conn:
+            result(conn, 'b3', 'c3', 'performance_beats', {'based_on': {'keyframe_analysis': 'k3'}})
+
+        batch_runs.advance(run_id)
+        self.assertEqual(self.states(run_id)['consistency'], 'running')
+        self.assertEqual([json.loads(job['payload_json'])['cut_id'] for job in self.jobs('consistency_summary')], ['c3'])
+        self.finish('consistency_summary')
+        batch_runs.advance(run_id)
+        run = self.view(run_id)
+        self.assertEqual(run['status'], 'finished')
+        self.assertEqual(run['options'], options)
+        self.assertEqual(run['summary']['held'], [])
+
     def test_evaluate_and_prepare_cuts_need_prepare(self):
         for stage in ('evaluate', 'prepare_cuts'):
             with mock.patch.object(batch_runs, 'advance'):

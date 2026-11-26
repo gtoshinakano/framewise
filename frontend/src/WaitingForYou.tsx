@@ -5,21 +5,21 @@ import type { DialogTab, RunSection } from './cutRoute'
 import { useEpisodeEvents } from './episodeEvents'
 import { usePref } from './layoutPrefs'
 import { CutChip } from './RunMultipleDialog'
-import { clampFloat, groupHeld, plural, type FloatPlace, type Preview } from './runMultipleView'
+import { clampFloat, cutRangeLabel, groupHeld, plural, previewQuery, type CutRange, type FloatPlace, type Preview } from './runMultipleView'
 
 const WIDTH = 300
 const NUDGE = 16
 
 /** The Evaluate preview's held cuts, read again when the person settles something (and, slower, when jobs move on). */
-function useEvaluatePreview(episodeId: string) {
+function useEvaluatePreview(episodeId: string, query: string) {
   const [preview, setPreview] = useState<Preview | null>(null)
   const [error, setError] = useState('')
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const load = useCallback(() => {
-    api<Preview>(`/episodes/${episodeId}/batch-runs/preview?stage=evaluate`)
+    api<Preview>(`/episodes/${episodeId}/batch-runs/preview?${query}`)
       .then(value => { setPreview(value); setError('') })
       .catch(err => setError((err as Error).message))
-  }, [episodeId])
+  }, [episodeId, query])
   useEffect(() => { setPreview(null); load() }, [load])
   useEffect(() => () => { if (timer.current) clearTimeout(timer.current) }, [])
   useEpisodeEvents(change => {
@@ -34,13 +34,14 @@ function useEvaluatePreview(episodeId: string) {
  * floats above the editor and the Analysis dialog, can be dragged by its header, collapsed to that header, and remembers
  * where it was. A cut number opens the cut where its hold is settled; the list reads itself again as holds are settled.
  */
-export function WaitingForYou({ episodeId, currentCutId, onOpenCut, onClose }: {
+export function WaitingForYou({ episodeId, range, currentCutId, onOpenCut, onClose }: {
   episodeId: string
+  range?: CutRange
   currentCutId: string | null
   onOpenCut: (cutId: string, tab: DialogTab, section?: RunSection) => void
   onClose: () => void
 }) {
-  const { preview, error } = useEvaluatePreview(episodeId)
+  const { preview, error } = useEvaluatePreview(episodeId, previewQuery('evaluate', range))
   const [collapsed, setCollapsed] = usePref('waitingForYou.collapsed', false)
   const [stored, setStored] = usePref<FloatPlace | null>('waitingForYou.place', null)
   const [dragged, setDragged] = useState<FloatPlace | null>(null)
@@ -118,11 +119,12 @@ export function WaitingForYou({ episodeId, currentCutId, onOpenCut, onClose }: {
         className="rounded p-1 text-[#aeb5c1] hover:bg-[#303746] hover:text-white"><X size={14} /></button>
     </header>
     {!collapsed && <div className="scrollbar min-h-0 flex-1 overflow-y-auto px-3 py-2">
+      {range && <p className="mb-1 font-semibold">{cutRangeLabel(range)}</p>}
       {error ? <p role="alert" className="text-[#ff9fa7]">{error}</p>
         : !preview ? <p className="muted">Loading…</p>
           : <>
             {!preview.available && preview.reason && <p className="muted mb-2">{preview.reason}</p>}
-            {!held.length ? <p className="flex items-center gap-1.5 text-[#9ca5b3]"><CheckCircle2 size={13} className="text-[#7bdcb2]" aria-hidden /> No cut waits for you: Evaluate can run on every cut that needs it.</p>
+            {!held.length ? <p className="flex items-center gap-1.5 text-[#9ca5b3]"><CheckCircle2 size={13} className="text-[#7bdcb2]" aria-hidden /> {range ? 'No cuts in this range are waiting for you.' : 'No cuts are waiting for you.'}</p>
               : <>
                 <p className="muted mb-2">Evaluate skips these until you settle them. Click a cut to open it where the fix is.</p>
                 <div className="space-y-1.5">{groups.map(group => {

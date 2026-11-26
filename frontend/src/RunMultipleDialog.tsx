@@ -9,12 +9,14 @@ import { ActionButton, StatusChip, type Tone } from './RunUi'
 import { SUBTITLE_LANGUAGES } from './SubtitlePanel'
 import { useToast } from './Toasts'
 import {
-  STAGES, STAGE_INTRO, STAGE_LABEL, STATUS_LABEL, cutNumbers, defaultStage, evaluateCounts, groupHeld, humanInbox, inboxText, plural,
-  progressText, shownRun, startButton, stepLinks, stepText, stepTone, type BatchRun, type HeldCut, type PlanStep, type Preview, type StageKey,
+  STAGES, STAGE_INTRO, STAGE_LABEL, STATUS_LABEL, cutNumbers, cutRangeInput, cutRangeLabel, defaultStage, evaluateCounts, groupHeld,
+  humanInbox, inboxText, parseCutRange, plural, previewQuery, progressText, shownRun, startButton, stepLinks, stepText, stepTone,
+  type BatchRun, type CutRange, type HeldCut, type PlanStep, type Preview, type StageKey,
 } from './runMultipleView'
 
 const STATUS_TONE: Record<BatchRun['status'], Tone> = { running: 'purple', finished: 'green', failed: 'red', cancelled: 'grey' }
 const POLL_MS = 5000
+type LoadedPreview = { query: string; runId?: string; preview?: Preview; error?: string }
 
 /**
  * Run Multiple (backend batch_runs.py, docs/autopilot/HARNESS.md D37): the episode's batch stages in one place. Before
@@ -30,45 +32,69 @@ export function RunMultipleDialog({ episodeId, cuts, subtitleLanguage, initialSt
   onOpenInbox: () => void
   onChanged: () => void
   /** Keep the Evaluate stage's "Waiting for you" list on screen (WaitingForYou.tsx) and close this dialog. */
-  onFloatHeld: () => void
+  onFloatHeld: (range: CutRange) => void
 }) {
   const toast = useToast()
   const panel = useRef<HTMLDivElement>(null)
   const [runs, setRuns] = useState<BatchRun[] | null>(null)
   const [stage, setStage] = useState<StageKey | null>(null)
-  const [previews, setPreviews] = useState<Partial<Record<StageKey, Preview>>>({})
-  const [previewError, setPreviewError] = useState('')
+  const [previews, setPreviews] = useState<Partial<Record<StageKey, LoadedPreview>>>({})
+  const previewRequests = useRef<Partial<Record<StageKey, AbortController>>>({})
+  const [rangeInput, setRangeInput] = useState('')
   const [subtitles, setSubtitles] = useState({ on: false, language: subtitleLanguage || '' })
   const [followed, setFollowed] = useState<string | null>(null)
   const [working, setWorking] = useState<string | null>(null)
   const byNumber = useMemo(() => new Map(cuts.map(cut => [cut.cut_index + 1, cut.id])), [cuts])
+  const lastCut = useMemo(() => cuts.reduce((last, cut) => cut.active ? Math.max(last, cut.cut_index + 1) : last, 0), [cuts])
   const subtitleChoice = subtitles.on && subtitles.language.trim().length >= 2 ? subtitles.language.trim() : ''
 
   const loadRuns = useCallback(async () => {
     try { setRuns(await api<BatchRun[]>(`/episodes/${episodeId}/batch-runs`)) } catch (err) { toast({ tone: 'error', message: (err as Error).message }) }
   }, [episodeId, toast])
-  const loadPreview = useCallback(async (which: StageKey) => {
-    const params = new URLSearchParams({ stage: which })
-    if (which === 'prepare' && subtitleChoice) params.set('subtitles', subtitleChoice)
+  const loadPreview = useCallback(async (which: StageKey, query: string, runId?: string) => {
+    previewRequests.current[which]?.abort()
+    const request = new AbortController()
+    previewRequests.current[which] = request
+    let result: LoadedPreview
     try {
-      const preview = await api<Preview>(`/episodes/${episodeId}/batch-runs/preview?${params}`)
-      setPreviews(current => ({ ...current, [which]: preview }))
-      setPreviewError('')
+      const preview = await api<Preview>(`/episodes/${episodeId}/batch-runs/preview?${query}`, { signal: request.signal })
+      result = { query, runId, preview }
     } catch (err) {
-      setPreviewError((err as Error).message)
+      result = { query, runId, error: (err as Error).message }
     }
-  }, [episodeId, subtitleChoice])
+    if (!request.signal.aborted) setPreviews(current => ({ ...current, [which]: result }))
+  }, [episodeId])
 
   useEffect(() => { void loadRuns() }, [loadRuns])
-  const prepared = !!(previews.prepare?.prepared ?? previews.evaluate?.prepared ?? runs?.some(run => run.stage === 'prepare' && run.status === 'finished'))
+  useEffect(() => {
+    const requests = previewRequests.current
+    return () => Object.values(requests).forEach(request => request.abort())
+  }, [])
+  const prepared = !!(previews.prepare?.preview?.prepared ?? previews.evaluate?.preview?.prepared ?? runs?.some(run => run.stage === 'prepare' && run.status === 'finished'))
   useEffect(() => { if (runs && stage === null) setStage(defaultStage(runs, prepared, initialStage)) }, [runs, stage, prepared, initialStage])
   const run = runs && stage ? shownRun(runs, stage, followed) : undefined
   const running = runs?.find(item => item.status === 'running')
-  useEffect(() => { if (stage && !run) void loadPreview(stage) }, [stage, run?.id, loadPreview])  // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => { if (stage && stage !== 'prepare_cuts' && !previews.prepare_cuts) void loadPreview('prepare_cuts') }, [stage])  // eslint-disable-line react-hooks/exhaustive-deps
+  const { range, error: rangeError } = parseCutRange(rangeInput, lastCut)
+  const evaluateRange: CutRange | undefined = run?.stage === 'evaluate'
+    ? { from_cut: run.options.from_cut, to_cut: run.options.to_cut }
+    : range
+  const query = stage && (stage !== 'evaluate' || evaluateRange) ? previewQuery(stage, evaluateRange, subtitleChoice) : null
+  const runId = run?.id
+  const runStatus = run?.status
+  useEffect(() => {
+    if (!stage || query === null || runStatus === 'running') return
+    const timer = setTimeout(() => void loadPreview(stage, query, runId), stage === 'evaluate' && !runId ? 250 : 0)
+    return () => clearTimeout(timer)
+  }, [stage, query, runId, runStatus, loadPreview])
+  useEffect(() => { if (stage && stage !== 'prepare_cuts' && !previews.prepare_cuts) void loadPreview('prepare_cuts', previewQuery('prepare_cuts')) }, [stage])  // eslint-disable-line react-hooks/exhaustive-deps
 
   // A running run moves on in the server: follow it (events, and a slow poll as the fallback), and refresh the editor once it ends.
-  useEpisodeEvents(change => { if (change.jobs || change.data) { void loadRuns(); if (stage && !run) void loadPreview(stage) } })
+  useEpisodeEvents(change => {
+    if (change.jobs || change.data) {
+      void loadRuns()
+      if (stage && query !== null && !run) void loadPreview(stage, query)
+    }
+  })
   useEffect(() => {
     if (!running) return
     const timer = setInterval(() => void loadRuns(), POLL_MS)
@@ -77,7 +103,11 @@ export function RunMultipleDialog({ episodeId, cuts, subtitleLanguage, initialSt
   const wasRunning = useRef<string | null>(null)
   useEffect(() => {
     if (running) { wasRunning.current = running.id; setFollowed(running.id); return }
-    if (wasRunning.current) { wasRunning.current = null; onChanged(); void loadPreview('prepare_cuts'); if (stage) void loadPreview(stage) }
+    if (wasRunning.current) {
+      wasRunning.current = null
+      onChanged()
+      if (stage !== 'prepare_cuts') void loadPreview('prepare_cuts', previewQuery('prepare_cuts'))
+    }
   }, [running?.id])  // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
@@ -95,21 +125,29 @@ export function RunMultipleDialog({ episodeId, cuts, subtitleLanguage, initialSt
   }
 
   async function start() {
-    if (!stage) return
+    if (!stage || query === null || button?.disabled || working || running) return
     setWorking('start')
     try {
       const body: Record<string, unknown> = { stage }
       if (stage === 'prepare' && subtitleChoice) body.subtitles = { language: subtitleChoice }
+      if (stage === 'evaluate') Object.assign(body, evaluateRange)
       const started = await api<BatchRun>(`/episodes/${episodeId}/batch-runs`, jsonBody(body))
       setFollowed(started.id)
       setRuns(current => [started, ...(current ?? []).filter(item => item.id !== started.id)])
       toast({ tone: 'success', message: `${STAGE_LABEL[stage]} started. You can close this window: it goes on in the server.` })
     } catch (err) {
       toast({ tone: 'error', message: (err as Error).message })
-      void loadPreview(stage)
+      void loadPreview(stage, query, runId)
     } finally {
       setWorking(null)
     }
+  }
+
+  function backToPreview() {
+    if (!stage) return
+    if (stage === 'evaluate' && evaluateRange) setRangeInput(cutRangeInput(evaluateRange))
+    setPreviews(current => ({ ...current, [stage]: undefined }))
+    setFollowed(null)
   }
 
   async function cancel(target: BatchRun) {
@@ -125,10 +163,13 @@ export function RunMultipleDialog({ episodeId, cuts, subtitleLanguage, initialSt
     }
   }
 
-  const preview = stage ? previews[stage] : undefined
+  const loaded = stage ? previews[stage] : undefined
+  const current = loaded?.query === query && loaded.runId === runId ? loaded : undefined
+  const preview = current?.preview
   const button = stage ? startButton(stage, preview ?? null) : null
   const history = (runs ?? []).filter(item => item.stage === stage && item.id !== run?.id)
-  const changed = previews.prepare_cuts ? new Set(previews.prepare_cuts.steps.flatMap(step => step.state === 'will_run' ? (step.cuts ?? []).map(item => item.cut) : [])).size : 0
+  const changed = new Set(previews.prepare_cuts?.preview?.steps.flatMap(step => step.state === 'will_run' ? (step.cuts ?? []).map(item => item.cut) : [])).size
+  const floatHeld = () => { if (evaluateRange) onFloatHeld(evaluateRange) }
 
   return <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/70 p-4" onMouseDown={event => { if (event.target === event.currentTarget) onClose() }}>
     <div ref={panel} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby="run-multiple-title" className="flex max-h-[92vh] w-full max-w-3xl flex-col rounded-xl border hairline bg-[#1b202a] shadow-2xl outline-none">
@@ -151,16 +192,26 @@ export function RunMultipleDialog({ episodeId, cuts, subtitleLanguage, initialSt
       <div className="scrollbar min-h-0 flex-1 overflow-y-auto px-5 py-4 text-xs">
         {!stage ? <p className="muted">Loading…</p> : <>
           <p className="muted mb-3 leading-5">{STAGE_INTRO[stage]}</p>
-          {run ? <RunView run={run} byNumber={byNumber} onOpenCut={openCut} onOpenInbox={() => { onClose(); onOpenInbox() }} onFloat={onFloatHeld}
-            onPreview={() => { setFollowed(null); void loadPreview(stage) }} />
-            : previewError ? <p role="alert" className="text-[#ff9fa7]">{previewError}</p>
+          {stage === 'evaluate' && !run && <div className="mb-4">
+            <label htmlFor="evaluate-cut-range" className="label">Cut range</label>
+            <input id="evaluate-cut-range" className="field !w-44" placeholder="All cuts" value={rangeInput}
+              onChange={event => setRangeInput(event.target.value)} disabled={working === 'start'}
+              aria-invalid={!!rangeError} aria-describedby="evaluate-cut-range-note" />
+            <p id="evaluate-cut-range-note" role={rangeError ? 'alert' : undefined} className={`mt-1 ${rangeError ? 'text-[#ff9fa7]' : 'muted'}`}>
+              {rangeError || 'Enter a cut number or an inclusive range like 12–24. Leave blank for all cuts.'}
+            </p>
+          </div>}
+          {run ? <RunView run={run} byNumber={byNumber} onOpenCut={openCut} onOpenInbox={() => { onClose(); onOpenInbox() }} onFloat={floatHeld}
+            onPreview={backToPreview} />
+            : stage === 'evaluate' && rangeError ? null
+              : current?.error ? <p role="alert" className="text-[#ff9fa7]">{current.error}</p>
               : !preview ? <p className="muted flex items-center gap-1.5"><LoaderCircle size={13} className="animate-spin" aria-hidden /> Working out what would run…</p>
-                : <PlanView stage={stage} preview={preview} onOpenCut={openCut} onFloat={onFloatHeld} />}
+                : <PlanView stage={stage} preview={preview} onOpenCut={openCut} onFloat={floatHeld} />}
           {history.length > 0 && <section className="mt-5">
             <h3 className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#8f97a6]">Earlier runs</h3>
             <ul className="space-y-1.5">{history.slice(0, 8).map(item => <li key={item.id}>
               <details className="rounded-lg border hairline bg-[#171c25] px-3 py-2">
-                <summary className="flex cursor-pointer items-center justify-between gap-2"><span className="flex items-center gap-2"><StatusChip tone={STATUS_TONE[item.status]}>{STATUS_LABEL[item.status]}</StatusChip>{formatAgo(item.finished_at || item.created_at)}</span>{item.error && <span className="truncate text-[#ff9fa7]">{item.error}</span>}</summary>
+                <summary className="flex cursor-pointer items-center justify-between gap-2"><span className="flex flex-wrap items-center gap-2"><StatusChip tone={STATUS_TONE[item.status]}>{STATUS_LABEL[item.status]}</StatusChip>{item.stage === 'evaluate' && <span>{cutRangeLabel(item.options)}</span>}{formatAgo(item.finished_at || item.created_at)}</span>{item.error && <span className="truncate text-[#ff9fa7]">{item.error}</span>}</summary>
                 <StepList steps={item.steps} byNumber={byNumber} onOpenCut={openCut} />
               </details>
             </li>)}</ul>
@@ -178,14 +229,14 @@ export function RunMultipleDialog({ episodeId, cuts, subtitleLanguage, initialSt
           </>}
           {stage === 'evaluate' && !run && preview && button && !button.disabled && !!preview.held?.length &&
             <span className="muted">{plural(preview.held.length, 'cut')} waiting for you {preview.held.length === 1 ? 'is' : 'are'} skipped. Settle them first, or evaluate the others now.</span>}
-          {button?.disabled && run?.status !== 'running' && button.why && <span className="muted">{button.why}</span>}
+          {button?.disabled && query !== null && !current?.error && run?.status !== 'running' && button.why && <span className="muted">{button.why}</span>}
         </div>
         <div className="flex shrink-0 gap-2">
           <button type="button" className="btn btn-quiet" onClick={onClose}>Close</button>
           {run?.status === 'running'
             ? <ActionButton icon={<Square size={13} />} pending={working === 'cancel'} disabled={!!working} onClick={() => void cancel(run)}>Cancel run</ActionButton>
-            : button && <ActionButton variant="primary" icon={<Play size={14} />} pending={working === 'start'} disabled={button.disabled || !!working || (stage === 'prepare' && subtitles.on && !subtitleChoice)}
-              title={button.why || undefined} onClick={() => void start()}>{run ? 'Run again' : button.label}</ActionButton>}
+            : button && <ActionButton variant="primary" icon={<Play size={14} />} pending={working === 'start'} disabled={button.disabled || !!working || !!running || (stage === 'prepare' && subtitles.on && !subtitleChoice)}
+              title={(query !== null && button.why) || undefined} onClick={() => void start()}>{run ? 'Run again' : button.label}</ActionButton>}
         </div>
       </footer>}
     </div>
@@ -230,6 +281,7 @@ function RunView({ run, byNumber, onOpenCut, onOpenInbox, onFloat, onPreview }: 
   return <>
     <div className="mb-2 flex flex-wrap items-center gap-2">
       <StatusChip tone={STATUS_TONE[run.status]} icon={run.status === 'running' ? <LoaderCircle size={11} className="animate-spin" aria-hidden /> : undefined}>{STATUS_LABEL[run.status]}</StatusChip>
+      {run.stage === 'evaluate' && <span>{cutRangeLabel(run.options)}</span>}
       <span className="muted">started {formatAgo(run.created_at)}{run.finished_at ? `, ended ${formatAgo(run.finished_at)}` : ''}</span>
       {run.status === 'running' ? <span className="muted">It goes on in the server if you close this window.</span>
         : <button type="button" className="ml-auto text-[#c3aeff] hover:underline" onClick={onPreview}>See what would run now</button>}
@@ -242,7 +294,7 @@ function RunView({ run, byNumber, onOpenCut, onOpenInbox, onFloat, onPreview }: 
         {people > 0 && <ActionButton compact icon={<Inbox size={13} />} onClick={onOpenInbox}>Open the Inbox</ActionButton>}</p>
         : <p className="muted flex items-center gap-1.5"><CheckCircle2 size={13} className="text-[#7bdcb2]" aria-hidden /> No questions in the Inbox.</p>}
       {!!summary.failures && <p className="mt-1 text-[#ff9fa7]">{plural(summary.failures, 'failed run')} in the queue (Queue → Needs attention).</p>}
-      {!!summary.held?.length && <HeldList held={summary.held} onOpenCut={onOpenCut} onFloat={onFloat} intro="Not evaluated: these wait for you. Settle them, then evaluate again; only they will run." />}
+      {!!summary.held?.length && <HeldList held={summary.held} onOpenCut={onOpenCut} onFloat={onFloat} intro="Settle these cuts, then run Evaluate again." />}
     </section>}
   </>
 }

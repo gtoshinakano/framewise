@@ -1,7 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  clampFloat, cutNumbers, defaultStage, evaluateCounts, groupHeld, humanInbox, inboxText, progressText, reasonGroup, shownRun, startButton, stepLinks, stepText, stepTone,
+  clampFloat, cutNumbers, cutRangeInput, cutRangeLabel, defaultStage, evaluateCounts, groupHeld, humanInbox, inboxText,
+  parseCutRange, previewQuery, progressText, reasonGroup, shownRun, startButton, stepLinks, stepText, stepTone,
 } from '../src/runMultipleView.ts'
 import { modeOf, modesFor } from '../src/autopilotView.ts'
 
@@ -41,6 +42,8 @@ test('the start button says what it will run, or why it cannot', () => {
   assert.deepEqual(startButton('evaluate', { available: true, reason: '', steps: [], cuts: 12, held: [{}] }), { label: 'Evaluate 12 cuts', disabled: false, why: '' })
   assert.equal(startButton('evaluate', { available: true, reason: '', steps: [], cuts: 0, held: [{}] }).why, 'Every cut that needs it waits for you')
   assert.equal(startButton('evaluate', { available: true, reason: '', steps: [], cuts: 0, held: [] }).why, 'Every cut is evaluated and current')
+  assert.equal(startButton('evaluate', { available: true, reason: '', steps: [], cuts: 0, options: { from_cut: 3, to_cut: 5 } }).why,
+    'No cuts in this range need evaluation')
   const changed = { available: true, reason: '', steps: [step('boxes', 'will_run', { cuts: [{ cut: 4 }, { cut: 5 }] }), step('target_frames', 'will_run', { cuts: [{ cut: 5 }] }), step('cast', 'will_run')] }
   assert.equal(startButton('prepare_cuts', changed).label, 'Update 2 cuts')
   assert.equal(startButton('prepare_cuts', { available: true, reason: '', steps: [step('boxes', 'skipped')] }).disabled, true)
@@ -50,6 +53,29 @@ test('the start button says what it will run, or why it cannot', () => {
 test('an Evaluate preview counts the cuts per step and in all', () => {
   const preview = { steps: [step('visual', 'will_run', { cuts: [{ cut: 1 }, { cut: 2 }] }), step('beats', 'will_run', { cuts: [{ cut: 5 }] }), step('consistency', 'skipped')], cuts: 3, held: [{}, {}] }
   assert.deepEqual(evaluateCounts(preview), { visual: 2, beats: 1, consistency: 0, cuts: 3, held: 2 })
+})
+
+test('Evaluate accepts blank, a single cut and inclusive ranges within the episode', () => {
+  assert.deepEqual(parseCutRange('', 24).range, {})
+  assert.deepEqual(parseCutRange('24', 24).range, { from_cut: 24, to_cut: 24 })
+  assert.deepEqual(parseCutRange(' 12 - 24 ', 24).range, { from_cut: 12, to_cut: 24 })
+  for (const input of ['0', '25', '1–25', '3–2', '1.5', 'cuts 1–2', '–', '1–2–3']) {
+    assert.ok(parseCutRange(input, 24).error, input)
+  }
+  assert.ok(parseCutRange('1', 0).error)
+})
+
+test('saved Evaluate ranges can be shown, edited and requested again', () => {
+  for (const range of [{}, { from_cut: 24 }, { to_cut: 24 }, { from_cut: 12, to_cut: 24 }, { from_cut: 12, to_cut: 12 }]) {
+    assert.deepEqual(parseCutRange(cutRangeInput(range), 24).range, range)
+  }
+  assert.equal(cutRangeLabel({}), 'All cuts')
+  assert.equal(cutRangeLabel({ from_cut: 12, to_cut: 12 }), 'Cut 12')
+  assert.equal(cutRangeLabel({ from_cut: 12, to_cut: 24 }), 'Cuts 12–24')
+  assert.equal(previewQuery('evaluate'), 'stage=evaluate')
+  assert.equal(previewQuery('evaluate', { from_cut: 12, to_cut: 24 }), 'stage=evaluate&from_cut=12&to_cut=24')
+  assert.equal(previewQuery('prepare', { from_cut: 12 }, 'Japanese'), 'stage=prepare&subtitles=Japanese')
+  assert.equal(previewQuery('prepare_cuts', { from_cut: 12 }, 'Japanese'), 'stage=prepare_cuts')
 })
 
 test('a finished step links the cuts it names, where each is fixed', () => {

@@ -193,6 +193,8 @@ def report(conn, episode_id, from_cut=None, to_cut=None):
                 checks['picture_contradictions'].append({'cut': number, 'cut_id': cut['id'], 'checks': consistency['contradictions']})
         for row in conn.execute("""SELECT title,stale_reason FROM analysis_results WHERE cut_id=? AND superseded_by IS NULL
             AND stale_reason IS NOT NULL ORDER BY rowid""", (cut['id'],)):
+            if row['title'] == 'Video analysis' and cut['has_keyframes']:
+                continue  # the video stage is gone: nothing makes it again, so its stale mark is history, not work to do
             checks['stale_results'].append({'cut': number, 'cut_id': cut['id'], 'title': row['title'], 'reason': row['stale_reason']})
     # Cuts whose inputs are not settled enough for a step (cut_readiness, D26): the autopilot never queues the step for them.
     progress['held'] = {'target_frames': [], 'visual': [], 'beats': [], 'consistency': []}

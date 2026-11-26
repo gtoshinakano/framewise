@@ -75,6 +75,13 @@ class StageTargetsTest(unittest.TestCase):
         self.assertEqual(self.cuts(evaluate['beats']), [4])
         self.assertEqual(self.cuts(evaluate['consistency']), [])
 
+    def test_an_old_stale_video_analysis_is_no_target_once_the_cut_has_keyframes(self):
+        with db.connect() as conn:
+            result(conn, 'v4', 'c4', 'video_analysis', stale='Cut timing changed', title='Video analysis')
+        evaluate = self.get('evaluate')['evaluate']
+        self.assertEqual(self.cuts(evaluate['visual']), [3])  # only c3's stale first frame
+        self.assertEqual(self.cuts(evaluate['beats']), [4])  # c4 is not held behind a visual target
+
     def test_an_open_inbox_item_holds_its_cut(self):
         with db.connect() as conn:  # a line across a cut is never a hold any more (D37), a voice question is
             agent_log.escalate(conn, episode_id='e', kind='line_split', group_key='line:x', question='?', cut_ids=['c4'])
