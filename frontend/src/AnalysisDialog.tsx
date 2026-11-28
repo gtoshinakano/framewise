@@ -97,17 +97,18 @@ export default memo(function AnalysisDialog({ cut, cuts, previousCut, nextCut, o
   const navigation = useRef({ previousCut, nextCut, onNavigate }); navigation.current = { previousCut, nextCut, onNavigate }
   const goPrevious = useCallback(() => { const { previousCut: target, onNavigate: go } = navigation.current; if (target) go(target) }, [])
   const goNext = useCallback(() => { const { nextCut: target, onNavigate: go } = navigation.current; if (target) go(target) }, [])
-  // Keyboard: "[" goes to the previous cut and "]" to the next. Ignored while typing in a field, with a modifier held
+  // Keyboard: "[" or "z" goes to the previous cut and "]" or "x" to the next. Ignored while typing in a field, with a modifier held
   // (browser shortcuts), on key repeat, or while a nested dialog (run details) is open.
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.repeat || event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return
-      if (event.key !== '[' && event.key !== ']') return
+      const key = event.key.toLowerCase()
+      if (key !== '[' && key !== ']' && key !== 'z' && key !== 'x') return
       const target = event.target as HTMLElement | null
       if (target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName))) return
       if (document.querySelectorAll('[aria-modal="true"]').length > 1) return
       event.preventDefault()
-      if (event.key === '[') goPrevious(); else goNext()
+      if (key === '[' || key === 'z') goPrevious(); else goNext()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)

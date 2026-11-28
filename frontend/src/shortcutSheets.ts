@@ -4,6 +4,7 @@ export type ShortcutSheet = { title: string; groups: ShortcutGroup[] }
 
 const navigation: ShortcutGroup = { title: 'Cut analysis', items: [
   { keys: ['[', ']'], does: 'Previous / next cut', when: 'outside a text field' },
+  { keys: ['Z', 'X'], does: 'Previous / next cut', when: 'outside a text field' },
   { keys: ['Esc'], does: 'Close analysis' },
 ] }
 const sheets: Record<string, ShortcutSheet> = {
