@@ -95,8 +95,31 @@ def gather(conn, job):
     return {'sequence': sequence, 'state': data, 'base': base, 'keep_output': bool(protected and protected['enabled'])}
 
 
+def shot_fingerprint(values):
+    """What a shot job's answer depends on: its own plan entry, lines, edges, voices, the bible parts and the
+    analysis of its cuts (``shot_hashes``, without line ids), its neighbours as its input names them, and the
+    user's instructions and reference frame.
+
+    The rest of the sequence (other shots' lines, the timeline, the sequence row and the previous shot's written
+    text) is left out on purpose: a dialogue edit elsewhere, or a neighbour finishing in the same batch, must not
+    restart this shot. The staleness rule (``sequence_view.stale_reasons``) ignores them the same way.
+    """
+    state = values['state']
+    shot, shots, ctx = state['shot'], state['shots'], state['ctx']
+    index = next(position for position, item in enumerate(shots) if item['key'] == shot['key'])
+    neighbours = [{'index': other['index'], 'cut': other['cut'], 'duration': other['duration'], 'intent': other['intent'],
+                   'evidence': evidence.cut_evidence(ctx, [other['cut_id']])}
+                  for other in (shots[index - 1] if index else None, shots[index + 1] if index + 1 < len(shots) else None) if other]
+    return {'step': 'shot', 'shot_key': shot['key'], 'base': (values.get('base') or {}).get('id'), 'keep_output': values.get('keep_output'),
+            'bible_id': state.get('bible_id'), 'hashes': evidence.shot_hashes(ctx, state['bible'], shot), 'neighbours': neighbours,
+            'instruction': state.get('instruction'), 'from_review': state.get('from_review'), 'earlier': state.get('earlier'),
+            'reference': state.get('reference')}
+
+
 def inputs(conn, job):
     values = job.get('gathered') or gather(conn, job)
+    if (values.get('state') or {}).get('shot') and json.loads(job['payload_json']).get('step') == 'shot':
+        return job_inputs.fingerprint(shot_fingerprint(values))
     return job_inputs.fingerprint({**values, 'base': (values.get('base') or {}).get('id')})
 
 
@@ -450,17 +473,43 @@ def shot_inputs(conn, sequence, state, payload):
     planned = [evidence.shot_input(conn, ctx, sequence, timeline, bible, shots, index, instruction, previous, level,
                                   earlier=earlier, from_review=from_review, reference=reference, shows=shows) for level in range(evidence.LEVELS)]
     return {'shot': shot, 'instruction': instruction, 'from_review': from_review, 'earlier': earlier, 'requests': planned,
-            'reference': reference, 'reference_source': reference_source}
+            'reference': reference, 'reference_source': reference_source, 'opening': opening_frame(timeline, shot),
+            'hidden': sorted(evidence.opening_visibility(ctx['results'].get(shot['cut_id'], {}), shot))}
+
+
+def opening_frame(timeline, shot):
+    """``{cut_id, frame}`` of the shot's opening still for ``assistant.images``: ``first`` or clip seconds into its cut."""
+    frame = shot['frame']
+    if frame['strategy'] == 'cut_first_frame':
+        return {'cut_id': frame['cut_id'], 'frame': 'first'}
+    own = next((cut for cut in timeline['cuts'] if cut['id'] == frame['cut_id']), None)
+    seconds = max(0.0, frame['time'] - own['start_time']) if own else 0.0
+    return {'cut_id': frame['cut_id'], 'frame': f'{seconds:.3f}'}
+
+
+OPENING_CAPTION = 'opening frame: the frame the still re-creates, for who is recognizable, where each person is and where they look'
+
+
+def opening_picture(opening, vision):
+    """``([(caption, jpeg)], 'attached')`` when the opening still can go to the director, else ``([], why not)``. Never fails the job."""
+    from .assistant import images
+    if not vision:
+        return [], 'the text engine cannot read images'
+    if not opening:
+        return [], 'no opening frame'
+    try:
+        return [(OPENING_CAPTION, images.picture(opening['cut_id'], opening['frame']))], 'attached'
+    except (images.FrameError, RuntimeError, OSError, ValueError) as exc:
+        return [], f'the frame could not be cut: {str(exc)[:200]}'
 
 
 REFERENCE_CAPTION = 'reference frame: the frame the user chose in reference_frame, for staging only'
 
 
-def reference_picture(reference, provider, cancel_check):
+def reference_picture(reference, vision):
     """``([(caption, jpeg)], 'attached')`` when the reference keyframe can go to the director, else ``([], why not)``. Never fails the job."""
     from .assistant import images
-    from .inference_worker import endpoint_vision
-    if not endpoint_vision(provider, cancel_check=cancel_check):
+    if not vision:
         return [], 'the text engine cannot read images'
     try:
         return [(REFERENCE_CAPTION, images.keyframe_picture(reference['cut_id'], reference['ordinal'], reference['time']))], 'attached'
@@ -476,15 +525,23 @@ def run_shot(job, owner, payload, sequence, snapshot):
     reference, reference_source = state.get('reference'), state.get('reference_source')
     roster, scenario, dialogue = evidence.shot_parts(ctx, bible, shot)
     worker.stage(job['id'], owner, job['episode_id'], f"Writing shot {shot['index']} of {len(shots)}")
-    attached, picture, note = [], None, ''
+    from .inference_worker import endpoint_vision
+    provider = (payload.get('config') or {}).get('text_provider', 'openrouter')
+    vision = endpoint_vision(provider, cancel_check=lambda: check_summary_lease(job['id'], owner))
+    # The opening still goes first: it decides who is recognizable in the still and where each person stands and looks.
+    attached, opening = opening_picture(state.get('opening'), vision)
+    note = direction.OPENING_PICTURE_NOTE if attached else ''
+    if attached:
+        requests = [{**request, 'shot': {**request['shot'], 'initial_frame': {**request['shot']['initial_frame'], 'picture_attached': True}}} for request in requests]
+    picture = None
     if reference:
-        provider = (payload.get('config') or {}).get('text_provider', 'openrouter')
-        attached, picture = reference_picture(reference, provider, lambda: check_summary_lease(job['id'], owner))
-        if attached:
+        shown, picture = reference_picture(reference, vision)
+        if shown:
+            attached = [*attached, *shown]
             requests = [{**request, 'reference_frame': {**request['reference_frame'], 'picture_attached': True}} for request in requests]
-            note = direction.REFERENCE_PICTURE_NOTE
+            note += direction.REFERENCE_PICTURE_NOTE
     output, model, settings, user_input = ask(job, owner, payload, 'shot', requests.__getitem__, direction.shot_format(shot, roster, dialogue, reference=bool(reference)),
-                                              lambda answer: direction.validate_shot(answer, shot, bible, roster, scenario, dialogue, generated=True, reference=reference),
+                                              lambda answer: direction.validate_shot(answer, shot, bible, roster, scenario, dialogue, generated=True, reference=reference, hidden=state.get('hidden') or ()),
                                               f"Shot {shot['index']}", images=attached, system_extra=note)
     camera = evidence.still_camera(ctx['results'].get(shot['cut_id'], {}))
     if camera:
@@ -492,7 +549,8 @@ def run_shot(job, owner, payload, sequence, snapshot):
     prompt, verdict, derived = sequence_prompt.build(shot, output, bible, roster, scenario, dialogue)
     settings.update(check=verdict, derived=derived, hashes=evidence.shot_hashes(ctx, bible, shot), instruction=instruction or None,
                     instruction_source=('review' if from_review else 'user') if instruction else None, earlier_instructions=len(earlier) or None,
-                    trigger=payload.get('trigger'), reference_frame_source=reference_source, reference_picture=picture)
+                    trigger=payload.get('trigger'), reference_frame_source=reference_source, reference_picture=picture, opening_picture=opening,
+                    hidden_in_still=state.get('hidden') or None)
     with snapshot.publish() as conn:
         store.save(conn, sequence['id'], 'shot', output, shot_key=shot['key'], rendered=prompt, model_id=model, job_id=job['id'], prompt=direction.SHOT_SYSTEM + note,
                    settings=result_settings(settings, snapshot), context=user_input)
@@ -569,7 +627,9 @@ def process(job_id, owner):
             record_inputs(conn)
         STEPS[payload['step']](job, owner, payload, values['sequence'], snapshot)
     except SummaryCancelled:
-        if (payload.get('config') or {}).get('text_provider') == 'local':
+        # A shot's request was dropped by closing its connection (``inference_worker.request_json``): one shot can be
+        # stopped while the shot beside it and chat keep their server slots.
+        if (payload.get('config') or {}).get('text_provider') == 'local' and payload.get('step') != 'shot':
             local_text_runtime.cancel_local('Cancelled')
         log.info('Sequence job %s was cancelled', job_id)
     except worker.LeaseLost:

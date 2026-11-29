@@ -39,7 +39,7 @@ class StillVocabularyTest(unittest.TestCase):
     def test_the_shot_writer_gets_the_keywords_per_part_of_its_answer(self):
         text = direction.SHOT_SYSTEM
         for needed in ('## KEYWORDS FOR THE STILL', '## KEYWORDS FOR THE BEATS', 'still.placement', '- body.orientation: facing the camera; slightly turned toward screen-left',
-                       '- eyes.gaze_direction: directly into the camera', '- lighting.direction: frontal lighting', '- hand.gesture: open palm', 'Prefer these words when one of them fits',
+                       '- eyes.gaze_direction: straight ahead', '- lighting.direction: frontal lighting', '- hand.gesture: open palm', 'Prefer these words when one of them fits',
                        'never take a medium, an art style or a rendering technique from a list'):
             self.assertIn(needed, text)
         self.assertLess(text.index('## KEYWORDS FOR THE STILL'), text.index('## OUTPUT'))

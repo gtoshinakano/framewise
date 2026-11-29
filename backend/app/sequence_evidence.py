@@ -535,6 +535,87 @@ def _without_ids(frame, level=0):
     return {**frame, 'visible_characters': people}
 
 
+HIDDEN_NOTE = 'not recognizable: leave them out of the still'
+_UNSEEN = re.compile(r'^\s*(?:not visible|unclear|none|unknown|n/?a)\b', re.I)
+PERSON_TEXT = ('appearance', 'position', 'pose', 'expression', 'gaze')
+
+
+def _unseen(value):
+    """True for a description that says nothing was seen: empty, or "not visible" / "unclear" from its first word."""
+    return not isinstance(value, str) or not value.strip() or bool(_UNSEEN.match(value))
+
+
+def _pose_read_nothing(pose):
+    """A stored pose block the model filled but where it could read nothing (a missing block says nothing either way)."""
+    if not isinstance(pose, dict) or pose.get('status') == 'missing' or 'body_pose' not in pose:
+        return False
+    return (pose.get('body_pose') in (None, pose_detail.ABSTAIN) and pose.get('body_yaw') is None and pose.get('head_yaw') is None
+            and pose.get('eye_gaze') in (None, 'not_visible', pose_detail.ABSTAIN) and pose.get('gaze_target') in (None, '', pose_detail.ABSTAIN))
+
+
+def opening_visibility(results, shot):
+    """``{name: why}`` of the marked people the opening still does not let anyone recognize.
+
+    A box marks a person, but the frame may show only a blur, a sliver or nothing readable; describing that person in
+    full makes the still wrong. Applies only when the still is the cut's first frame: a later moment is judged from the
+    picture alone. Signals: the first keyframe's state says "not visible"; every first-frame text of the person says
+    nothing was seen (also a person the frame model skipped, whose entry the app filled with blanks); or the pose block
+    read nothing at all.
+    """
+    if (shot.get('frame') or {}).get('strategy') != 'cut_first_frame':
+        return {}
+    frame = (results.get('initial_frame') or {}).get('content') or {}
+    keyframes = (results.get('keyframe_analysis') or {}).get('content') or {}
+    frames = [item for item in keyframes.get('frames') or [] if isinstance(item, dict)] if isinstance(keyframes, dict) else []
+    first = {_text(person.get('name')): person.get('state') for person in (frames[0].get('characters') or []) if isinstance(person, dict)} if frames else {}
+    hidden = {}
+    for person in frame.get('visible_characters') or [] if isinstance(frame, dict) else []:
+        if not isinstance(person, dict) or not _text(person.get('character')):
+            continue
+        name = person['character'].strip()
+        state = first.get(name)
+        if isinstance(state, str) and re.match(r'^\s*not visible\b', state, re.I):
+            hidden[name] = 'the first keyframe says not visible'
+        elif all(_unseen(person.get(key)) for key in PERSON_TEXT):
+            hidden[name] = 'the first-frame description saw nothing of them'
+        elif _pose_read_nothing(person.get('pose_detail')):
+            hidden[name] = 'the pose reading found no body, head or eyes'
+    return hidden
+
+
+CAMERA_LOOK = 'just past the camera (gaze rule): whom they talk to or listen to'
+
+
+def gaze_rule_view(frame):
+    """A first-frame view with the gaze rule applied for the still: a reading "into the camera" looks just past it."""
+    if not isinstance(frame, dict):
+        return frame
+    people = []
+    for person in frame.get('visible_characters') or []:
+        pose = person.get('pose_detail') if isinstance(person, dict) else None
+        if isinstance(pose, dict) and (pose.get('looking_at') == 'the camera' or pose.get('eyes') == 'directly into the camera'):
+            pose = {**pose, 'looking_at': CAMERA_LOOK, **({'eyes': 'straight ahead'} if pose.get('eyes') == 'directly into the camera' else {})}
+            person = {**person, 'pose_detail': pose}
+        people.append(person)
+    return {**frame, 'visible_characters': people}
+
+
+def still_frame_view(frame, hidden):
+    """The first frame as the shot writer reads it: hidden people reduced to their name, the gaze rule applied."""
+    if not isinstance(frame, dict):
+        return frame
+    people = [{'character': person['character'], 'in_opening_frame': HIDDEN_NOTE}
+              if isinstance(person, dict) and _text(person.get('character')) and person['character'].strip() in hidden else person
+              for person in frame.get('visible_characters') or []]
+    return gaze_rule_view({**frame, 'visible_characters': people})
+
+
+def _reading(pose):
+    """``pose_detail.brief`` with the gaze rule applied."""
+    text = pose_detail.brief(pose)
+    return text.replace('looking at the camera', 'looking just past the camera at whom they talk to') if text else text
+
+
 def scene_for(bible, cut_number):
     return next((scene for scene in bible.get('scenes') or [] if isinstance(scene.get('from_cut'), int) and isinstance(scene.get('to_cut'), int)
                  and scene['from_cut'] <= cut_number <= scene['to_cut']), None)
@@ -687,7 +768,7 @@ def shot_input(conn, ctx, sequence, timeline, bible, shots, index, instruction='
         summary = without_dialogue((results.get('summary') or {}).get('content') or '')
         consistency = (results.get('consistency_summary') or {}).get('content') or {}
         entry = {'cut': span['number'], 'plays_at': plays_at,
-                 'first_frame': _without_ids(prompt_context.frame_view((results.get('initial_frame') or {}).get('content')), level),
+                 'first_frame': still_frame_view(_without_ids(prompt_context.frame_view((results.get('initial_frame') or {}).get('content')), level), opening_visibility(results, shot)),
                  'motion': _shift_events(prompt_context.video_view((results.get('video_analysis') or {}).get('content')), offset, duration),
                  'keyframes': shot_keyframes(results, offset, duration, level),
                  'performance_beats': performance_view(results, offset, duration),
@@ -722,7 +803,7 @@ def shot_input(conn, ctx, sequence, timeline, bible, shots, index, instruction='
         # How the next shot's initial frame shows its characters.
         frame = (ctx['results'].get(other['cut_id'], {}).get('initial_frame') or {}).get('content') or {}
         return [{'name': person.get('character'), 'position': person.get('position'), 'pose': person.get('pose'),
-                 **({'reading': pose_detail.brief(person.get('pose_detail'))} if pose_detail.brief(person.get('pose_detail')) else {})}
+                 **({'reading': _reading(person.get('pose_detail'))} if _reading(person.get('pose_detail')) else {})}
                 for person in frame.get('visible_characters') or [] if isinstance(person, dict) and _text(person.get('character'))] or None
 
     own = next(cut for cut in timeline['cuts'] if cut['id'] == shot['cut_id'])
@@ -746,7 +827,8 @@ def shot_input(conn, ctx, sequence, timeline, bible, shots, index, instruction='
                                    'is': 'the first frame of that cut, described in its first_frame' if shot['frame']['strategy'] == 'cut_first_frame'
                                    else f"the frame {later:.1f} s into that cut, where the previous shot stopped: derive its state from first_frame plus the motion up to then"
                                    if shot['frame']['continues_previous_shot']
-                                   else f"the frame {later:.1f} s into that cut (the previous shot ran past the hard cut to finish a phrase): derive its state from first_frame plus the motion up to then"},
+                                   else f"the frame {later:.1f} s into that cut (the previous shot ran past the hard cut to finish a phrase): derive its state from first_frame plus the motion up to then",
+                                   'picture_attached': False},
                  'opens': edge_words(shot, 'opens'), 'closes': edge_words(shot, 'closes'),
                  'beats': {'at_most': sequence_prompt.beat_limit(duration, reference_edge=landing == 'edge'), 'each_longer_than': round(sequence_prompt.beat_gap(duration), 3)}},
         'previous_shot': {**neighbour(shots[index - 1]), 'ends_with': ends_with(shots[index - 1]) if level < 3 else None,
@@ -882,17 +964,43 @@ def _hash(value):
     return hashlib.sha1(json.dumps(value, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()[:16]
 
 
-def shot_hashes(ctx, bible, shot):
-    """Fingerprints of what a shot was written from; a difference later marks the shot stale and says why."""
+HASH_VERSION = 2  # ``shot_hashes`` without line ids; saved hashes without ``v`` are compared in the legacy form
+
+
+def _edge_free(edge):
+    """An edge with the ids of the lines its split falls in left out; the words on each side stay."""
+    if not isinstance(edge, dict) or not isinstance(edge.get('split'), dict):
+        return edge
+    return {**edge, 'split': {key: value for key, value in edge['split'].items() if key != 'lines'}}
+
+
+def _line_free(plan):
+    """The plan part of a shot without the ``L1…Ln`` line ids: adding, splitting or removing one line renumbers
+    every later one, and a shot whose own words, times and speakers did not change must not turn stale for it."""
+    return {**plan, 'lines': [{key: value for key, value in line.items() if key != 'line'} for line in plan.get('lines') or []],
+            'opens': _edge_free(plan.get('opens')), 'closes': _edge_free(plan.get('closes'))}
+
+
+def cut_evidence(ctx, cut_ids):
+    """The revision ids (or content hashes) of the analysis results of ``cut_ids``."""
+    return {cut_id: {kind: (value['id'] if isinstance(value, dict) else _hash(value)) for kind, value in sorted(ctx['results'].get(cut_id, {}).items())} for cut_id in cut_ids}
+
+
+def shot_hashes(ctx, bible, shot, legacy=False):
+    """Fingerprints of what a shot was written from; a difference later marks the shot stale and says why.
+
+    ``legacy`` gives the form saved before ``HASH_VERSION`` 2 (line ids included), only to compare shots written then.
+    """
     scene = scene_for(bible, shot['cut'])
-    evidence = {cut_id: {kind: (value['id'] if isinstance(value, dict) else _hash(value)) for kind, value in sorted(ctx['results'].get(cut_id, {}).items())} for cut_id in shot['cut_ids']}
+    evidence = cut_evidence(ctx, shot['cut_ids'])
     plan = {key: shot[key] for key in ('start_time', 'end_time', 'frame', 'scene', 'intent', 'opens', 'closes', 'lines')}
+    if not legacy:
+        plan = _line_free(plan)
     if shot.get('fixed_voices'):
         plan['fixed_voices'] = shot['fixed_voices']  # only when set, so shots without any keep their fingerprint
     kept = {'spoken_language': bible.get('spoken_language'), 'characters': bible.get('characters'), 'voices': bible.get('voices'),
             'scene': scene, 'continuity': bible.get('continuity')}
     if bible.get('outfits'):
         kept['outfits'] = [[item.get('character'), item.get('name'), item.get('scenes')] for item in bible['outfits']]  # only when set, so earlier bibles keep their fingerprint
-    return {'plan': _hash(plan),
-            'bible': _hash(kept),
-            'evidence': _hash(evidence)}
+    hashes = {'plan': _hash(plan), 'bible': _hash(kept), 'evidence': _hash(evidence)}
+    return hashes if legacy else {**hashes, 'v': HASH_VERSION}

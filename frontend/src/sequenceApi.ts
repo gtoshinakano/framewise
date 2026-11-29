@@ -97,6 +97,10 @@ export type ShotResult = {
   reference_frame_source?: string | null
   /** `attached` when the director saw the reference keyframe, else why not. */
   reference_picture?: string | null
+  /** `attached` when the director saw the shot's opening still, else why not. */
+  opening_picture?: string | null
+  /** Marked people the app found not recognizable in the opening still, kept out of it. */
+  hidden_in_still?: string[] | null
 }
 /** One version of a shot's prompt and what caused it; `diff` compares its prompt with the version it replaced (null for the first). */
 export type ShotRevision = {
@@ -186,11 +190,14 @@ export const sequenceApi = {
   remove: (id: string) => api<{ ok: boolean }>(`/sequences/${id}`, { method: 'DELETE' }),
   dismissReviewIssue: (resultId: string, index: number) => api<SequenceDetail>(`/sequence-results/${resultId}/review-issues/${index}/dismiss`, { method: 'POST' }),
   /** `reference_frame` (one shot only): a keyframe for the prompt's staging, or null to clear it; left out, the shot keeps its own. */
-  run: (id: string, body: { step: RunStep; shot_keys?: string[]; only_missing?: boolean; instruction?: string; instruction_source?: 'user' | 'review'; reference_frame?: { ordinal: number } | null }) =>
+  /** `stale_only` (step shots, no shot_keys): write only shots that have a prompt which is stale, not missing ones. */
+  run: (id: string, body: { step: RunStep; shot_keys?: string[]; only_missing?: boolean; stale_only?: boolean; instruction?: string; instruction_source?: 'user' | 'review'; reference_frame?: { ordinal: number } | null }) =>
     api<{ queued: number; job_ids: string[] }>(`/sequences/${id}/run`, jsonBody(body)),
   /** The keyframes a shot can take as its staging reference, and the one its current prompt uses. */
   shotKeyframes: (id: string, shotKey: string) => api<ShotKeyframes>(`/sequences/${id}/shots/${encodeURIComponent(shotKey)}/keyframes`),
   cancel: (id: string) => api<{ cancelled: number }>(`/sequences/${id}/cancel`, { method: 'POST' }),
+  /** Stop writing one shot; the other shots keep being written. */
+  cancelShot: (id: string, shotKey: string) => api<{ cancelled: number }>(`/sequences/${id}/shots/${encodeURIComponent(shotKey)}/cancel`, { method: 'POST' }),
   /** Add the episode's next cut to the end; its dialogue is compiled and appended, then the whole direction follows. */
   extend: (id: string) => api<SequenceDetail>(`/sequences/${id}/extend`, { method: 'POST' }),
   /** Every version of a shot's prompt, newest first, with the rewrite in progress and the Assistant's unapplied proposals. */

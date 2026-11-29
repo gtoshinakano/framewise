@@ -47,7 +47,9 @@ const sheets: Record<string, ShortcutSheet> = {
   'inbox:other': { title: 'Autopilot inbox', groups: [{ title: 'Inbox', items: [{ keys: ['Esc'], does: 'Close inbox' }] }] },
   'sequence:dialogue': { title: 'Sequence · Dialogue', groups: [{ title: 'Dialogue', items: [
     { keys: ['J', '↓'], does: 'Next line', when: 'focus in dialogue' }, { keys: ['K', '↑'], does: 'Previous line', when: 'focus in dialogue' },
-    { keys: ['Space'], does: 'Play selected line', when: 'focus in dialogue' }, { keys: ['Esc'], does: 'Close sequence' },
+    { keys: ['Space'], does: 'Play selected line', when: 'focus in dialogue' },
+    { keys: ['Ctrl+Z'], does: 'Undo a dialogue change', when: 'outside a text field' }, { keys: ['Ctrl+Shift+Z', 'Ctrl+Y'], does: 'Redo', when: 'outside a text field' },
+    { keys: ['Esc'], does: 'Close sequence' },
   ] }] },
   sequence: { title: 'Sequence', groups: [{ title: 'Sequence', items: [{ keys: ['Esc'], does: 'Close sequence' }] }] },
   dialog: { title: 'Dialog', groups: [] },

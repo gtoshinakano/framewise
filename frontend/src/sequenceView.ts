@@ -70,7 +70,8 @@ export function staleText(reasons: StaleReason[]) {
   return `Written before ${parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts[parts.length - 1]}` : parts[0]}. Write it again to bring it up to date.`
 }
 
-export type Progress = { shots: number; written: number; ready: number; needWriting: number; running: number; queued: number; step: string | null }
+/** ``stale``: written shots whose inputs changed and that nothing is writing now (what Write stale shots queues). */
+export type Progress = { shots: number; written: number; ready: number; needWriting: number; stale: number; running: number; queued: number; step: string | null }
 
 export function progress(detail: SequenceDetail): Progress {
   const statuses = detail.shots.map(shotStatus)
@@ -79,6 +80,7 @@ export function progress(detail: SequenceDetail): Progress {
   return {
     shots: detail.shots.length, written: detail.shots.filter(shot => shot.result).length, ready: statuses.filter(status => status.key === 'ready').length,
     needWriting: statuses.filter(status => status.key === 'missing' || status.key === 'errors' || status.key === 'stale').length,
+    stale: detail.shots.filter(shot => shot.result && shot.stale.length > 0 && !shot.job).length,
     running: active.filter(job => job.status === 'running').length, queued: active.filter(job => job.status === 'queued').length,
     step: current ? current.step : null,
   }

@@ -41,7 +41,12 @@ test('the stage follows the two-click flow', () => {
   assert.equal(stage(detail({ sequence: { cuts_changed: false, cuts_missing: true } })).key, 'recreate')
   assert.equal(stage(detail()).key, 'ready')
   assert.deepEqual(progress(detail({ shots: [shot(1), shot(2, { result: null })], jobs: [{ status: 'queued', step: 'shot' }] })),
-    { shots: 2, written: 1, ready: 1, needWriting: 1, running: 0, queued: 1, step: 'shot' })
+    { shots: 2, written: 1, ready: 1, needWriting: 1, stale: 0, running: 0, queued: 1, step: 'shot' })
+})
+
+test('only written, stale shots that nothing is writing count for Write stale shots', () => {
+  const counts = progress(detail({ shots: [shot(1, { stale: ['plan'] }), shot(2, { stale: ['plan'], job: 'queued' }), shot(3, { result: null }), shot(4, { stale: ['bible'], result: { check: { ok: false } } })] }))
+  assert.deepEqual([counts.stale, counts.needWriting], [2, 3])
 })
 
 test('a hard cut inside speech offers only the positions that are possible, with signed moves', () => {

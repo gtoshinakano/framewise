@@ -10,7 +10,7 @@ edited the result by hand.
 import math
 import re
 
-from . import outfit_library, sequence_compile, sequence_evidence, sequence_prompt, sequence_timeline, still_vocabulary, unregistered
+from . import outfit_library, pose_detail, sequence_compile, sequence_evidence, sequence_prompt, sequence_timeline, still_vocabulary, unregistered
 from .assistant import h3_prompt
 
 FRAMING = """You are the director of a short video of at most three minutes that re-creates a sequence of an episode with AI, shot by shot. Each shot is generated on its own: first a still image of its opening frame, then a MiniMax H3 video of at most 15 seconds that animates that still in sync with the ORIGINAL audio of the episode. The original audio is kept unchanged under the whole video, so it is the spine every decision follows.
@@ -153,8 +153,8 @@ One JSON object:
 - scene and scenario_reference (a picture of the place that the generator receives, when there is one).
 - shot: its number, its length in seconds, its cut (and part, when the app divides a cut longer than one take), its intent from the plan, initial_frame (whether the opening still is the cut's first frame or a later moment of it), opens and closes: how the shot meets its neighbours (see TIMING AT THE EDGES), and beats: at_most is the most beats this shot may have and each_longer_than the seconds every beat must last beyond the end of the one before it (beat 1 beyond second 0).
 - previous_shot and next_shot: what surrounds this shot. ends_with is how the analysis says the previous shot's characters end, opens_with is how the opening frame of the next shot shows them, and hands_over is the state the previous shot was written to end in.
-- characters: the named characters that appear in the covered cuts, with the bible's anchors and outfit (and outfit_names, the named outfits the bible gives that character) and the user's notes.
-- cuts: the evidence for the shot's own cut. plays_at is when that cut's picture and audio run on THIS shot's clock. first_frame describes the cut's opening still; each character in it may carry pose_detail: state (standing, sitting ...), torso and head facing as a view of the camera with the screen side it turns toward, eyes, looking_at (who or what the character looks at) and check (a disagreement the app found inside those facts). motion is the motion direction: summary, camera, per character activity, travel, motion, gaze (where the eyes and head go, and when), objects (what the character touches, holds or moves), speaking (yes, no, unclear), emotion and end, state_correction when the clip shows a different state than the still read, plus events whose seconds are already on this shot's clock, each with a kind (body, gaze, mouth, expression, object, travel, camera). cut_summary is a written brief of the cut (its seconds count from the start of the cut, not of this shot, and it holds no spoken words) and user_decisions are the user's answers to open review points. A neighbouring cut appears only when this shot borrows some of its audio to keep a phrase whole; its picture is not shown.
+- characters: the named characters that appear in the covered cuts, with the bible's anchors and outfit (and outfit_names, the named outfits the bible gives that character; outfits serve the subjects' anchors only, never the still) and the user's notes.
+- cuts: the evidence for the shot's own cut. plays_at is when that cut's picture and audio run on THIS shot's clock. first_frame describes the cut's opening still (a character marked in_opening_frame: not recognizable stays out of the still); each character in it may carry pose_detail: state (standing, sitting ...), torso and head facing as a view of the camera with the screen side it turns toward, eyes, looking_at (who or what the character looks at) and check (a disagreement the app found inside those facts). motion is the motion direction: summary, camera, per character activity, travel, motion, gaze (where the eyes and head go, and when), objects (what the character touches, holds or moves), speaking (yes, no, unclear), emotion and end, state_correction when the clip shows a different state than the still read, plus events whose seconds are already on this shot's clock, each with a kind (body, gaze, mouth, expression, object, travel, camera). cut_summary is a written brief of the cut (its seconds count from the start of the cut, not of this shot, and it holds no spoken words) and user_decisions are the user's answers to open review points. A neighbouring cut appears only when this shot borrows some of its audio to keep a phrase whole; its picture is not shown.
 - Each own cut can also contain keyframes (states and visible changes) and performance_beats (staged acting and delivery hints). Their times are already on this shot's clock. States immediately before zero or after the end are reference poses, not new events. Still camera is the Cut summary's camera and finish. The app adds it verbatim to the still, never to H3. Use it to describe the depth of field, textures, palette, lighting and atmosphere of the frozen image.
 - dialogue: the lines heard during this shot, with id, t (start and end on this shot's clock), the speaker and how the speaker is known. With dialogue_reviewed these words, speakers and seconds were fixed by the user and are final. subtitles_for_meaning_only appears only when the dialogue was not reviewed; it may help you understand the words, never show them.
 - speakers: one entry per speaker heard in this shot: the lines and seconds they speak, and per covered cut whether they are on screen there, whether their mouth visibly moves (yes, no, unclear) and whether that cut's picture is this shot's picture. A neighbouring cut whose audio this shot borrows is marked not shown: this shot's own picture goes on over those seconds. fixed_by_user lists time ranges in which the user decided how the speaker is heard.
@@ -168,7 +168,10 @@ Speech and its timing come only from the dialogue. The cut_summary and the motio
 ## WHAT YOU WRITE
 - subjects: every character or person who is visible at any point of the shot, the most important first, at most 5. name is the exact name from "characters"; for someone without a record use a short visual label such as "the shop clerk", never a guessed name. anchors: 3 to 6 large visible features that identify the character at any angle and distance (build, hair, main garment and colour) and agree with the bible and the first frame; small accessories (hairpins, clips, jewellery, badges, buttons) are not anchors, the character sheet carries them. keep: what must stay identical to that character's reference, as one clause.
 - picture_line: who is where in the opening still, in one sentence, with only what is visible in it. keep_picture: what the video must preserve from the opening still (composition, palette, lighting), as one clause.
-- still: the opening frame as ONE frozen moment for an image generator. shot: size, angle, camera height and where the frame crops the subject. placement: for each visible person, in words, their depth layer (foreground, midground or background), their screen position (screen-left, centre or screen-right, relative to the others and to objects), their body state, which way the torso faces and which way the head points as a view of the camera with the screen side it turns toward, where the eyes look and at whom or what. When two or more people are visible, name the layers explicitly: who is in the foreground, who is in the midground (only when three or more people stand at different depths) and who is in the background, or that they share one layer; never leave the depth of a person to be guessed. Take these from pose_detail, the first frame's positions and the user's answers, never from your own reading of the free text, and say them in words from the KEYWORDS below, never as degrees (an image generator does not understand degrees); pose_detail already gives torso, head and eyes in those words. When state_correction says the clip shows motion from the first second, place the character in that state caught mid-motion. subjects: for each visible person the expression and the hands, and the outfit only as a very short reference of a few words: the outfit's name from outfit_names, or else its main garment and colour. The character sheet sent with the still shows the full outfit, so never describe garments in detail (construction, materials, trims, small accessories); add only a state of the clothes that a sheet cannot show (a jacket open, sleeves rolled up, a bag carried). A person without a character record gets one short phrase for the clothes. Not placement. layout: the setting's foreground, midground and background and which person stands in front of or behind what. setting. lighting: source, direction, softness, time of day, palette, highlights and shadows. Write 140 to 300 words across the still's fields when there is evidence to support them, as concrete connected visual prose for Qwen-Image-2.1. Start from the subject and frozen pose, establish the setting and spatial layers, then describe framing, lighting, atmosphere and photographic detail (skin, surfaces and reflections where visible). Make screen direction and depth unambiguous. No lettering, and no style or medium words (the still is a photograph through the camera of its Cut summary).
+- still: the opening frame as ONE frozen moment for an image generator. shot: size, angle, camera height and where the frame crops the subject. placement: for each visible person, in words, their depth layer (foreground, midground or background), their screen position (screen-left, centre or screen-right, relative to the others and to objects), their body state, which way the torso faces and which way the head points as a view of the camera with the screen side it turns toward, where the eyes look and at whom or what. When two or more people are visible, name the layers explicitly: who is in the foreground, who is in the midground (only when three or more people stand at different depths) and who is in the background, or that they share one layer; never leave the depth of a person to be guessed. Take these from pose_detail, the first frame's positions and the user's answers, never from your own reading of the free text, and say them in words from the KEYWORDS below, never as degrees (an image generator does not understand degrees); pose_detail already gives torso, head and eyes in those words. When state_correction says the clip shows motion from the first second, place the character in that state caught mid-motion. subjects: for each visible person the expression and the hands. Not placement, and no clothes (see CLOTHES IN THE STILL). layout: the setting's foreground, midground and background and which person stands in front of or behind what. setting. lighting: source, direction, softness, time of day, palette, highlights and shadows. Write 140 to 300 words across the still's fields when there is evidence to support them, as concrete connected visual prose for Qwen-Image-2.1. Start from the subject and frozen pose, establish the setting and spatial layers, then describe framing, lighting, atmosphere and photographic detail (skin, surfaces and reflections where visible). Make screen direction and depth unambiguous. No lettering, and no style or medium words (the still is a photograph through the camera of its Cut summary).
+  - CLOTHES IN THE STILL: the character sheet sent with the still is the only source of a character's clothes, and any word about them in the still competes with that sheet. So no still field names, describes or hints at what a person listed in "characters" wears: no outfit name, no garment, colour, fabric, pattern, accessory or state of the clothes, and no "wearing", "dressed in" or "outfit". Something held or carried in the hand (a phone, a bag, a cup) is a prop and is described as one. Only a person without a character record (not in "characters", or marked unregistered) gets one short phrase for the clothes, because nothing else shows them.
+  - WHO IS IN THE STILL: describe only the people the opening frame lets you recognize. A person whose first_frame entry says in_opening_frame: not recognizable is left out of every still field: no name, no pose, no gaze, no expression. So is a person whom the attached opening frame shows only as a blur, an indistinct shape, a sliver at the edge of the frame or a figure too small to recognize, even when the evidence lists them. A visible fragment (a hand at the edge of the frame, the back of a shoulder) may be described as that fragment, without a name. Describe a partly visible person by the visible parts only: no eyes, expression or gaze for a face the frame does not show, no torso for a body it does not show. When nobody can be recognized, the still describes the place, the objects and the light, and placement says that no person is visible. Such a person can still be a subject of the shot and appear later in the beats.
+  - GAZE IN THE STILL: """ + pose_detail.GAZE_RULE + """ For every placed person whose head is visible, placement gives the gaze as a screen direction and a named target: "looks toward screen-left at Sakuta". People acting in a scene look at whom they interact with: the speaker at the listener, the listener at the speaker, two people who talk with each other at each other; who talks to whom comes from dialogue, speakers, cut_summary, user_decisions and the neighbouring shots. A person alone in the frame during a conversation looks toward the partner off screen, named, on the side the head turns ("toward Mai, off screen at screen-right"). Assume that partner also when pose_detail says none, off_screen or unclear; keep an object as the target only when the evidence names one. Never write that anyone looks into the camera, at the lens or at the viewer, unless the shot is a point-of-view shot: then still.shot says point-of-view.
 - summary: one sentence with what happens in the shot and how the camera behaves.
 - shot_line: shot size, angle and who is where at the start, in one or two sentences. framing_lock: one short sentence that locks the crop you gave in still.shot, naming the same upper and lower edge of the frame and ending with "never wider" (or "never closer" for a wide shot); it must agree with still.shot. light: one sentence on the light.
 - camera: move is ONE of static, push_in, pull_out, pan_left, pan_right, truck_left, truck_right, tilt_up, tilt_down, pedestal_up, pedestal_down, arc, tracking, shake. If the motion evidence says static, use static. amplitude is small, medium or large; speed is slow, medium or fast. detail is one optional sentence on where the move ends or what it reveals; leave it empty for a static shot.
@@ -238,7 +241,13 @@ Return JSON only."""
 REFERENCE_PICTURE_NOTE = """
 
 ## THE ATTACHED PICTURE
-One picture is attached after the input, named "reference frame": the frame the user chose in reference_frame. It is the only picture you see. Use it only for staging: who is present, where each person stands (depth layer and screen side), body pose, facing, gestures, expression, gaze, the objects present and the layout of the setting. It is a frame of the source and its look is not the look of the video: never describe its rendering, outlines, colours, shading, texture or proportions, and never name a medium or a style. Subtitles or other text in it are not part of the scene."""
+One picture is attached after the input, named "reference frame": the frame the user chose in reference_frame. Use it only for staging: who is present, where each person stands (depth layer and screen side), body pose, facing, gestures, expression, gaze, the objects present and the layout of the setting. It is a frame of the source and its look is not the look of the video: never describe its rendering, outlines, colours, shading, texture or proportions, and never name a medium or a style. Subtitles or other text in it are not part of the scene."""
+
+# Appended to SHOT_SYSTEM when the shot's opening still goes along as a picture (``sequence_pipeline.run_shot``).
+OPENING_PICTURE_NOTE = """
+
+## THE ATTACHED OPENING FRAME
+One picture is attached after the input, named "opening frame": the frame the still re-creates (shot.initial_frame.picture_attached). Use it for who can be recognized in the still (see WHO IS IN THE STILL), where each person stands (depth layer and screen side), their pose and facing, and where they look; where it and the text disagree about these, the picture wins. It is a frame of the source and its look is not the look of the video: never describe its rendering, outlines, colours, shading, texture or proportions, and never name a medium or a style. Subtitles or other text in it are not part of the scene. Clothes stay out of the still whatever the picture shows (see CLOTHES IN THE STILL)."""
 
 REVIEW_SYSTEM = FRAMING + """
 
@@ -747,6 +756,62 @@ def _layer_problems(placement, subjects, roster):
     return problems
 
 
+CLOTHES = re.compile(r'\b(?:wear|wears|wearing|worn|dressed|outfits?)\b', re.IGNORECASE)
+CAMERA_GAZE = re.compile(r'\b(?:look|looks|looking|gaze|gazes|gazing|stare|stares|staring|eyes|eyeline|glances?|glancing)\b[^.;:,]{0,30}?\b(?:into|at|toward|towards)\s+(?:the\s+)?(?:camera|lens|viewer)\b'
+                         r'|\b(?:direct|straight)\s+(?:eye contact|gaze)\s+(?:with|at|into)\s+the\s+(?:camera|lens|viewer)\b', re.IGNORECASE)
+POINT_OF_VIEW = re.compile(r'\bpoint[- ]of[- ]view\b|\bPOV\b', re.IGNORECASE)
+SENTENCES = re.compile(r'[^.;!?\n]+')
+CONTINUES = re.compile(r'\s*(?:outfit|outfits|clothes|clothing|wearing|wears|dressed|she|he|her|his|they|their|both|each)\b', re.IGNORECASE)
+
+
+OUT_OF_PICTURE = re.compile(r'\boff[- ]?screen\b|\bout of (?:the )?frame\b|\bnot visible\b|\boutside the frame\b', re.IGNORECASE)
+
+
+def _names_in(text, names, roster):
+    """Which of ``names`` a text names, by full name or by a name word no other roster character shares."""
+    everyone = list(dict.fromkeys([*(person['name'] for person in roster), *names]))
+    numbered = [{'number': number, 'name': name, 'kind': 'character'} for number, name in enumerate(everyone, 1)]
+    wanted = set(names)
+    return sorted({subject['name'] for alias, subject in sequence_prompt._aliases(numbered)
+                   if subject['name'] in wanted and re.search(r'(?<!\w)' + re.escape(alias) + r'(?!\w)', text, re.IGNORECASE)})
+
+
+def _still_problems(still, roster, hidden=()):
+    """A generated still: no clothes for a character with a sheet, nobody the opening frame does not show, nobody looking into the camera."""
+    problems = []
+    sheeted = [person['name'] for person in roster if not person.get('unregistered') and not unregistered.is_card(person['name'] or '')]
+    outfits = {name.casefold(): person['name'] for person in roster for name in person.get('outfit_names') or [] if isinstance(name, str) and name.strip()}
+    for key, text in still.items():
+        for name, owner in outfits.items():
+            if text and re.search(r'(?<!\w)' + re.escape(name) + r'(?!\w)', text, re.IGNORECASE):
+                problems.append(f'still.{key} names an outfit of {owner}; leave clothes out of the still, the character sheet carries them')
+    for key in ('subjects', 'placement'):
+        last = []
+        for sentence in SENTENCES.findall(still.get(key) or ''):
+            word = CLOTHES.search(sentence)
+            named = _names_in(sentence, sheeted, roster)
+            if not named and CONTINUES.match(sentence):
+                named = last  # "Mai: calm. Outfit: white shirt." or "She wears ..." still speaks of the character named before
+            last = named or last
+            if word and named:
+                problems.append(f'still.{key} describes what {", ".join(named)} wear ("{word.group(0)}"); leave every character\'s clothes out of the still, '
+                                'the character sheet carries them (a held object is a prop and may stay)')
+    people = ' '.join(still.get(key) or '' for key in ('subjects', 'placement'))
+    if not POINT_OF_VIEW.search(still.get('shot') or ''):
+        found = CAMERA_GAZE.search(people)
+        if found:
+            problems.append(f'still says someone looks into the camera ("{found.group(0)}"); actors look at whom they interact with: write the screen direction and the '
+                            'person or thing they look at, or "just past the camera at" that person; only a point-of-view shot (say so in still.shot) looks into the camera')
+    if hidden:
+        # A sentence about a hidden person alone describes them; one where a visible character looks at them, or that says they are out of the picture, does not.
+        others = [name for name in sheeted if name not in hidden]
+        shown = sorted({name for sentence in SENTENCES.findall(people) if not OUT_OF_PICTURE.search(sentence)
+                        for name in _names_in(sentence, list(hidden), roster) if not _names_in(sentence, others, roster)})
+        if shown:
+            problems.append(f'still describes {", ".join(shown)}, who cannot be recognized in the opening frame (in_opening_frame); describe the still without them')
+    return problems
+
+
 REFERENCE_SNAP = 0.05  # how far a beat end may sit from the reference second and still be the beat that arrives there (a rounded number)
 SHOT_END_SLACK = 0.05  # a last beat written this close to the shot's length ends at that length
 
@@ -838,7 +903,7 @@ def _voices(output, shot, dialogue, subjects, errors):
     return voices
 
 
-def validate_shot(output, shot, bible, roster, scenario, dialogue, generated=False, reference=None):
+def validate_shot(output, shot, bible, roster, scenario, dialogue, generated=False, reference=None, hidden=()):
     """Check and normalise one shot's direction, render it and apply the H3 format rules.
 
     ``roster`` are the named characters of the covered cuts and ``dialogue`` the resolved lines of the
@@ -847,6 +912,8 @@ def validate_shot(output, shot, bible, roster, scenario, dialogue, generated=Fal
     revision of a shot written before that key existed may leave it empty. ``reference`` is the shot's
     reference keyframe (``sequence_reference.resolve``): the app sets it, so a ``reference_frame`` in
     ``output`` is never read; a model's answer with a reference must describe it in ``reference_line``.
+    A model's still never dresses a character with a sheet, never looks into the camera outside a point-of-view
+    shot and never describes the people in ``hidden`` (``sequence_evidence.opening_visibility``).
     """
     if not isinstance(output, dict):
         _fail(['The answer must be one JSON object'])
@@ -946,6 +1013,8 @@ def validate_shot(output, shot, bible, roster, scenario, dialogue, generated=Fal
             errors.append(f'{field} {h3_prompt.style_error(found)}; call the result "the video" or "the shot"')
     if generated and content['still']['placement']:
         errors.extend(_layer_problems(content['still']['placement'], content['subjects'], roster))
+    if generated:
+        errors.extend(_still_problems(content['still'], roster, hidden))
     if errors:
         _fail(errors)
     _, verdict, _ = sequence_prompt.build(shot, content, bible, roster, scenario, dialogue)

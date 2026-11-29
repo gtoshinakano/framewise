@@ -32,6 +32,7 @@ class SequenceRunInput(BaseModel):
     step: Literal['compile', 'direct', 'bible', 'plan', 'shots', 'review']
     shot_keys: list[str] | None = Field(default=None, max_length=200, description='Only these shots (step shots); omitted writes every shot that needs it.')
     only_missing: bool = Field(default=True, description='With step shots and no shot_keys: skip shots that are written, current and pass the format check.')
+    stale_only: bool = Field(default=False, description='With step shots and no shot_keys: write only shots that have a prompt which is stale; missing shots and format errors are left alone.')
     instruction: str = Field(default='', max_length=4000, description='A correction for the shots being written.')
     instruction_source: Literal['user', 'review'] = Field(
         default='user', description="user: the user's own instruction, which every later rewrite of that shot keeps following. review: a suggestion of the automatic review, used for this rewrite only.")
@@ -175,7 +176,7 @@ def run_sequence(sequence_id: str, body: SequenceRunInput):
     if 'reference_frame' in body.model_fields_set:
         reference = body.reference_frame.ordinal if body.reference_frame else None
     job_ids = edit(lambda conn: sequence_edit.queue(conn, require(conn, sequence_id), body.step, body.shot_keys, body.only_missing, body.instruction,
-                                                    instruction_source=body.instruction_source, reference=reference))
+                                                    instruction_source=body.instruction_source, reference=reference, stale_only=body.stale_only))
     return {'queued': len(job_ids), 'job_ids': job_ids}
 
 
@@ -195,6 +196,14 @@ def extend_sequence(sequence_id: str):
 @router.post('/sequences/{sequence_id}/cancel')
 def cancel_sequence_jobs(sequence_id: str):
     jobs = edit(lambda conn: sequence_edit.cancel(conn, require(conn, sequence_id)))
+    worker.after_cancel(jobs)
+    return {'cancelled': len(jobs)}
+
+
+@router.post('/sequences/{sequence_id}/shots/{shot_key}/cancel', responses={404: {'description': 'Nothing is queued or being written for this shot.'}})
+def cancel_shot_job(sequence_id: str, shot_key: str):
+    """Stop writing one shot. The other shots keep being written; the batch and a queued review stop waiting for it."""
+    jobs = edit(lambda conn: sequence_edit.cancel_shot(conn, require(conn, sequence_id), shot_key))
     worker.after_cancel(jobs)
     return {'cancelled': len(jobs)}
 

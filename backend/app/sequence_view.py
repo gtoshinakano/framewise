@@ -104,7 +104,8 @@ def stale_reasons(current, shot, row):
     if not row or not current['bible']:
         return []
     saved = store.loads(row['settings_json'], {}).get('hashes') or {}
-    now = evidence.shot_hashes(current['ctx'], current['bible'], shot)
+    # Shots written before line-id-free fingerprints are compared in the form they were saved in.
+    now = evidence.shot_hashes(current['ctx'], current['bible'], shot, legacy=saved.get('v') != evidence.HASH_VERSION)
     return [part for part in ('plan', 'bible', 'evidence') if saved.get(part) != now[part]]
 
 
@@ -118,6 +119,7 @@ def shot_result(row):
             'origin': row['origin'], 'model_id': row['model_id'], 'job_id': row['job_id'], 'parent_id': row['parent_id'], 'created_at': row['created_at'],
             'instruction': settings.get('instruction'), 'instruction_source': settings.get('instruction_source'), 'trigger': settings.get('trigger'),
             'reference_frame_source': settings.get('reference_frame_source'), 'reference_picture': settings.get('reference_picture'),
+            'opening_picture': settings.get('opening_picture'), 'hidden_in_still': settings.get('hidden_in_still'),
             'completed_by_app': settings.get('completed_by_app'),
             'assistant_summary': (settings.get('assistant_edit') or {}).get('summary')}
 

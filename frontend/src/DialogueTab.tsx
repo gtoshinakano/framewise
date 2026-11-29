@@ -1,11 +1,12 @@
 import { CharacterSelect } from './CharacterSelect'
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { AlertTriangle, Check, Crosshair, LoaderCircle, Merge, Minus, Pause, Play, Plus, RefreshCw, Save, Scissors, Trash2, Undo2, WandSparkles, X } from 'lucide-react'
-import { applyVoice, changed, counts, diff, isNew, lineAt, mergeNext, nudge, payload, problemsById, sameContent, setEdge, setSpeaker, setText, speakerOptions, splitAt, visibleLines, type Filter } from './compilationView'
+import { AlertTriangle, Check, Crosshair, LoaderCircle, Merge, Minus, Pause, Play, Plus, Redo2, RefreshCw, Save, Scissors, Trash2, Undo2, WandSparkles, X } from 'lucide-react'
+import { applyVoice, changed, counts, diff, emptyHistory, gapAt, handAdded, insertLine, isNew, lineAt, mergeNext, nudge, payload, problemsById, record, redoStep, sameContent, setEdge, setSpeaker, setText, speakerOptions, splitAt, uncovered, undoStep, visibleLines, type Filter, type UndoHistory } from './compilationView'
 import DialogueTimeline from './DialogueTimeline'
 import { boundaryMarkers, limits, lineColour, openingFrame, placePoint, pointWarnings, samePoints, type Marker } from './dialogueTimeline'
 import { PlayerSlot, usePlayer, usePlayerValue } from './SourcePlayer'
 import { sequenceApi, type Compilation, type CompiledLine, type SequenceCut, type SequenceDetail, type ShotPoint } from './sequenceApi'
+type DialogueSource = SequenceDetail['compilation']['source'][number]
 import { clock } from './sequenceView'
 import { TimecodeInput } from './TimecodeInput'
 
@@ -35,10 +36,14 @@ function TimeEdit({ label, value, onChange, onNudge, onPlayhead }: { label: stri
   </span>
 }
 
+/** What a row edit changes: names the undo step, and edits of the same field in a row are one step. */
+type Edited = 'start' | 'end' | 'speaker' | 'words' | 'subtitle'
+type SourceLine = DialogueSource
+
 type RowProps = {
   projectId: string; line: CompiledLine; selected: boolean; active: boolean; playing: boolean; colour: string; shotsInside: string; problems: string[]; duration: number; added: boolean
   options: { value: string; label: string }[]; characters: { id: string; name: string }[]
-  onSelect: (id: string) => void; onPlay: (line: CompiledLine) => void; onEdit: (id: string, edit: (line: CompiledLine) => CompiledLine) => void
+  onSelect: (id: string) => void; onPlay: (line: CompiledLine) => void; onEdit: (id: string, edit: (line: CompiledLine) => CompiledLine, what: Edited) => void
   onMerge: (id: string) => void; onSplit: (id: string) => void; onDelete: (id: string) => void; playhead: () => number
 }
 
@@ -51,11 +56,12 @@ const Row = memo(function Row({ projectId, line, selected, active, playing, colo
     <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
       <button type="button" className="btn btn-quiet !px-2 !py-1 !text-[11px]" onClick={() => onPlay(line)} aria-pressed={playing}
         title={playing ? 'Pause (Space)' : 'Play this line of the source video (Space)'}>{playing ? <><Pause size={12} /> Pause</> : <><Play size={12} /> Play</>}</button>
-      <TimeEdit label={`${line.id} start`} value={line.t0} onChange={value => onEdit(line.id, item => setEdge(item, 't0', value, duration))} onNudge={delta => onEdit(line.id, item => nudge(item, 't0', delta, duration))} onPlayhead={() => onEdit(line.id, item => setEdge(item, 't0', playhead(), duration))} />
+      <TimeEdit label={`${line.id} start`} value={line.t0} onChange={value => onEdit(line.id, item => setEdge(item, 't0', value, duration), 'start')} onNudge={delta => onEdit(line.id, item => nudge(item, 't0', delta, duration), 'start')} onPlayhead={() => onEdit(line.id, item => setEdge(item, 't0', playhead(), duration), 'start')} />
       <span className="muted text-[11px]">to</span>
-      <TimeEdit label={`${line.id} end`} value={line.t1} onChange={value => onEdit(line.id, item => setEdge(item, 't1', value, duration))} onNudge={delta => onEdit(line.id, item => nudge(item, 't1', delta, duration))} onPlayhead={() => onEdit(line.id, item => setEdge(item, 't1', playhead(), duration))} />
+      <TimeEdit label={`${line.id} end`} value={line.t1} onChange={value => onEdit(line.id, item => setEdge(item, 't1', value, duration), 'end')} onNudge={delta => onEdit(line.id, item => nudge(item, 't1', delta, duration), 'end')} onPlayhead={() => onEdit(line.id, item => setEdge(item, 't1', playhead(), duration), 'end')} />
       <span className="muted font-mono text-[10px]">{(line.t1 - line.t0).toFixed(1)} s · {line.id}{line.speaker_label ? ` · ${line.speaker_label}` : ''}</span>
       {added && <Chip tone="good" title="A line of the cut you added; review it before saving">new</Chip>}
+      {handAdded(line) && <Chip tone="good" title="A line you added; it is kept once you save">added by you</Chip>}
       {edited && <Chip tone="busy" title="The words differ from the recognised text">corrected</Chip>}
       {line.confidence === 'low' && <Chip tone="warn" title={line.note || 'Qwen was not sure'}>unsure</Chip>}
       {line.continues_next && <Chip tone="warn" title="This utterance continues in the next line">continues</Chip>}
@@ -68,20 +74,32 @@ const Row = memo(function Row({ projectId, line, selected, active, playing, colo
     </div>
     <div className="mt-2 grid gap-3 md:grid-cols-[13rem_minmax(0,1fr)]">
       <div className="space-y-2">
-        <CharacterSelect imageIds={Object.fromEntries(characters.map(person => [person.name, person.id]))} projectId={projectId} className="field !py-1.5 !text-xs" aria-label={`Speaker of ${line.id}`} value={line.character || ''} onChange={event => onEdit(line.id, item => setSpeaker(item, event.target.value || null, characters))}>
+        <CharacterSelect openOnHover={false} imageIds={Object.fromEntries(characters.map(person => [person.name, person.id]))} projectId={projectId} className="field !py-1.5 !text-xs" aria-label={`Speaker of ${line.id}`} value={line.character || ''} onChange={event => onEdit(line.id, item => setSpeaker(item, event.target.value || null, characters), 'speaker')}>
           {options.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
         </CharacterSelect>
       </div>
       <div className="min-w-0 space-y-1.5">
-        <textarea lang="ja" className="field resize-y !py-1.5 text-[13px] leading-6" rows={Math.max(2, Math.ceil(line.text.length / 40))} aria-label={`Words of ${line.id}`} value={line.text} onChange={event => onEdit(line.id, item => setText(item, event.target.value))} />
+        <textarea lang="ja" className="field resize-y !py-1.5 text-[13px] leading-6" rows={Math.max(2, Math.ceil(line.text.length / 40))} aria-label={`Words of ${line.id}`} value={line.text} placeholder={line.text ? undefined : 'Write the words of this line'} onChange={event => onEdit(line.id, item => setText(item, event.target.value), 'words')} />
         {edited && <p className="text-[11px] leading-5 text-[#8b93a3]"><span className="mr-1">Recognised:</span>{marks.map((part, index) => part.kind === 'same' ? <span key={index}>{part.text}</span>
           : part.kind === 'del' ? <del key={index} className="rounded bg-[#3d2025] px-0.5 text-[#ffaaa7]">{part.text}</del> : <ins key={index} className="rounded bg-[#173a2b] px-0.5 text-[#9ff0c8] no-underline">{part.text}</ins>)}</p>}
         {line.subtitle_text && line.subtitle_text !== line.text && <p className="text-[11px] leading-5 text-[#8b93a3]"><span className="mr-1">Subtitle:</span><span className="text-[#c9cfda]">{line.subtitle_text}</span>
-          <button type="button" className="ml-2 text-[#e0a96d] underline" onClick={() => onEdit(line.id, item => setText(item, item.subtitle_text || item.text))}>Use subtitle</button></p>}
+          <button type="button" className="ml-2 text-[#e0a96d] underline" onClick={() => onEdit(line.id, item => setText(item, item.subtitle_text || item.text), 'subtitle')}>Use subtitle</button></p>}
         {line.note && <p className="text-[11px] leading-5 text-[#8b93a3]">Qwen: {line.note}</p>}
         {problems.map(problem => <p key={problem} role="alert" className="text-[11px] text-[#ffaaa7]">{problem}</p>)}
       </div>
     </div>
+  </li>
+})
+
+/** The space between two lines: add a line there, or restore a transcript line the dialogue no longer has (one deleted by mistake). */
+const Gap = memo(function Gap({ index, restore, disabled, onAdd }: { index: number; restore: SourceLine[]; disabled: boolean; onAdd: (index: number, from?: SourceLine) => void }) {
+  const button = 'inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold disabled:opacity-40'
+  return <li className="group flex min-h-6 flex-wrap items-center gap-1.5 py-0.5">
+    <button type="button" disabled={disabled} className={`${button} text-[#8b93a3] opacity-40 hover:bg-[#272e3a] hover:text-white hover:opacity-100 focus-visible:opacity-100 group-hover:opacity-100`}
+      onClick={() => onAdd(index)} title="Add a line here (it starts at the playhead when the playhead is in this gap)"><Plus size={11} /> Add line</button>
+    {restore.map(item => <button key={item.id} type="button" disabled={disabled} className={`${button} max-w-full bg-[#173a2b] text-[#9ff0c8] hover:bg-[#1f4a37]`} onClick={() => onAdd(index, item)}
+      title={`The transcript has this line (${item.t0.toFixed(1)}–${item.t1.toFixed(1)} s) but the dialogue does not: add it back`}>
+      <Undo2 size={11} className="shrink-0" /><span className="truncate">Restore “{item.text}”</span></button>)}
   </li>
 })
 
@@ -141,7 +159,27 @@ export default function DialogueTab({ projectId, detail, working, act, run, onCo
   const result = view.result
   const duration = detail.timeline?.duration ?? info.duration
   const player = usePlayer()
-  const [draft, setDraft] = useState<Compilation | null>(result ? result.content : null)
+  const [draft, setDraftState] = useState<Compilation | null>(result ? result.content : null)
+  // Undo and redo of the draft: every change goes through `change` (or `replace` when it comes from the server).
+  const draftRef = useRef(draft)
+  const history = useRef<UndoHistory<Compilation>>(emptyHistory())
+  const [, setHistoryVersion] = useState(0)
+  const setDraft = useCallback((next: Compilation | null) => { draftRef.current = next; setDraftState(next) }, [])
+  const change = useCallback((label: string, update: (current: Compilation) => Compilation, key?: string) => {
+    const current = draftRef.current
+    if (!current) return
+    const next = update(current)
+    if (next === current || sameContent(next, current)) return
+    history.current = record(history.current, current, label, Date.now(), key)
+    setDraft(next)
+    setHistoryVersion(version => version + 1)
+  }, [setDraft])
+  /** The draft replaced as a whole (the original transcript, a new compilation); undo brings the previous one back. */
+  const replace = useCallback((next: Compilation | null, label: string) => {
+    const current = draftRef.current
+    if (current && next && !sameContent(current, next)) { history.current = record(history.current, current, label, Date.now()); setHistoryVersion(version => version + 1) }
+    setDraft(next)
+  }, [setDraft])
   const [baseId, setBaseId] = useState<string | undefined>(result?.id)
   const [original, setOriginal] = useState<Compilation | null>(result?.content ?? null)
   const [selected, setSelected] = useState<string | null>(null)
@@ -150,11 +188,11 @@ export default function DialogueTab({ projectId, detail, working, act, run, onCo
   const sourceChanged = !!result && baseId !== undefined && result.id !== baseId && dialogueDirty
   useEffect(() => {
     if (result && result.id !== baseId && !dialogueDirty) {
-      setDraft(result.content)
+      replace(result.content, 'load the new dialogue')
       setOriginal(result.content)
       setBaseId(result.id)
     }
-  }, [result, baseId, dialogueDirty])
+  }, [result, baseId, dialogueDirty, replace])
   useEffect(() => { player.setRange({ start: info.start_time, end: info.end_time }) }, [player, info.start_time, info.end_time])
   // The shot boundaries placed on the timeline: a draft until saved, reset when the saved ones change.
   const savedKey = JSON.stringify(info.shot_points ?? [])
@@ -189,10 +227,71 @@ export default function DialogueTab({ projectId, detail, working, act, run, onCo
   const busy = working
   const playhead = useCallback(() => player.time() - info.start_time, [player, info.start_time])
 
-  const edit = useCallback((id: string, change: (line: CompiledLine) => CompiledLine) => setDraft(current => current && { ...current, lines: current.lines.map(line => line.id === id ? change(line) : line) }), [])
-  const merge = useCallback((id: string) => setDraft(current => current && { ...current, lines: mergeNext(current.lines, current.lines.findIndex(line => line.id === id)) }), [])
-  const split = useCallback((id: string) => { const time = playhead(); setDraft(current => current && { ...current, lines: splitAt(current.lines, current.lines.findIndex(line => line.id === id), time) }) }, [playhead])
-  const remove = useCallback((id: string) => setDraft(current => current && { ...current, lines: current.lines.filter(line => line.id !== id) }), [])
+  const edit = useCallback((id: string, update: (line: CompiledLine) => CompiledLine, what: Edited) =>
+    change(what === 'subtitle' ? `use the subtitle for ${id}` : `change the ${what} of ${id}`, current => ({ ...current, lines: current.lines.map(line => line.id === id ? update(line) : line) }),
+      what === 'words' || what === 'start' || what === 'end' ? `${what}:${id}` : undefined), [change])
+  const merge = useCallback((id: string) => change(`merge ${id} with the next line`, current => ({ ...current, lines: mergeNext(current.lines, current.lines.findIndex(line => line.id === id)) })), [change])
+  const split = useCallback((id: string) => { const time = playhead(); change(`split ${id}`, current => ({ ...current, lines: splitAt(current.lines, current.lines.findIndex(line => line.id === id), time) })) }, [change, playhead])
+  const remove = useCallback((id: string) => change(`delete ${id}`, current => ({ ...current, lines: current.lines.filter(line => line.id !== id) })), [change])
+  // Add a line before `lines[index]`: empty in the gap (from the playhead when it is there), or a copy of a transcript line.
+  const add = useCallback((index: number, from?: SourceLine) => {
+    let id = ''
+    change(from ? `restore “${from.text.slice(0, 24)}”` : 'add a line', current => {
+      const voice = from && current.voices.find(item => item.speaker_label === from.speaker_label)
+      const at = from ? { t0: Math.max(0, from.t0), t1: Math.min(duration, from.t1), text: from.text.trim(), speaker_label: from.speaker_label, character: voice?.character ?? null, character_context_id: voice?.character_context_id ?? null }
+        : gapAt(current.lines, index, duration, playhead())
+      const lines = insertLine(current.lines, index, at)
+      id = lines[Math.min(index, current.lines.length)].id
+      return { ...current, lines }
+    })
+    if (!id) return
+    setSelected(id)
+    requestAnimationFrame(() => {
+      const row = document.getElementById(`line-${id}`)
+      row?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+      if (!from) row?.querySelector('textarea')?.focus()
+    })
+  }, [change, duration, playhead])
+  const undo = useCallback(() => {
+    const current = draftRef.current
+    const step = current && undoStep(history.current, current)
+    if (!step) return
+    history.current = step.history
+    setDraft(step.value)
+    setHistoryVersion(version => version + 1)
+  }, [setDraft])
+  const redo = useCallback(() => {
+    const current = draftRef.current
+    const step = current && redoStep(history.current, current)
+    if (!step) return
+    history.current = step.history
+    setDraft(step.value)
+    setHistoryVersion(version => version + 1)
+  }, [setDraft])
+  const undoLabel = history.current.past.at(-1)?.label
+  const redoLabel = history.current.future.at(-1)?.label
+  // Ctrl+Z / Ctrl+Shift+Z (or Ctrl+Y) anywhere in the tab; a text field keeps its own undo of what is typed in it.
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.defaultPrevented) return
+      const key = event.key.toLowerCase()
+      const again = (key === 'z' && event.shiftKey) || (key === 'y' && !event.shiftKey)
+      if (key !== 'z' && !again) return
+      const target = event.target as HTMLElement | null
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) return
+      if (document.querySelectorAll('[aria-modal="true"]').length > 1 || working) return
+      event.preventDefault()
+      if (again) redo(); else undo()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [undo, redo, working])
+  // Transcript lines no dialogue line covers, offered between the lines where they belong.
+  const restorable = useMemo(() => {
+    const out = new Map<number, SourceLine[]>()
+    for (const { index, line } of uncovered(lines, view.source, duration)) out.set(index, [...(out.get(index) ?? []), line])
+    return out
+  }, [lines, view.source, duration])
   // Play a line, or pause it while it plays; pressed again inside the line, it goes on from the playhead.
   const playingRef = useRef<string | null>(null)
   const play = useCallback((line: CompiledLine) => {
@@ -263,7 +362,7 @@ export default function DialogueTab({ projectId, detail, working, act, run, onCo
     if (window.confirm('Use the original transcript as the dialogue? Your previous compilation stays in history.')) void act('use-source', async () => {
       const saved = await sequenceApi.useSourceDialogue(info.id)
       setOriginal(saved.compilation?.result?.content ?? null)
-      setDraft(saved.compilation?.result?.content ?? null)
+      replace(saved.compilation?.result?.content ?? null, 'use the original transcript')
       setBaseId(saved.compilation?.result?.id)
       return saved
     })
@@ -294,7 +393,7 @@ export default function DialogueTab({ projectId, detail, working, act, run, onCo
   return <div className="grid min-h-0 flex-1 gap-4 overflow-y-auto p-5 lg:grid-cols-[minmax(0,24rem)_15rem_minmax(0,1fr)] lg:overflow-hidden" onKeyDown={onKeyDown}>
     <aside className="scrollbar min-h-0 space-y-4 lg:overflow-y-auto lg:pr-1">
       <PlayerSlot className="aspect-video">{!proxyReady && <div className="absolute inset-0 grid place-items-center bg-black/80 p-4 text-center text-xs text-[#aeb5c1]">The preview video is not ready yet.</div>}</PlayerSlot>
-      <p className="muted text-[11px] leading-5">Playhead <PlayheadClock origin={info.start_time} /> in the sequence. <kbd className="rounded bg-[#262b35] px-1">J</kbd>/<kbd className="rounded bg-[#262b35] px-1">K</kbd> move between lines, <kbd className="rounded bg-[#262b35] px-1">Space</kbd> plays or pauses the selected line. The crosshair next to a time sets it to the playhead. On the timeline, drag a shot to place where it starts.</p>
+      <p className="muted text-[11px] leading-5">Playhead <PlayheadClock origin={info.start_time} /> in the sequence. <kbd className="rounded bg-[#262b35] px-1">J</kbd>/<kbd className="rounded bg-[#262b35] px-1">K</kbd> move between lines, <kbd className="rounded bg-[#262b35] px-1">Space</kbd> plays or pauses the selected line, <kbd className="rounded bg-[#262b35] px-1">Ctrl+Z</kbd>/<kbd className="rounded bg-[#262b35] px-1">Ctrl+Shift+Z</kbd> undo and redo (outside a text field). <strong className="font-semibold">Add line</strong> between two lines adds one; a transcript line the dialogue lost shows there as <strong className="font-semibold">Restore</strong>. The crosshair next to a time sets it to the playhead. On the timeline, drag a shot to place where it starts.</p>
       {marker && <BoundaryCard marker={marker} markers={markers} cuts={cuts} lines={lines} origin={info.start_time} duration={duration} disabled={busy}
         onPlace={place} onRelease={release} onClose={() => setSelectedMarker(null)} onSave={!draft && pointsDirty ? () => void save() : undefined} />}
       {draft && <section aria-label="Voices" className="rounded-xl border hairline bg-[#1b202a] p-4" inert={working}>
@@ -302,7 +401,7 @@ export default function DialogueTab({ projectId, detail, working, act, run, onCo
         <p className="muted mb-3 text-[11px] leading-5">Decide who owns each voice once; it is applied to every line of that voice, and the bible keeps your decision.</p>
         {voices.length ? <ul className="space-y-2">{voices.map(({ label, voice, count }) => <li key={label} className="flex items-center gap-2">
           <span className="min-w-0 flex-1"><span className="block truncate font-mono text-[11px]">{label}</span><span className="muted text-[10px]">{count} line{count === 1 ? '' : 's'}{voice?.reason ? ` · ${voice.reason}` : ''}</span></span>
-          <CharacterSelect imageIds={Object.fromEntries(characters.map(person => [person.name, person.id]))} projectId={projectId} className="field !w-36 !py-1 !text-xs" aria-label={`Character for ${label}`} value={voice?.character || ''} onChange={event => setDraft(current => current && applyVoice(current, label, event.target.value || null, characters))}>
+          <CharacterSelect imageIds={Object.fromEntries(characters.map(person => [person.name, person.id]))} projectId={projectId} className="field !w-36 !py-1 !text-xs" aria-label={`Character for ${label}`} value={voice?.character || ''} onChange={event => change(`set the voice ${label}`, current => applyVoice(current, label, event.target.value || null, characters))}>
             {options.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
           </CharacterSelect></li>)}</ul> : <p className="muted text-xs">No voice labels in this range.</p>}
       </section>}
@@ -327,6 +426,12 @@ export default function DialogueTab({ projectId, detail, working, act, run, onCo
           <Chip tone="busy">{stats.changed} corrected</Chip>
           <div className="flex gap-1 rounded-lg border hairline p-0.5" role="tablist" aria-label="Filter lines">{([['all', `All ${stats.total}`], ['review', 'To review'], ['changed', 'Corrected']] as const).map(([value, text]) =>
             <button key={value} role="tab" aria-selected={filter === value} onClick={() => setFilter(value)} className={`rounded-md px-2.5 py-1 !text-[11px] font-semibold ${filter === value ? 'bg-[#3a2f1f] text-white' : 'text-[#aeb5c1] hover:text-white'}`}>{text}</button>)}</div>
+          <span className="flex">
+            <button type="button" className="rounded p-1.5 text-[#aeb5c1] hover:bg-[#272e3a] hover:text-white disabled:opacity-40" disabled={busy || !undoLabel} onClick={undo}
+              aria-label={undoLabel ? `Undo: ${undoLabel}` : 'Undo'} title={undoLabel ? `Undo: ${undoLabel} (Ctrl+Z)` : 'Nothing to undo'}><Undo2 size={14} /></button>
+            <button type="button" className="rounded p-1.5 text-[#aeb5c1] hover:bg-[#272e3a] hover:text-white disabled:opacity-40" disabled={busy || !redoLabel} onClick={redo}
+              aria-label={redoLabel ? `Redo: ${redoLabel}` : 'Redo'} title={redoLabel ? `Redo: ${redoLabel} (Ctrl+Shift+Z)` : 'Nothing to redo'}><Redo2 size={14} /></button>
+          </span>
         </>}
         {!speechHint && addButton}
       </header>
@@ -338,7 +443,7 @@ export default function DialogueTab({ projectId, detail, working, act, run, onCo
         <span className="min-w-0 flex-1">Speech runs on past the end of the sequence into cut {nextCut.number}: “{speechHint.text_before}” <strong className="text-white">“{speechHint.words_after}”</strong></span>{addButton}</p>}
 
       {compileJob && <p role="status" className="flex items-center gap-2 px-4 py-2 text-xs text-[#d6c8ff]"><LoaderCircle size={14} className="animate-spin" aria-hidden />{compileJob.stage === 'Inputs changed, restarting' ? 'Restarting with your changes' : compileJob.status === 'queued' ? 'Dialogue compilation queued' : compileJob.stage}</p>}
-      {sourceChanged && <p role="alert" className="bg-[#4a3a17] px-4 py-2 text-xs text-[#ffd59a]">The saved dialogue changed. Copy any edits you want to keep, then <button type="button" className="underline" onClick={() => { if (result) { setDraft(result.content); setOriginal(result.content); setBaseId(result.id) } }}>load the current dialogue</button>.</p>}
+      {sourceChanged && <p role="alert" className="bg-[#4a3a17] px-4 py-2 text-xs text-[#ffd59a]">The saved dialogue changed. Copy any edits you want to keep, then <button type="button" className="underline" onClick={() => { if (result) { replace(result.content, 'load the current dialogue'); setOriginal(result.content); setBaseId(result.id) } }}>load the current dialogue</button>.</p>}
       {!draft ? <div className="flex flex-1 flex-col items-center justify-center gap-3 p-10 text-center">
           <WandSparkles size={22} className="text-[#e0a96d]" /><p className="text-sm font-semibold">The dialogue has not been compiled yet</p>
           {failedJob?.error && <p role="alert" className="max-w-md text-xs leading-5 text-[#ffaaa7]">The last attempt failed: {failedJob.error}</p>}
@@ -346,10 +451,15 @@ export default function DialogueTab({ projectId, detail, working, act, run, onCo
           <div className="flex gap-2"><button type="button" className="btn btn-primary !text-xs" disabled={busy} onClick={() => void run('compile')}><WandSparkles size={13} /> Compile dialogue</button><button type="button" className="btn btn-quiet !text-xs" disabled={busy} onClick={useOriginal}>Use the original transcript</button></div>
         </div>
           : <>
-            <ol className="scrollbar min-h-0 flex-1 space-y-2 overflow-y-auto p-3" aria-label="Dialogue lines" inert={working}>
-              {shown.map(line => <Row projectId={projectId} key={line.id} line={line} selected={selected === line.id} active={activeId === line.id} playing={!paused && playingId === line.id}
-                colour={colours.get(line.id) ?? lineColour(0)} shotsInside={inside.get(line.id) ?? ''} problems={problems[line.id] || []} duration={duration} added={isNew(line, newFrom)} options={options} characters={characters}
-                onSelect={setSelected} onPlay={play} onEdit={edit} onMerge={merge} onSplit={split} onDelete={remove} playhead={playhead} />)}
+            <ol className={`scrollbar min-h-0 flex-1 overflow-y-auto p-3 ${filter === 'all' ? '' : 'space-y-2'}`} aria-label="Dialogue lines" inert={working}>
+              {shown.map((line, index) => {
+                const row = <Row projectId={projectId} key={line.id} line={line} selected={selected === line.id} active={activeId === line.id} playing={!paused && playingId === line.id}
+                  colour={colours.get(line.id) ?? lineColour(0)} shotsInside={inside.get(line.id) ?? ''} problems={problems[line.id] || []} duration={duration} added={isNew(line, newFrom)} options={options} characters={characters}
+                  onSelect={setSelected} onPlay={play} onEdit={edit} onMerge={merge} onSplit={split} onDelete={remove} playhead={playhead} />
+                // With every line shown, the list index is the draft index, so a gap knows where a new line goes.
+                return filter === 'all' ? [<Gap key={`gap-${line.id}`} index={index} restore={restorable.get(index) ?? []} disabled={busy} onAdd={add} />, row] : row
+              })}
+              {filter === 'all' && <Gap key="gap-end" index={lines.length} restore={restorable.get(lines.length) ?? []} disabled={busy} onAdd={add} />}
               {!shown.length && <li className="muted p-6 text-center text-sm">{lines.length ? 'No line matches this filter.' : 'Nobody speaks in this range.'}</li>}
             </ol>
             {draft.open_questions.length > 0 && <div className="shrink-0 border-t hairline px-4 py-2"><p className="label !mb-1">Dialogue questions</p><ul className="list-disc space-y-0.5 pl-5 text-xs leading-5 text-[#ffd59a]">{draft.open_questions.map((question, index) => <li key={index}>{question}</li>)}</ul></div>}

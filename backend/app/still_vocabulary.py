@@ -32,6 +32,8 @@ STILL_GUIDE = (
     ('still.lighting', ('lighting.source', 'lighting.direction', 'lighting.hardness', 'lighting.color_temperature', 'lighting.contrast', 'lighting.shadow')),
 )
 # Beats are acting over time. Spoken-word lists (action.communication, mouth.activity) stay out: the voices of a shot decide who speaks.
+# Words of the dictionary a still never offers: actors look at whom they interact with, almost never into the camera (``pose_detail.GAZE_RULE``).
+OMIT = {'eyes.gaze_direction': ('directly into the camera',), 'eyes.gaze_target': ('the camera',)}
 BEATS_GUIDE = (
     ('beats', ('hand.gesture', 'action.locomotion', 'action.object_interaction', 'action.character_interaction')),
 )
@@ -68,7 +70,7 @@ def block(guide):
     """A guide as prompt text: one heading per part and one line per list."""
     lines = []
     for part, paths in guide:
-        rows = [f"- {path}: {'; '.join(words)}" for path, words in ((path, values(path)) for path in paths) if words]
+        rows = [f"- {path}: {'; '.join(words)}" for path, words in ((path, [word for word in values(path) if word not in OMIT.get(path, ())]) for path in paths) if words]
         if rows:
             lines += [part, *rows]
     return '\n'.join(lines)

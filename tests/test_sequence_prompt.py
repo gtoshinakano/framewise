@@ -3,7 +3,7 @@ import copy
 import unittest
 
 import tests.test_sequence_pipeline as pipeline_tests
-from app import sequence_direction as direction, sequence_evidence, sequence_prompt, sequence_timeline
+from app import pose_detail, sequence_direction as direction, sequence_evidence, sequence_prompt, sequence_timeline
 from app.assistant import h3_prompt
 
 BIBLE = {'spoken_language': 'Japanese'}
@@ -277,7 +277,7 @@ class RenderTest(unittest.TestCase):
             validate('Mai Sakurajima stands in the foreground facing the camera.')
         validate('The platform is empty.')  # nobody placed, nothing to require
         for rule in ('who is in the foreground, who is in the midground (only when three or more people stand at different depths) and who is in the background',
-                     'the outfit only as a very short reference of a few words', 'The character sheet sent with the still shows the full outfit'):
+                     'CLOTHES IN THE STILL', 'the only source of a character\'s clothes', 'WHO IS IN THE STILL', 'GAZE IN THE STILL', pose_detail.GAZE_RULE):
             self.assertIn(rule, direction.SHOT_SYSTEM)
 
     def test_bible_and_review_validators(self):

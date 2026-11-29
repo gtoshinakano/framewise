@@ -99,8 +99,9 @@ export function needsReview(line: CompiledLine) {
 
 export type Filter = 'all' | 'review' | 'changed'
 
+/** The words differ from the recognised text; a line added by hand has none to differ from. */
 export function changed(line: CompiledLine) {
-  return line.text.trim() !== line.original_text.trim()
+  return !!line.original_text.trim() && line.text.trim() !== line.original_text.trim()
 }
 
 /** A line of a cut added at the end of the sequence (`newFrom`, seconds on the sequence clock, is where the range ended before);
@@ -157,4 +158,82 @@ export function sameContent(a: Compilation, b: Compilation) {
 /** The line being spoken at a sequence time, if any. */
 export function lineAt(lines: CompiledLine[], time: number) {
   return lines.find(line => time >= line.t0 && time < line.t1)
+}
+
+/** A line the person added in this draft (the server numbers it C… once saved). */
+export function handAdded(line: CompiledLine) {
+  return line.id.startsWith('new')
+}
+
+/** Where a line added at `index` (before `lines[index]`) goes: the silence between its neighbours, from the playhead
+ *  when it lies there, at most 3 s; else one second after the previous line (lines may overlap; the server sorts them by time). */
+export function gapAt(lines: CompiledLine[], index: number, duration: number, playhead?: number) {
+  const start = lines[index - 1]?.t1 ?? 0, end = lines[index]?.t0 ?? duration
+  if (end - start >= MIN_LINE) {
+    const from = playhead != null && playhead >= start && playhead <= end - MIN_LINE ? playhead : start
+    return { t0: round(from), t1: round(Math.min(end, from + 3)) }
+  }
+  const t1 = Math.min(duration, start + 1)
+  return { t0: round(Math.max(0, Math.min(start, t1 - 1))), t1: round(t1) }
+}
+
+let added = 0
+/** Insert a new line before `lines[index]`; without `text` it is empty, so the row asks for the words before saving. */
+export function insertLine(lines: CompiledLine[], index: number, at: { t0: number; t1: number; text?: string; speaker_label?: string; character?: string | null; character_context_id?: string | null }): CompiledLine[] {
+  const taken = new Set(lines.map(line => line.id))
+  let id = ''
+  do { id = `new${++added}` } while (taken.has(id))
+  const text = at.text ?? ''
+  const line: CompiledLine = { id, t0: round(at.t0), t1: round(at.t1), text, original_text: text, subtitle_text: null, speaker_label: at.speaker_label ?? '',
+    character: at.character ?? null, character_context_id: at.character_context_id ?? null, continues_next: false, confidence: 'high', note: '',
+    source_ids: [], subtitle_ids: [], parts: text ? spread(text, at.t0, at.t1) : [] }
+  const position = Math.max(0, Math.min(lines.length, index))
+  return [...lines.slice(0, position), line, ...lines.slice(position)]
+}
+
+type SourceLine = { id: string; t0: number; t1: number; text: string; speaker_label: string }
+
+/** Transcript lines no dialogue line covers any more (a line deleted by mistake), each with the position a restored
+ *  copy takes in `lines`: before the first line whose middle comes after the transcript line's middle. */
+export function uncovered(lines: CompiledLine[], source: SourceLine[], duration: number) {
+  const out: { index: number; line: SourceLine }[] = []
+  for (const item of source) {
+    const length = item.t1 - item.t0
+    if (!item.text.trim() || length <= 0 || item.t1 <= 0 || item.t0 >= duration) continue
+    // Covered when dialogue lines hold at least half of its time (a merged or split line still holds it).
+    const held = lines.reduce((sum, line) => sum + Math.max(0, Math.min(line.t1, item.t1) - Math.max(line.t0, item.t0)), 0)
+    if (held >= 0.5 * length) continue
+    const middle = (item.t0 + item.t1) / 2
+    const index = lines.findIndex(line => (line.t0 + line.t1) / 2 > middle)
+    out.push({ index: index < 0 ? lines.length : index, line: item })
+  }
+  return out
+}
+
+/** Undo history of the dialogue draft: whole snapshots, newest last. Edits of the same field in a row
+ *  (typing words, nudging one edge) are one step while they keep coming within `MERGE_MS`. */
+export type UndoStep<T> = { value: T; label: string; key?: string; at: number }
+export type UndoHistory<T> = { past: UndoStep<T>[]; future: UndoStep<T>[] }
+export const MERGE_MS = 1500
+const MAX_STEPS = 200
+
+export function emptyHistory<T>(): UndoHistory<T> { return { past: [], future: [] } }
+
+/** Record `before` (the value an edit replaced); a new edit ends the redo branch. */
+export function record<T>(history: UndoHistory<T>, before: T, label: string, now: number, key?: string): UndoHistory<T> {
+  const last = history.past[history.past.length - 1]
+  if (key && last && last.key === key && now - last.at < MERGE_MS) return { past: [...history.past.slice(0, -1), { ...last, at: now }], future: [] }
+  return { past: [...history.past, { value: before, label, key, at: now }].slice(-MAX_STEPS), future: [] }
+}
+
+export function undoStep<T>(history: UndoHistory<T>, current: T) {
+  const step = history.past[history.past.length - 1]
+  if (!step) return null
+  return { value: step.value, label: step.label, history: { past: history.past.slice(0, -1), future: [...history.future, { value: current, label: step.label, at: 0 }] } }
+}
+
+export function redoStep<T>(history: UndoHistory<T>, current: T) {
+  const step = history.future[history.future.length - 1]
+  if (!step) return null
+  return { value: step.value, label: step.label, history: { past: [...history.past, { value: current, label: step.label, at: 0 }], future: history.future.slice(0, -1) } }
 }

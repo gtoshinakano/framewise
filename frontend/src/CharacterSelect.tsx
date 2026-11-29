@@ -7,7 +7,7 @@ import type { Cut, Episode, Project } from './api'
 import type { TargetDetections } from './targetView'
 
 type Option = { value: string; label: string; disabled?: boolean; group?: string }
-type Props = { children: ReactNode; value: string; onChange: (event: ChangeEvent<HTMLSelectElement>) => void; projectId?: string; imageIds?: Record<string, string>; disabled?: boolean; required?: boolean; className?: string; 'aria-label'?: string }
+type Props = { children: ReactNode; value: string; onChange: (event: ChangeEvent<HTMLSelectElement>) => void; projectId?: string; imageIds?: Record<string, string>; disabled?: boolean; required?: boolean; className?: string; openOnHover?: boolean; 'aria-label'?: string }
 type Matcher = { id: string; character_context_id: string; state: string; cut_id: string; position: string }
 type Evidence = { pictures: Record<string, string>; counts: Record<string, number> }
 type DetectionRun = { detections: { position: string; character_context_id: string | null }[] } | null
@@ -87,7 +87,7 @@ function Avatar({ src, name }: { src?: string; name: string }) {
   useEffect(() => setFailed(false), [src])
   return <span className="grid h-12 w-12 shrink-0 place-items-center overflow-hidden rounded-md bg-[#303746] text-[#aeb5c1]">{src && !failed ? <img src={src} alt="" loading="lazy" className="h-full w-full object-cover" onError={() => setFailed(true)} /> : <UserRound size={22} aria-label={name ? undefined : 'No image'} />}</span>
 }
-export function CharacterSelect({ children, value, onChange, projectId, imageIds, disabled, required, className = '', 'aria-label': ariaLabel }: Props) {
+export function CharacterSelect({ children, value, onChange, projectId, imageIds, disabled, required, className = '', openOnHover = true, 'aria-label': ariaLabel }: Props) {
   const [open, setOpen] = useState(false)
   const [activeValue, setActiveValue] = useState(value)
   const [evidence, setEvidence] = useState<Evidence>(emptyEvidence)
@@ -157,7 +157,7 @@ export function CharacterSelect({ children, value, onChange, projectId, imageIds
   useEffect(() => { if (open) panel.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' }) }, [open, active])
   const root = trigger.current?.closest('dialog') || document.body
   const layout = className.split(' ').filter(part => /^(?:!?w-|min-w-|max-w-|flex-1|shrink-0|mt-)/.test(part)).join(' ' )
-  return <span className={`relative inline-block min-w-0 ${layout || 'w-full'}`} onMouseEnter={show} onMouseLeave={closeLater}>
+  return <span className={`relative inline-block min-w-0 ${layout || 'w-full'}`} onMouseEnter={openOnHover ? show : undefined} onMouseLeave={closeLater}>
     {required && <input tabIndex={-1} aria-hidden="true" required value={value} onChange={() => {}} onInvalid={event => { event.preventDefault(); trigger.current?.focus(); show() }} className="absolute h-px w-px opacity-0" />}
     <button ref={trigger} type="button" disabled={disabled} aria-label={ariaLabel} role="combobox" aria-expanded={open} aria-controls={id} aria-activedescendant={open ? `${id}-${active}` : undefined} className={`field flex w-full min-w-0 items-center gap-1.5 text-left disabled:opacity-50 ${className.replace(/(?:!?w-|min-w-|max-w-|flex-1|shrink-0|mt-)\S*/g, '')}`} onClick={() => { if (open) setOpen(false); else { setActiveValue(value); show() } }} onKeyDown={event => {
       if (event.key === 'ArrowDown' || event.key === 'ArrowUp') { event.preventDefault(); if (!open) { setActiveValue(value); show() } else move(event.key === 'ArrowDown' ? 1 : -1) }

@@ -1,16 +1,20 @@
 """Separate leased worker for per-cut visual analysis and prompt synthesis."""
 import base64
 import contextlib
+import http.client
+import io
 import json
 import logging
 import math
 import os
 import queue
 import re
+import socket
 import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -168,6 +172,46 @@ def check_summary_lease(job_id, owner):
         raise worker.LeaseLost("Job lease was lost")
 
 
+class _Abortable:
+    """A plain-HTTP request whose connection another thread can close.
+
+    llama-server answers a non-streaming request only once it has finished, so the reading thread is
+    blocked until then; closing the socket on cancellation makes the server drop that request's task
+    and frees its slot, without stopping the server and the other requests it serves.
+    """
+
+    def __init__(self, request, timeout):
+        self.request, self.timeout, self.connection, self.aborted = request, timeout, None, False
+        self.lock = threading.Lock()
+
+    def read(self):
+        parts = urllib.parse.urlsplit(self.request.full_url)
+        connection = http.client.HTTPConnection(parts.hostname, parts.port, timeout=self.timeout)
+        with self.lock:
+            if self.aborted:
+                raise OSError('Request cancelled')
+            self.connection = connection
+        try:
+            path = (parts.path or '/') + (f'?{parts.query}' if parts.query else '')
+            connection.request(self.request.get_method(), path, body=self.request.data, headers=dict(self.request.header_items()))
+            response = connection.getresponse()
+            if response.status >= 400:
+                raise urllib.error.HTTPError(self.request.full_url, response.status, response.reason, response.headers, io.BytesIO(response.read()))
+            return json.load(response)
+        except http.client.HTTPException as exc:
+            raise OSError(f'{type(exc).__name__}: {exc}') from exc  # callers retry connection failures as OSError, like urlopen's URLError
+        finally:
+            connection.close()
+
+    def abort(self):
+        with self.lock:
+            self.aborted = True
+            sock = self.connection.sock if self.connection else None
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+
+
 def request_json(request, cancel_check=None, timeout=180):
     def read():
         with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -176,24 +220,31 @@ def request_json(request, cancel_check=None, timeout=180):
         return read()
     # A blocking provider can outlive cancellation. Detach its read so the
     # worker can process the next job; it has no access to the database.
+    # A plain-HTTP server (this host's or the LAN's llama-server) also has its connection closed, which stops the generation.
+    abortable = _Abortable(request, timeout) if request.full_url.startswith('http://') else None
     result = queue.Queue(maxsize=1)
     def run():
         try:
-            result.put((True, read()))
+            result.put((True, abortable.read() if abortable else read()))
         except Exception as exc:
             result.put((False, exc))
     cancel_check()
     threading.Thread(target=run, daemon=True, name="summary-request").start()
-    while True:
-        try:
-            ok, value = result.get(timeout=0.5)
-        except queue.Empty:
+    try:
+        while True:
+            try:
+                ok, value = result.get(timeout=0.5)
+            except queue.Empty:
+                cancel_check()
+                continue
             cancel_check()
-            continue
-        cancel_check()
-        if not ok:
-            raise value
-        return value
+            if not ok:
+                raise value
+            return value
+    except (SummaryCancelled, worker.LeaseLost):
+        if abortable:
+            abortable.abort()
+        raise
 
 
 def retry_delay(seconds, cancel_check):

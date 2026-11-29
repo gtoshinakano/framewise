@@ -113,8 +113,62 @@ def confirm_compilation(conn, sequence, result_id, points=None):
     if points is not None:
         set_points(conn, sequence, points)
         sequence = store.get(conn, sequence['id'])
+    rebase_on_dialogue(conn, sequence)
     continue_extension(conn, sequence)
     return result_id
+
+
+DIALOGUE_MOVED = 'Moved by the app to where your saved dialogue puts the shot start.'
+
+
+def rebase_on_dialogue(conn, sequence):
+    """Put the plan's shots where the confirmed dialogue needs them, one hard cut at a time; returns the plan revision id or None.
+
+    A dialogue edit can move a shot start: the compilation aligned it to the speech (``timeline['dialogue_timing']``), or
+    the phrase a boundary kept whole grew or moved so that the start no longer fits. Instead of hiding every shot until the
+    sequence is planned again, only those boundaries move (to the dialogue's choice, else the app's default choice,
+    ``direction.default_choice``): the two shots beside each get new intervals and must be written again, every other
+    shot keeps its key and prompt. Boundaries the user placed are never moved. Nothing changes when the result would
+    still break a rule; ``sequence_view.state`` then asks to plan again, as before.
+    """
+    reviewed = sequence.get('reviewed_compilation_id')
+    current = sequence_view.state(conn, sequence)
+    row, plan, timeline = current['plan_row'], current['plan'], current['timeline']
+    if not reviewed or not row or not plan or not plan.get('shots') or current['changed'] or timeline is None or plan.get('compilation_id') == reviewed:
+        return None
+    if any(cut is None for cut, _ in sequence_timeline.groups(plan['shots'], timeline)):
+        return None
+    timing = timeline.get('dialogue_timing', {})
+    spans = plan['shots']
+    decisions = {item['after_cut_id']: item for item in plan.get('boundaries') or [] if isinstance(item, dict) and item.get('after_cut_id')}
+    for boundary in timeline['boundaries']:
+        if boundary.get('fixed'):
+            continue
+        starts = {cut['id']: parts[0]['start_time'] for cut, parts in sequence_timeline.groups(spans, timeline)}
+        at = starts.get(boundary['before_cut_id'])
+        held = sequence_timeline.choices_of(spans, timeline).get(boundary['id'])
+        fits = held in boundary['options'] and at is not None and abs(at - boundary['options'][held]['time']) < 0.002
+        item = timing.get(boundary['id'])
+        if item:
+            choice, reason = item['choice'], item.get('reason') or DIALOGUE_MOVED
+        elif not fits:
+            choice = direction.default_choice(boundary, current['ctx'], timeline, current['bible'] or {}) if boundary['speech'] else 'keep_cut'
+            reason = DIALOGUE_MOVED
+        else:
+            continue
+        if fits and held == choice:
+            continue
+        try:
+            # Not strict: the edit may have moved speech under the old start, which is the reason to move it.
+            spans = sequence_timeline.move_boundary(spans, timeline, boundary['id'], choice, strict=False)
+        except sequence_timeline.PlanError as exc:
+            log.info('Sequence %s: the shot start at %s does not fit the saved dialogue: %s', sequence['id'], boundary['id'], exc.errors)
+            return None
+        decisions[boundary['after_cut_id']] = {'after_cut_id': boundary['after_cut_id'], 'choice': choice, 'reason': reason, 'by': 'app'}
+    if spans == plan['shots'] or sequence_timeline.check_spans(spans, timeline):
+        return None
+    content = {**plan, 'shots': spans, 'boundaries': normal_decisions(list(decisions.values()), timeline), 'compilation_id': reviewed}
+    return revise(conn, sequence, row, content, provenance={'trigger': 'dialogue'}, current=current)
 
 
 def use_source_dialogue(conn, sequence):
@@ -135,7 +189,9 @@ def use_source_dialogue(conn, sequence):
         conn.execute('UPDATE sequences SET extension_json=? WHERE id=?', (extension_json, sequence['id']))
         sequence = {**sequence, 'extension_json': extension_json}
     conn.execute('UPDATE sequences SET reviewed_compilation_id=?,updated_at=CURRENT_TIMESTAMP WHERE id=?', (result_id, sequence['id']))
-    continue_extension(conn, {**sequence, 'reviewed_compilation_id': result_id})
+    sequence = {**sequence, 'reviewed_compilation_id': result_id}
+    rebase_on_dialogue(conn, sequence)
+    continue_extension(conn, sequence)
     return result_id
 
 
@@ -143,11 +199,21 @@ def needs_writing(view):
     return not view['result'] or bool(view['stale']) or not (view['result']['check'] or {}).get('ok')
 
 
+def is_stale(view):
+    """A written shot whose inputs changed since; a missing shot or one only failing the format check is not."""
+    return bool(view['result']) and bool(view['stale'])
+
+
 def queue_shot_views(conn, sequence, request, views):
+    """One shot job per view that needs writing (``request['stale_only']``: only the stale ones; ``only_missing`` false: every one)."""
+    def wanted(view):
+        if request.get('stale_only'):
+            return is_stale(view)
+        return needs_writing(view) or not request.get('only_missing', True)
     return [store.insert_job(conn, sequence, {key: value for key, value in request.items()
             if key in ('config', 'instruction', 'instruction_source', 'trigger')} |
             {'step': 'shot', 'shot_key': view['key'], 'batch': True})
-            for view in views if needs_writing(view) or not request.get('only_missing', True)]
+            for view in views if wanted(view)]
 
 
 KEEP = object()  # ``queue(reference=KEEP)``: the shot keeps the reference keyframe it has
@@ -169,7 +235,7 @@ def reference_payload(conn, sequence, step, shot_keys, ordinal):
         raise EditError(422, str(exc)) from exc
 
 
-def queue(conn, sequence, step, shot_keys=None, only_missing=True, instruction='', trigger=None, then_shots=False, instruction_source='user', reference=KEEP):
+def queue(conn, sequence, step, shot_keys=None, only_missing=True, instruction='', trigger=None, then_shots=False, instruction_source='user', reference=KEEP, stale_only=False):
     """Queue pipeline steps with their existing and newly requested prerequisites.
 
     ``reference`` is a reference keyframe chosen for the one shot in ``shot_keys``: a frame ordinal, or None to clear it;
@@ -221,10 +287,10 @@ def queue(conn, sequence, step, shot_keys=None, only_missing=True, instruction='
         waits = existing('compile', 'bible', 'plan')
         if shot_keys is None:
             if waits or parents or not store.current(conn, sequence_id, 'plan') or store.cuts_changed(sequence, cuts):
-                job_ids = [insert('shots', waits, only_missing=only_missing)]
+                job_ids = [insert('shots', waits, only_missing=only_missing, **({'stale_only': True} if stale_only else {}))]
             else:
                 current = sequence_view.state(conn, sequence)
-                job_ids = queue_shot_views(conn, sequence, {**request, 'only_missing': only_missing}, sequence_view.shot_views(current))
+                job_ids = queue_shot_views(conn, sequence, {**request, 'only_missing': only_missing, 'stale_only': stale_only}, sequence_view.shot_views(current))
         else:
             if not waits:
                 plan = store.current(conn, sequence_id, 'plan')
@@ -244,6 +310,31 @@ def queue(conn, sequence, step, shot_keys=None, only_missing=True, instruction='
 def cancel(conn, sequence):
     """Cancel every queued or running job of the sequence; a running one stops at its next checkpoint."""
     jobs = store.pending_jobs(conn, sequence['id'])
+    cancelled = worker.cancel_jobs(conn, jobs)
+    worker.sync_episode_status(conn, sequence['episode_id'])
+    return cancelled
+
+
+def cancel_shot(conn, sequence, shot_key):
+    """Stop writing one shot: cancel its queued or running job and leave every other job of the sequence alone.
+
+    The batch that queued it (``shots``) and a review that waits for it stop waiting for it first, so the
+    cancellation does not cascade to them (``worker.cancel_jobs`` cancels what depends on a cancelled job).
+    """
+    pending = store.pending_jobs(conn, sequence['id'])
+    jobs = [job for job in pending if job['step'] == 'shot' and job['shot_key'] == shot_key]
+    if not jobs:
+        raise EditError(404, 'Nothing is being written for this shot')
+    ids = {job['id'] for job in jobs}
+    for other in pending:
+        if other['id'] in ids:
+            continue
+        row = conn.execute('SELECT payload_json FROM jobs WHERE id=?', (other['id'],)).fetchone()
+        payload = json.loads(row['payload_json'])
+        waits = payload.get('depends_on') or []
+        if ids & set(waits):
+            payload['depends_on'] = [job_id for job_id in waits if job_id not in ids]
+            conn.execute('UPDATE jobs SET payload_json=? WHERE id=?', (json.dumps(payload, ensure_ascii=False), other['id']))
     cancelled = worker.cancel_jobs(conn, jobs)
     worker.sync_episode_status(conn, sequence['episode_id'])
     return cancelled
@@ -551,8 +642,10 @@ def revise(conn, sequence, row, content, origin='manual_edit', provenance=None, 
             voices = normal_plan_voices(content['voices'], current['timeline']) if 'voices' in content else (earlier.get('voices') or [])
             decisions = normal_decisions(content['boundaries'] if 'boundaries' in content else earlier.get('boundaries'), current['timeline'])
             saved = {'shots': spans, 'boundaries': decisions, 'notes': notes, **({'voices': voices} if voices else {})}
-            if earlier.get('compilation_id'):
-                saved['compilation_id'] = earlier['compilation_id']
+            # The dialogue the plan's shot starts follow: set by ``rebase_on_dialogue``, else kept from the revision it replaces.
+            compilation_id = content.get('compilation_id') if isinstance(content.get('compilation_id'), str) else earlier.get('compilation_id')
+            if compilation_id:
+                saved['compilation_id'] = compilation_id
             return store.save(conn, sequence['id'], 'plan', saved, origin=origin, settings=settings, expected_current=row['id'])
         if row['type'] == 'shot':
             if not current['bible']:

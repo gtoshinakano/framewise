@@ -536,12 +536,14 @@ def groups(spans, timeline):
     return found
 
 
-def move_boundary(spans, timeline, boundary_id, choice):
+def move_boundary(spans, timeline, boundary_id, choice, strict=True):
     """The plan's spans with one hard cut's boundary moved to another of its options.
 
     The other boundaries, every intent and scene, and the parts of cuts that do not touch this boundary stay as they are.
+    ``strict=False`` also accepts spans that break a rule (a dialogue edit moved speech under this boundary); the moved
+    spans must pass every rule either way.
     """
-    problems = check_spans(spans, timeline)
+    problems = check_spans(spans, timeline) if strict else []
     if problems:
         raise PlanError(problems)
     position = next((index for index, boundary in enumerate(timeline['boundaries']) if boundary['id'] == boundary_id), None)

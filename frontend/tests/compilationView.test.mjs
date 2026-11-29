@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { applyVoice, changed, counts, diff, isNew, lineProblems, mergeNext, needsReview, nudge, setSpeaker, setText, splitAt, visibleLines } from '../src/compilationView.ts'
+import { applyVoice, changed, counts, diff, emptyHistory, gapAt, handAdded, insertLine, isNew, lineProblems, mergeNext, MERGE_MS, needsReview, nudge, record, redoStep, setSpeaker, setText, splitAt, uncovered, undoStep, visibleLines } from '../src/compilationView.ts'
 
 const line = (id, t0, t1, text, extra = {}) => ({ id, t0, t1, text, original_text: text, subtitle_text: null, speaker_label: 'SPEAKER_01', character: 'Hero', character_context_id: 'h',
   continues_next: false, confidence: 'high', note: '', source_ids: [`s${id}`], subtitle_ids: [], parts: [{ t0, t1, text }], ...extra })
@@ -76,4 +76,57 @@ test('lines of an added cut are new and count as lines to review', () => {
   assert.deepEqual(counts(lines, 4), { total: 4, review: 3, changed: 0, added: 2 })
   assert.deepEqual(counts(lines), { total: 4, review: 1, changed: 0, added: 0 })
   assert.deepEqual(visibleLines(lines, 'review', 4).map(item => item.id), ['C2', 'C3', 'C4'])
+})
+
+test('a line added in a gap fills the silence between its neighbours, from the playhead when it is there', () => {
+  const lines = [line('C1', 1, 2, 'はい'), line('C2', 6, 7, 'いいえ')]
+  assert.deepEqual(gapAt(lines, 1, 10), { t0: 2, t1: 5 })
+  assert.deepEqual(gapAt(lines, 1, 10, 4.5), { t0: 4.5, t1: 6 })
+  assert.deepEqual(gapAt(lines, 0, 10), { t0: 0, t1: 1 })
+  assert.deepEqual(gapAt(lines, 2, 10), { t0: 7, t1: 10 })
+  // No room between touching lines: one second after the previous one, overlapping is allowed.
+  assert.deepEqual(gapAt([line('C1', 1, 2, 'a'), line('C2', 2, 3, 'b')], 1, 10), { t0: 2, t1: 3 })
+  assert.deepEqual(gapAt([line('C1', 0, 10, 'a')], 1, 10), { t0: 9, t1: 10 })
+})
+
+test('an inserted line goes where it was asked for, empty or as a copy of a transcript line', () => {
+  const lines = [line('C1', 1, 2, 'はい'), line('C2', 6, 7, 'いいえ')]
+  const empty = insertLine(lines, 1, { t0: 2, t1: 5 })
+  assert.deepEqual(empty.map(item => item.id.startsWith('new') ? 'new' : item.id), ['C1', 'new', 'C2'])
+  assert.ok(handAdded(empty[1]))
+  assert.equal(changed(empty[1]), false)
+  assert.deepEqual(lineProblems(empty[1], 10), ['Write the words, or delete the line'])
+  assert.equal(changed(setText(empty[1], 'こんにちは')), false)
+  const copy = insertLine(lines, 2, { t0: 7.5, t1: 8.5, text: 'またね', speaker_label: 'SPEAKER_02', character: 'Friend', character_context_id: 'f' })
+  assert.equal(copy[2].text, 'またね')
+  assert.equal(copy[2].character, 'Friend')
+  assert.equal(copy[2].parts.at(-1).t1, 8.5)
+  assert.notEqual(insertLine(empty, 0, { t0: 0, t1: 1 })[0].id, empty[1].id)
+})
+
+test('transcript lines the dialogue no longer covers are offered back where they belong', () => {
+  const source = [{ id: 'a', t0: 1, t1: 2, text: 'はい', speaker_label: 'S1' }, { id: 'b', t0: 3, t1: 4.5, text: '消えた', speaker_label: 'S2' }, { id: 'c', t0: 6, t1: 7, text: 'いいえ', speaker_label: 'S1' }]
+  const lines = [line('C1', 1, 2, 'はい'), line('C2', 6, 7, 'いいえ')]
+  assert.deepEqual(uncovered(lines, source, 10), [{ index: 1, line: source[1] }])
+  assert.deepEqual(uncovered([...lines.slice(0, 1), line('C9', 3, 4.4, '消えた'), lines[1]], source, 10), [])
+  assert.deepEqual(uncovered([], source, 10).map(item => item.index), [0, 0, 0])
+})
+
+test('undo and redo walk the draft back and forth; typing in one field is one step', () => {
+  let history = emptyHistory()
+  history = record(history, 'a', 'change the words of C1', 0, 'words:C1')
+  history = record(history, 'ab', 'change the words of C1', MERGE_MS - 1, 'words:C1')
+  assert.equal(history.past.length, 1)
+  history = record(history, 'abc', 'delete C2', MERGE_MS * 3)
+  assert.equal(history.past.length, 2)
+  let step = undoStep(history, 'abcd')
+  assert.equal(step.value, 'abc'); assert.equal(step.label, 'delete C2')
+  step = undoStep(step.history, step.value)
+  assert.equal(step.value, 'a')
+  assert.equal(undoStep(step.history, step.value), null)
+  const back = redoStep(step.history, step.value)
+  assert.equal(back.value, 'abc')
+  assert.equal(redoStep(back.history, back.value).value, 'abcd')
+  // A new edit after an undo ends the redo branch.
+  assert.equal(record(back.history, 'abc', 'split C1', MERGE_MS * 9).future.length, 0)
 })

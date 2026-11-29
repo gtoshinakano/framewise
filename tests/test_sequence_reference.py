@@ -318,22 +318,26 @@ class ReferenceFlowTest(pipeline_tests.SequenceBase):
 
         def chat(model, system, evidence, fields, **kwargs):
             seen.append((system, kwargs.get('images'), json.loads(evidence)))
-            return original(model, system.replace(direction.REFERENCE_PICTURE_NOTE, ''), evidence, fields, **kwargs)
+            return original(model, system.replace(direction.REFERENCE_PICTURE_NOTE, '').replace(direction.OPENING_PICTURE_NOTE, ''), evidence, fields, **kwargs)
 
         with patch.object(self, 'fake_chat', chat), patch('app.inference_worker.endpoint_vision', return_value=True), \
-                patch('app.assistant.images.keyframe_picture', return_value=b'jpeg') as cut:
+                patch('app.assistant.images.keyframe_picture', return_value=b'jpeg') as cut, patch('app.assistant.images.picture', return_value=b'open') as opening:
             self.rewrite(sequence_id, key, reference_frame={'ordinal': 144})
             system, pictures, evidence = seen[-1]
-            self.assertTrue(system.endswith(direction.REFERENCE_PICTURE_NOTE))
-            self.assertEqual(pictures, [(sequence_pipeline.REFERENCE_CAPTION, b'jpeg')])
+            # The opening still goes first, then the reference keyframe, each with its note.
+            self.assertTrue(system.endswith(direction.OPENING_PICTURE_NOTE + direction.REFERENCE_PICTURE_NOTE))
+            self.assertEqual(pictures, [(sequence_pipeline.OPENING_CAPTION, b'open'), (sequence_pipeline.REFERENCE_CAPTION, b'jpeg')])
             self.assertTrue(evidence['reference_frame']['picture_attached'])
+            self.assertTrue(evidence['shot']['initial_frame']['picture_attached'])
             cut.assert_called_with('c3', 144, 6.0)
+            opening.assert_called_with('c3', 'first')
             self.assertEqual(self.third(sequence_id)['result']['reference_picture'], 'attached')
             # A frame that cannot be cut never fails the shot: it is written from the text alone.
-            cut.side_effect = images.FrameError('The original video of this cut is not available')
+            cut.side_effect = opening.side_effect = images.FrameError('The original video of this cut is not available')
             self.rewrite(sequence_id, key)
             system, pictures, evidence = seen[-1]
-            self.assertEqual((pictures, evidence['reference_frame']['picture_attached'], system), (None, False, direction.SHOT_SYSTEM))
+            self.assertEqual((pictures, evidence['reference_frame']['picture_attached'], evidence['shot']['initial_frame']['picture_attached'], system),
+                             (None, False, False, direction.SHOT_SYSTEM))
             result = self.third(sequence_id)['result']
             self.assertTrue(result['reference_picture'].startswith('the frame could not be cut'))
             self.assertEqual(result['content']['reference_frame']['ordinal'], 144)

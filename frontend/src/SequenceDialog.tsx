@@ -138,6 +138,7 @@ export default function SequenceDialog({ projectId, sequenceId, episodeId, proxy
           {where.key === 'review' && <button type="button" className="btn btn-primary !px-3 !py-1.5 !text-xs" onClick={() => setTab('dialogue')}><Check size={13} /> Review dialogue</button>}
           {['direct', 'redirect', 'directing', 'analyse'].includes(where.key) && <button type="button" className="btn btn-primary !px-3 !py-1.5 !text-xs" disabled={!!working} onClick={() => void run('direct')} title="Queue the sequence bible and shot plan"><WandSparkles size={13} /> Direct sequence</button>}
           {(counts.needWriting > 0 || where.key === 'directing') && <button type="button" className="btn btn-primary !px-3 !py-1.5 !text-xs" disabled={!!working} onClick={() => void run('shots')} title="Writes missing and stale prompts and those failing the format check"><Sparkles size={13} /> Write shot prompts</button>}
+          {counts.stale > 0 && counts.stale !== counts.needWriting && <button type="button" className="btn btn-quiet !px-3 !py-1.5 !text-xs" disabled={!!working} onClick={() => void run('shots', { stale_only: true })} title="Rewrites only the written prompts that are stale; missing shots and format errors are left alone"><RefreshCw size={12} /> Write stale shots ({counts.stale})</button>}
           {detail.shots.some(shot => shot.result && shot.stale.length > 0) && <button type="button" className="btn btn-quiet !px-3 !py-1.5 !text-xs" disabled={!!working} onClick={() => void act('ready', () => sequenceApi.markReady(sequenceId))} title="Keep the written prompts as they are and stop marking them stale"><Check size={12} /> Mark stale shots ready</button>}
           {(counts.written > 0 || counts.step === 'shots' || counts.step === 'shot') && <button type="button" className="btn btn-quiet !px-3 !py-1.5 !text-xs" disabled={!!working} onClick={() => void run('review')} title={reviewing ? 'Review already queued' : 'Get suggestions on continuity, speech and timing'}><RefreshCw size={12} /> Review continuity</button>}
           {detail.review?.stale_reason && <StaleChip reason={detail.review.stale_reason} />}
@@ -158,8 +159,18 @@ export default function SequenceDialog({ projectId, sequenceId, episodeId, proxy
 
 type Act = (label: string, action: () => Promise<SequenceDetail | unknown>) => Promise<boolean>
 /** `reference_frame` goes only with one shot: a keyframe for the prompt's staging, or null to clear it; left out, the shot keeps its own. */
-type RunExtra = { shot_keys?: string[]; instruction?: string; reference_frame?: { ordinal: number } | null }
+type RunExtra = { shot_keys?: string[]; instruction?: string; reference_frame?: { ordinal: number } | null; stale_only?: boolean }
 type Run = (step: RunStep, extra?: RunExtra) => Promise<boolean>
+
+/** Stop writing one shot while its job is queued or running; the other shots keep being written. */
+function StopShot({ sequenceId, shot, working, act, compact = false }: { sequenceId: string; shot: SequenceShot; working: boolean; act: Act; compact?: boolean }) {
+  if (!shot.job) return null
+  const label = shot.job === 'running' ? 'Stop writing' : 'Cancel'
+  return <button type="button" className={compact ? 'rounded p-1 text-[#aeb5c1] hover:bg-[#3d2025] hover:text-[#ffaaa7] disabled:opacity-40' : 'btn btn-quiet !py-2 !text-xs'} disabled={working}
+    onClick={event => { event.stopPropagation(); void act('cancel-shot', () => sequenceApi.cancelShot(sequenceId, shot.key)) }}
+    aria-label={`${label} shot ${shot.index}`} title={shot.job === 'running' ? `Stop writing shot ${shot.index}; the other shots keep being written` : `Take shot ${shot.index} out of the queue`}>
+    <Square size={compact ? 11 : 12} />{compact ? null : ` ${label}`}</button>
+}
 
 function Panel({ title, subtitle, actions, children, className = '' }: { title: string; subtitle?: ReactNode; actions?: ReactNode; children: ReactNode; className?: string }) {
   return <section aria-label={title} className={`flex min-h-0 flex-col rounded-xl border hairline bg-[#1b202a] ${className}`}>
@@ -242,7 +253,7 @@ function DirectionTab({ detail, working, act, run, onOpenShot, onOpenDialogue }:
                 {edgeTags(shot).map(tag => <Tag key={tag.label} tone="busy" title={tag.title}>{tag.label}</Tag>)}
                 {shot.trim_seconds !== null && <Tag tone="idle" title={`Generated at ${shot.generate_seconds} s and trimmed to ${shot.trim_seconds} s`}>short</Tag>}
                 {shot.fixed_voices.length > 0 && <Tag tone="idle" title="You decided how some speakers are heard in this shot">your voices</Tag>}
-                <span className="ml-auto"><Tag tone={status.tone}>{status.label}</Tag></span>
+                <span className="ml-auto flex items-center gap-1"><Tag tone={status.tone}>{status.label}</Tag><StopShot sequenceId={sequence.id} shot={shot} working={working} act={act} compact /></span>
               </div>
               <p className="mt-2 text-[13px] leading-5">{shot.intent || <span className="muted">No intent written.</span>}</p>
               <p className="muted mt-1 text-[11px]">Initial frame: {frameText(shot)}{shot.lines.length ? ` · ${shot.lines.length} spoken line${shot.lines.length > 1 ? 's' : ''}` : ' · no speech'}</p>
@@ -338,14 +349,14 @@ function ShotsTab({ detail, selected, onSelect, proxyReady, working, act, run, o
       {detail.shots.map(shot => {
         const status = shotStatus(shot)
         const issues = issuesFor(detail.review?.content.issues, shot)
-        return <button key={shot.key} id={`shot-nav-${shot.key}`} type="button" onClick={() => onSelect(shot.key)} aria-current={selected?.key === shot.key} className={`flex w-full items-center gap-2.5 rounded-lg border p-2 text-left ${selected?.key === shot.key ? 'border-[#e0a96d] bg-[#2a2319]' : 'border-[#2f3643] bg-[#161b24] hover:border-[#5a4a35]'}`}>
+        return <div key={shot.key} className="relative"><button id={`shot-nav-${shot.key}`} type="button" onClick={() => onSelect(shot.key)} aria-current={selected?.key === shot.key} className={`flex w-full items-center gap-2.5 rounded-lg border p-2 text-left ${shot.job ? 'pr-8' : ''} ${selected?.key === shot.key ? 'border-[#e0a96d] bg-[#2a2319]' : 'border-[#2f3643] bg-[#161b24] hover:border-[#5a4a35]'}`}>
           <img src={shotFrameUrl(detail.sequence.id, shot.key)} alt="" loading="lazy" className="h-12 w-20 shrink-0 rounded bg-black object-cover" />
           <span className="min-w-0 flex-1">
             <span className="flex items-center gap-1.5"><span className="text-xs font-semibold">Shot {shot.index}</span><Tag tone={status.tone}>{status.label}</Tag>{issues.length > 0 && <Tag tone="warn">{issues.length} suggestion{issues.length > 1 ? 's' : ''}</Tag>}</span>
             <span className="muted block truncate font-mono text-[10px]">{clock(shot.t0)}–{clock(shot.t1)} · {shot.duration.toFixed(1)} s{shot.result?.generation_seconds ? ` · written in ${took(shot.result.generation_seconds)}` : ''}</span>
             <span className="muted block truncate text-[10px]">{shot.intent}</span>
           </span>
-        </button>
+        </button>{shot.job && <span className="absolute right-1.5 top-1.5"><StopShot sequenceId={detail.sequence.id} shot={shot} working={working} act={act} compact /></span>}</div>
       })}
     </nav>
     {selected && <ShotDetail key={selected.key} detail={detail} shot={selected} proxyReady={proxyReady} showFrame={showFrame} onShowFrame={setShowFrame} takePending={takePending} working={working} act={act} run={run} onOpenAssistant={onOpenAssistant} />}
@@ -475,7 +486,7 @@ function ShotDetail({ detail, shot, proxyReady, showFrame, onShowFrame, takePend
           event.preventDefault()
           if (!event.repeat && canQueue) queue()
         }} /></label>
-    <button type="button" className="btn btn-quiet !py-2 !text-xs" disabled={!canQueue} onClick={queue} title="The director writes this shot again from the current bible, plan and analysis, following your instruction and the ones you gave before (Ctrl+Enter in the instruction)"><Sparkles size={13} /> {result ? 'Rewrite this shot' : 'Write this shot'}</button>
+    {shot.job ? <StopShot sequenceId={detail.sequence.id} shot={shot} working={working} act={act} /> : <button type="button" className="btn btn-quiet !py-2 !text-xs" disabled={!canQueue} onClick={queue} title="The director writes this shot again from the current bible, plan and analysis, following your instruction and the ones you gave before (Ctrl+Enter in the instruction)"><Sparkles size={13} /> {result ? 'Rewrite this shot' : 'Write this shot'}</button>}
   </footer>
   </div>
 }
