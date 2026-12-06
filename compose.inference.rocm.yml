@@ -39,6 +39,13 @@ services:
       INKLING_SERVER_PATH: /models/llamacpp-inkling/llama-server
       INKLING_MODEL_PATH: /models/inkling-2-mini/Inkling-2-Mini-UD-Q4_K_M.gguf
       INKLING_PROJECTOR_PATH: /models/inkling-2-mini/mmproj-F16.gguf
+      # SenseNova Loop 9B (sensenova_loop, not in mainline llama.cpp): scripts/build-llamacpp-sensenova.sh builds the ROCmFPX fork into
+      # .models/llamacpp-sensenova, python3 scripts/install-model.py sensenova-loop-9b installs the Q8_0_ROCMFPX model and projector
+      # (Harsha001/SenseNova-Loop-9B-ROCmFPX, no MTP head). SENSENOVA_ARGS is added to its server.
+      SENSENOVA_SERVER_PATH: /models/llamacpp-sensenova/llama-server
+      SENSENOVA_MODEL_PATH: /models/sensenova-loop-9b/SenseNova-Loop-9B-Q8_0_ROCMFPX.gguf
+      SENSENOVA_PROJECTOR_PATH: /models/sensenova-loop-9b/mmproj-SenseNova-Loop-9B-F16.gguf
+      SENSENOVA_ARGS: ${SENSENOVA_ARGS:-}
       # Optional visual model (Visual engine dialog); install with: python3 scripts/install-model.py lfm3-omni-2b
       LFM3_OMNI_MODEL_PATH: /models/lfm3-omni-2b/LFM3-Omni-2B-BF16.gguf
       LFM3_OMNI_PROJECTOR_PATH: /models/lfm3-omni-2b/mmproj-LFM3-Omni-2B-BF16.gguf
@@ -82,6 +89,8 @@ services:
       - ${LLAMACPP_RUNTIME_DIR:-./.models/llamacpp-runtime}:/models/llamacpp:ro
       - ${LLAMACPP_INKLING_DIR:-./.models/llamacpp-inkling}:/models/llamacpp-inkling:ro
       - ${INKLING_MODEL_DIR:-./.models/inkling-2-mini}:/models/inkling-2-mini:ro
+      - ${LLAMACPP_SENSENOVA_DIR:-./.models/llamacpp-sensenova}:/models/llamacpp-sensenova:ro
+      - ${SENSENOVA_MODEL_DIR:-./.models/sensenova-loop-9b}:/models/sensenova-loop-9b:ro
       - ${LFM3_OMNI_MODEL_DIR:-./.models/lfm3-omni-2b}:/models/lfm3-omni-2b:ro
       - ${DWPOSE_MODEL_DIR:-./.models/dwpose}:/models/dwpose:ro
     devices:

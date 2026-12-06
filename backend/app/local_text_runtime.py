@@ -22,6 +22,7 @@ LEGACY_VARIANT = 'standard'  # what a stored result without a variant was made w
 QWEN_SERVER = ('LLAMA_SERVER_PATH', '/models/llamacpp/llama-server')
 QWEN_PROJECTOR = ('QWEN36_PROJECTOR_PATH', '/models/qwen3.6-35b/mmproj-Qwen3.6-35B-A3B-BF16.gguf')
 INKLING_ID = 'unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M'
+SENSENOVA_ID = 'Harsha001/SenseNova-Loop-9B-ROCmFPX:Q8_0_ROCMFPX'
 # The local engines the text server can run, one at a time (the selected one is the *resident* server: it answers text jobs, chat and
 # the visual stages that run on a resident model, see ``visual_models``). ``standard`` and ``mtp`` are two builds of the same
 # Qwen3.6-35B-A3B model; ``mtp`` carries the multi-token-prediction head that llama.cpp uses as its own draft model (speculative
@@ -29,6 +30,9 @@ INKLING_ID = 'unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M'
 # selectable in the text engine dialog as a rollback. ``inkling`` is Inkling 2 Mini (Thinking Machines Lab, a 26B looped mixture of
 # experts with a vision projector, added 2026-11-21): it needs a newer llama.cpp than Qwen, so every variant names its own
 # ``server`` binary, and it switches its reasoning with ``reasoning_effort`` where Qwen uses ``enable_thinking`` (``thinking_kwargs``).
+# ``sensenova`` is SenseNova-Loop-9B (a dense 9B whose middle layers run twice, Qwen3.5-style attention and vision tower, added
+# 2026-11-30): its architecture is not in mainline llama.cpp, so it runs from its own build of the ROCmFPX fork, the only one that
+# loads the installed Q8_0_ROCMFPX file (scripts/build-llamacpp-sensenova.sh); its chat template reads ``enable_thinking`` like Qwen's.
 VARIANTS = {
     'standard': {'label': 'Qwen 3.6 35B A3B · Q4_K_M', 'id': MODEL_ID, 'revision': MODEL_REVISION, 'size': 20419565568, 'family': 'qwen',
                  'name': 'Qwen 3.6', 'server': QWEN_SERVER, 'projector': QWEN_PROJECTOR,
@@ -45,10 +49,19 @@ VARIANTS = {
                 'projector': ('INKLING_PROJECTOR_PATH', '/models/inkling-2-mini/mmproj-F16.gguf'),
                 'model': ('INKLING_MODEL_PATH', '/models/inkling-2-mini/Inkling-2-Mini-UD-Q4_K_M.gguf'),
                 'install': 'python3 scripts/install-model.py inkling2-mini', 'projector_install': 'python3 scripts/install-model.py inkling2-mini'},
+    'sensenova': {'label': 'SenseNova Loop 9B · Q8_0 ROCmFPX', 'id': SENSENOVA_ID, 'revision': 'sensenova:6994e30075cc2ec5acce9479ebbaf9d08e06293c',
+                  'size': 9323910304, 'family': 'sensenova', 'name': 'SenseNova Loop 9B',
+                  'server': ('SENSENOVA_SERVER_PATH', '/models/llamacpp-sensenova/llama-server'),
+                  'projector': ('SENSENOVA_PROJECTOR_PATH', '/models/sensenova-loop-9b/mmproj-SenseNova-Loop-9B-F16.gguf'),
+                  'model': ('SENSENOVA_MODEL_PATH', '/models/sensenova-loop-9b/SenseNova-Loop-9B-Q8_0_ROCMFPX.gguf'),
+                  'install': 'scripts/build-llamacpp-sensenova.sh, then python3 scripts/install-model.py sensenova-loop-9b',
+                  'projector_install': 'python3 scripts/install-model.py sensenova-loop-9b'},
 }
 MTP_DEFAULT_ARGS = '--spec-type draft-mtp --spec-draft-n-max 3'
 # Thinking Machines' recommended sampling for Inkling: temperature 1.0 with no truncation. A request that names its own value wins.
 INKLING_SAMPLING = ('--temp', '1.0', '--top-p', '1.0', '--top-k', '0', '--min-p', '0.0')
+# SenseNova's generation_config.json: temperature 1.0, top_p 0.95. The ROCmFPX file has no MTP head; SENSENOVA_ARGS adds any other flag.
+SENSENOVA_SAMPLING = ('--temp', '1.0', '--top-p', '0.95')
 
 
 def known_variant(variant):
@@ -73,14 +86,14 @@ def revision_for(variant):
 
 
 def family(variant):
-    """``qwen`` or ``inkling``: what the variant's server flags, sampling and reasoning switch depend on."""
+    """``qwen``, ``inkling`` or ``sensenova``: what the variant's server flags, sampling and reasoning switch depend on."""
     return VARIANTS[known_variant(variant)]['family'] if not str(variant).startswith('remote:') else 'remote'
 
 
 def thinking_kwargs(enabled=False):
     """The per-request ``chat_template_kwargs`` that turn the local model's reasoning on or off.
 
-    Qwen reads ``enable_thinking`` and Inkling reads ``reasoning_effort``; each chat template ignores the other's
+    Qwen and SenseNova read ``enable_thinking`` and Inkling reads ``reasoning_effort``; each chat template ignores the other's
     variable, so both are always sent and a request never needs to know which engine answers it. Inkling's lowest effort
     is not a guaranteed "off" (its model card says so): measured 2026-11-21, ``none`` and ``high`` differ by little, and a picture request
     still reasons for a few hundred tokens. ``thinking_budget_tokens: 0`` does remove the reasoning from a plain request, but together
@@ -94,6 +107,8 @@ def sampling_extra(variant):
     """Request fields for the sampling the engine's authors recommend (Cut Assistance chat)."""
     if family(variant) == 'inkling':
         return {'top_p': 1.0, 'top_k': 0, 'min_p': 0.0}
+    if family(variant) == 'sensenova':
+        return {'top_p': 0.95}
     return {'top_p': 0.95, 'top_k': 20}
 
 
@@ -117,17 +132,25 @@ def variant_path(variant):
 
 
 def server_path(variant):
-    """The llama-server binary of the variant (Inkling has its own, newer build)."""
+    """The llama-server binary of the variant (Inkling and SenseNova have their own, newer builds)."""
     return _configured(VARIANTS[known_variant(variant)]['server'])
 
 
+def own_server(variant):
+    """Whether the variant runs on a llama.cpp build of its own (installed apart from the Qwen runtime)."""
+    return VARIANTS[known_variant(variant)]['server'] != QWEN_SERVER
+
+
 def variant_args(variant):
-    """Extra llama-server arguments for a variant; the MTP flags can be replaced with QWEN36_MTP_ARGS, Inkling's with INKLING_ARGS."""
+    """Extra llama-server arguments for a variant; the MTP flags can be replaced with QWEN36_MTP_ARGS, Inkling's with INKLING_ARGS,
+    and SENSENOVA_ARGS is added to SenseNova's."""
     variant = known_variant(variant)
     if variant == 'mtp':
         return shlex.split(os.environ.get('QWEN36_MTP_ARGS') or MTP_DEFAULT_ARGS)
     if variant == 'inkling':
         return [*INKLING_SAMPLING, *shlex.split(os.environ.get('INKLING_ARGS') or '')]
+    if variant == 'sensenova':
+        return [*SENSENOVA_SAMPLING, *shlex.split(os.environ.get('SENSENOVA_ARGS') or '')]
     return []
 
 
@@ -193,7 +216,7 @@ def variant_status(variant):
     variant = known_variant(variant)
     model = variant_path(variant)
     if model.is_file():
-        if family(variant) == 'inkling' and not server_path(variant).is_file():  # its llama.cpp build is installed apart from Qwen's: without it every job would fail
+        if own_server(variant) and not server_path(variant).is_file():  # its llama.cpp build is installed apart from Qwen's: without it every job would fail
             return {'available': False, 'detail': f"llama-server is missing ({server_path(variant)})"}
         return {'available': True, 'detail': 'Installed'}
     partial = model.with_name(model.name + '.partial')
@@ -554,7 +577,7 @@ class LocalTextRuntime:
         env.pop('OPENROUTER_API_KEY', None)
         env['LD_LIBRARY_PATH'] = str(runtime.parent) + (':' + env['LD_LIBRARY_PATH'] if env.get('LD_LIBRARY_PATH') else '')
         slots = server_slots()
-        tags = [name for name, on in (('MTP', variant == 'mtp'), ('vision', with_vision)) if on] + [f'{slots} slots']
+        tags = [name for name, on in (('MTP', '--spec-type' in variant_args(variant)), ('vision', with_vision)) if on] + [f'{slots} slots']
         loading = f"Loading {VARIANTS[variant]['name']} into GPU memory" + (f" ({', '.join(tags)})" if tags else '')
         self.publish('loading', loading)
         try:

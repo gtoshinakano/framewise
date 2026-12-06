@@ -30,6 +30,7 @@ class RegistryTest(unittest.TestCase):
             self.assertTrue(visual_models.supports(key, role))
         self.assertNotIn('qwen35-27b', visual_models.MODELS)  # removed 2026-11-21
         self.assertIn('inkling2-mini', visual_models.MODELS)
+        self.assertIn('sensenova-loop-9b', visual_models.MODELS)  # added 2026-11-30, never a default
         self.assertEqual(visual_models.general().key, 'qwen36-35b')  # subtitle reading and the older character matcher have no role
         self.assertNotIn('qwen3-vl-8b', visual_models.MODELS)  # the video stage was replaced by keyframes
         self.assertNotIn('video_analysis', visual_models.ROLES)

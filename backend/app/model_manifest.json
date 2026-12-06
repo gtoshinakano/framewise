@@ -41,5 +41,16 @@
       {"name": "Inkling-2-Mini-UD-Q4_K_M.gguf", "size": 16610543328, "sha256": "f90c5a4df44d335ac9f9eea2a15c31d6c5a377b1b3cd9ff7fc2cf123f3cdf7e1"},
       {"name": "mmproj-F16.gguf", "size": 639348160, "sha256": "3bff75ffeb2d6e0371ba7bd42e30d26a7d98aea681fa44b03b5a20891cfa2c5f"}
     ]
+  },
+  "sensenova-loop-9b": {
+    "repo": "Harsha001/SenseNova-Loop-9B-ROCmFPX",
+    "revision": "6994e30075cc2ec5acce9479ebbaf9d08e06293c",
+    "note": "SenseNova-Loop-9B (Apache 2.0) in Harsha001's ROCmFPX 8-bit quant (Q8_0_ROCMFPX: smaller than a stock Q8_0 and about half as far from BF16, per its card; no MTP head) and the F16 vision projector, an unofficial community conversion. It loads only in the ROCmFPX llama.cpp fork (HarshaVardhan3002/ROCmFPX: its own sensenova_loop implementation and the ROCMFPX weight types; the official GGUF and PR ggml-org/llama.cpp#32588 use other keys): scripts/build-llamacpp-sensenova.sh builds it into .models/llamacpp-sensenova.",
+    "dir_env": "SENSENOVA_MODEL_DIR",
+    "default_dir": ".models/sensenova-loop-9b",
+    "files": [
+      {"name": "SenseNova-Loop-9B-Q8_0_ROCMFPX.gguf", "size": 9323910304, "sha256": "ad53ee33f608bc4f51182288ffc31a39713c74f748f2db94164a84ebdd710bfa"},
+      {"name": "mmproj-SenseNova-Loop-9B-F16.gguf", "size": 918165888, "sha256": "c5bf826787f1a88b61d8288fe17cef989f4b8cca3cb3365651239923b86cfdcc"}
+    ]
   }
 }

@@ -18,8 +18,9 @@ them); a saved choice or a job snapshot for that role is ignored.
 **Qwen3.6-35B-A3B with its vision projector is the default of every role since 2026-11-18** (``qwen_experiment/``: the same first
 frames took a median 6.7 s against 17.5 s on Qwen3.5-27B). It is the text model's own GGUF plus a projector, so it needs nothing
 else on disk, and the same projector lets the chat model of Cut Assistance look at frames (``local_text_runtime``). **Inkling 2 Mini**
-(added 2026-11-21) is the alternative: it takes the same roles, with its own llama.cpp build. The keyframe prompt was measured on
-Qwen3.5 and checked on Qwen3.6 only: re-run ``multiframe_experiment/`` before trusting Inkling's quality.
+(added 2026-11-21) and **SenseNova Loop 9B** (added 2026-11-30) are the alternatives: they take the same roles, each with its own
+llama.cpp build. The keyframe prompt was measured on Qwen3.5 and checked on Qwen3.6 only: re-run ``multiframe_experiment/`` before
+trusting either one's quality.
 Callers that are not a role (subtitle reading, the older character matcher) use ``general()``.
 
 A model that is also a text engine (``VisualModel.variants``) is *resident* while that engine is selected in the text engine dialog:
@@ -139,6 +140,17 @@ def _inkling():
              'Resident (no model switch between text and pictures) while Inkling is also the text engine.')
 
 
+def _sensenova():
+    return VisualModel(
+        key='sensenova-loop-9b', label='SenseNova Loop 9B', short_name='SenseNova Loop 9B', model_id='', revision='', runtime='llama-server',
+        roles=('initial_frame', 'keyframe_analysis', 'character_profile'), files={},
+        variants=('sensenova',), projector_file=('sensenova-loop-9b', 'mmproj-SenseNova-Loop-9B-F16.gguf'), manifest='sensenova-loop-9b',
+        external='its llama.cpp build comes from scripts/build-llamacpp-sensenova.sh',
+        note='SenseNova, dense 9B whose middle layers run twice, with its vision projector, in a community ROCmFPX 8-bit quant. Runs on '
+             'its own build of the ROCmFPX llama.cpp fork; quality against Qwen 3.6 is not measured. Resident while SenseNova is also the '
+             'text engine.')
+
+
 def resolve(model):
     """The model as the worker runs it now: a model of the text server carries the identity of its variant and knows whether it is resident."""
     if not model.variants:
@@ -160,6 +172,7 @@ def _seed(model):
 MODELS = {model.key: _seed(model) for model in (
     _qwen36(),
     _inkling(),
+    _sensenova(),
     _lfm3(),
     VisualModel(key='dwpose', label='DWPose · ONNX (CPU)', short_name='DWPose', model_id='yzd-v/DWPose',
                 revision=MANIFEST['dwpose']['revision'], runtime='onnx', roles=(),
