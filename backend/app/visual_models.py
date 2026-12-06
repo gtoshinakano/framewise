@@ -111,6 +111,9 @@ def _lfm3():
 
 def _identity(model, variant):
     """(model id, revision) saved with a result made by ``model`` running as the text-server ``variant``."""
+    if not model.projector_file:
+        info = local_text_runtime.VARIANTS[variant]
+        return info['id'], info['revision']
     key, name = model.projector_file
     projector = next(item for item in MANIFEST[key]['files'] if item['name'] == name)
     info = local_text_runtime.VARIANTS[variant]
@@ -171,6 +174,7 @@ def _seed(model):
 
 MODELS = {model.key: _seed(model) for model in (
     _qwen36(),
+    VisualModel(key='qwen4-35b', label='Qwen4 35B A3B', short_name='Qwen4 35B A3B', model_id='', revision='', runtime='llama-server', roles=ROLES, files={}, variants=('qwen4',), note='Qwen4 with vision; quality has not yet been evaluated.'),
     _inkling(),
     _sensenova(),
     _lfm3(),
@@ -203,6 +207,8 @@ def supports(key, role):
 def status(key):
     """{'available', 'detail'} for one model as the worker sees its files."""
     model = MODELS[key]
+    if key == 'qwen4-35b':
+        return local_text_runtime.variant_status('qwen4')
     if model.runtime == 'onnx':
         server, files = None, [model.path(name) for name in model.files]
     else:

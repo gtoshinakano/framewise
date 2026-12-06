@@ -18,6 +18,8 @@ services:
     volumes:
       - video_data:/data
       - model_cache:/models
+      # Unify: host /models/huggingface shadows the model_cache volume path HF_HOME points at.
+      - /models/huggingface:/models/huggingface
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=5)"]
       interval: 30s

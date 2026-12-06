@@ -100,7 +100,9 @@ def thinking_kwargs(enabled=False):
 
     Pictures are described without it unless a call asks for it."""
     from . import local_text_runtime
-    return local_text_runtime.thinking_kwargs(enabled)
+    # Picture jobs can run on a private server of a different engine. The shared
+    # enable_thinking flag works for Qwen4 and avoids conflicting effort values.
+    return {'enable_thinking': bool(enabled)}
 
 
 def _chat_body(messages, schema, max_tokens, thinking=False):

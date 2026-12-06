@@ -2678,7 +2678,7 @@ class TextGenerationSettings(BaseModel):
     text_provider: Literal['local', 'openrouter'] = 'openrouter'
     local_thinking: bool = False
     openrouter_model: str = Field(default='openrouter/free', min_length=1, max_length=200, pattern=r'^[a-zA-Z0-9_./:-]+$')
-    local_model: Literal['standard', 'mtp', 'inkling', 'sensenova'] | None = None  # omitted keeps the current choice
+    local_model: Literal['standard', 'mtp', 'inkling', 'sensenova', 'qwen4'] | None = None  # omitted keeps the current choice
     openrouter_audio_model: Annotated[str | None, Field(min_length=1, max_length=200, pattern=r'^[a-zA-Z0-9_./:-]+$')] = None  # omitted keeps the current choice; the audio a cut is re-transcribed with
 
 

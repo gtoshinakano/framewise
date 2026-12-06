@@ -5,13 +5,13 @@ import { useEpisodeEvents } from './episodeEvents'
 import { RemoteTextServer } from './RemoteTextServer'
 import { remoteBadge, variantLabel, type RemoteServer } from './remoteText'
 
-type Variant = 'standard' | 'mtp' | 'inkling' | 'sensenova'
+type Variant = 'standard' | 'mtp' | 'inkling' | 'sensenova' | 'qwen4'
 type VariantInfo = { available: boolean; detail: string; label: string }
 type ModelStatus = { desired_loaded: boolean; state: string; detail: string; variant?: string; variants?: Partial<Record<Variant, VariantInfo>> }
 type TextSettings = { text_provider: 'local' | 'openrouter'; local_thinking: boolean; openrouter_model: string; local_model?: Variant; openrouter_audio_model?: string }
 type Comparison = { variant: string; results: number; avg_completion_tokens: number; avg_generation_seconds: number | null; overall_tokens_per_second: number | null; decode_tokens_per_second: number | null; draft_acceptance: number | null }
-const variantNames: Record<string, string> = { standard: 'Qwen 3.6 · Standard Q4_K_M', mtp: 'Qwen 3.6 · MTP (speculative)', inkling: 'Inkling 2 Mini · UD-Q4_K_M', sensenova: 'SenseNova Loop 9B · Q8_0 ROCmFPX' }
-const variantOrder: Variant[] = ['standard', 'mtp', 'inkling', 'sensenova']
+const variantNames: Record<string, string> = { qwen4: 'Qwen4 35B A3B · UD-Q4_K_XL', standard: 'Qwen 3.6 · Standard Q4_K_M', mtp: 'Qwen 3.6 · MTP (speculative)', inkling: 'Inkling 2 Mini · UD-Q4_K_M', sensenova: 'SenseNova Loop 9B · Q8_0 ROCmFPX' }
+const variantOrder: Variant[] = ['standard', 'mtp', 'inkling', 'sensenova', 'qwen4']
 const fixed = (value: number | null, suffix = '') => value === null ? '–' : `${value}${suffix}`
 const labels: Record<string, string> = { unloaded: 'Unloaded', downloading: 'Downloading', loading: 'Loading', loaded: 'Loaded', generating: 'Generating', unloading: 'Unloading', worker_offline: 'Worker offline', error: 'Error' }
 

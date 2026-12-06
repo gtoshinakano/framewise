@@ -36,6 +36,9 @@ services:
       LLAMA_SERVER_PATH: /models/llamacpp/llama-server
       # Inkling 2 Mini needs a newer llama.cpp (inkling2_loop) than the Qwen runtime above: scripts/build-llamacpp-inkling.sh
       # builds it into .models/llamacpp-inkling, python3 scripts/install-model.py inkling2-mini installs the files.
+      QWEN4_SERVER_PATH: /models/llamacpp-qwen4/llama-server
+      QWEN4_MODEL_PATH: /models/qwen4-35b/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
+      QWEN4_PROJECTOR_PATH: /models/qwen4-35b/mmproj-BF16.gguf
       INKLING_SERVER_PATH: /models/llamacpp-inkling/llama-server
       INKLING_MODEL_PATH: /models/inkling-2-mini/Inkling-2-Mini-UD-Q4_K_M.gguf
       INKLING_PROJECTOR_PATH: /models/inkling-2-mini/mmproj-F16.gguf
@@ -80,6 +83,8 @@ services:
     volumes:
       - video_data:/data
       - model_cache:/models/cache
+      # Unify: host /models/huggingface shadows the model_cache volume path HF_HOME points at.
+      - /models/huggingface:/models/cache/huggingface
       - ${WEVISONE_MODEL_DIR:-./.models/wevisone-4b}:/models/wevisone-4b:ro
       - ${ANIREF_MODEL_DIR:-./.models/aniref}:/models/aniref:ro
       - ${ANIME_REID_MODEL_DIR:-./.models/anime-reid}:/models/anime-reid:ro
@@ -87,6 +92,8 @@ services:
       - ${TEXT_MODEL_DIR:-./.models/qwen3.6-35b}:/models/qwen3.6-35b:ro
       - ${TEXT_MTP_MODEL_DIR:-./.models/qwen3.6-35b-mtp}:/models/qwen3.6-35b-mtp:ro
       - ${LLAMACPP_RUNTIME_DIR:-./.models/llamacpp-runtime}:/models/llamacpp:ro
+      - ${LLAMACPP_QWEN4_DIR:-./.models/llamacpp-qwen4}:/models/llamacpp-qwen4:ro
+      - ${QWEN4_MODEL_DIR:-./.models/qwen4-unsloth}:/models/qwen4-35b:ro
       - ${LLAMACPP_INKLING_DIR:-./.models/llamacpp-inkling}:/models/llamacpp-inkling:ro
       - ${INKLING_MODEL_DIR:-./.models/inkling-2-mini}:/models/inkling-2-mini:ro
       - ${LLAMACPP_SENSENOVA_DIR:-./.models/llamacpp-sensenova}:/models/llamacpp-sensenova:ro

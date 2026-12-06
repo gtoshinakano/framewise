@@ -32,6 +32,8 @@ services:
     volumes:
       - video_data:/data
       - model_cache:/models/cache
+      # Unify: host /models/huggingface shadows the model_cache volume path HF_HOME points at.
+      - /models/huggingface:/models/cache/huggingface
     devices:
       - /dev/kfd:/dev/kfd
       - /dev/dri:/dev/dri

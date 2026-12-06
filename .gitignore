@@ -36,3 +36,6 @@ multiframe_experiment/watcher.log
 frontend/public/audio-experiment/
 audio_experiment/work/
 audio_experiment/watcher.log
+
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+/graft/

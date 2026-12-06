@@ -49,6 +49,12 @@ VARIANTS = {
                 'projector': ('INKLING_PROJECTOR_PATH', '/models/inkling-2-mini/mmproj-F16.gguf'),
                 'model': ('INKLING_MODEL_PATH', '/models/inkling-2-mini/Inkling-2-Mini-UD-Q4_K_M.gguf'),
                 'install': 'python3 scripts/install-model.py inkling2-mini', 'projector_install': 'python3 scripts/install-model.py inkling2-mini'},
+    'qwen4': {'label': 'Qwen4 35B A3B · UD-Q4_K_XL', 'id': 'unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL',
+              'revision': 'unsloth:93903a4', 'size': 36200000000, 'family': 'qwen4', 'name': 'Qwen4',
+              'server': ('QWEN4_SERVER_PATH', '/models/llamacpp-qwen4/llama-server'),
+              'model': ('QWEN4_MODEL_PATH', '/models/qwen4-35b/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf'),
+              'projector': ('QWEN4_PROJECTOR_PATH', '/models/qwen4-35b/mmproj-BF16.gguf'),
+              'install': 'Place all Qwen4 GGUF shards in .models/qwen4-unsloth', 'projector_install': 'Place the Qwen4 projector in .models/qwen4-unsloth'},
     'sensenova': {'label': 'SenseNova Loop 9B · Q8_0 ROCmFPX', 'id': SENSENOVA_ID, 'revision': 'sensenova:6994e30075cc2ec5acce9479ebbaf9d08e06293c',
                   'size': 9323910304, 'family': 'sensenova', 'name': 'SenseNova Loop 9B',
                   'server': ('SENSENOVA_SERVER_PATH', '/models/llamacpp-sensenova/llama-server'),
@@ -100,6 +106,8 @@ def thinking_kwargs(enabled=False):
     with a ``json_schema`` grammar it loops on forced end-of-thinking tokens and never writes the JSON, so it is never sent; the
     server's ``--reasoning-budget`` (``server_flags``) caps the thinking a request may spend instead.
     """
+    if selected_variant() == 'qwen4':
+        return {'enable_thinking': bool(enabled), 'reasoning_effort': 'high' if enabled else 'off'}
     return {'enable_thinking': bool(enabled), 'reasoning_effort': 'high' if enabled else 'none'}
 
 
@@ -215,6 +223,11 @@ class ServerExited(RuntimeError):
 def variant_status(variant):
     variant = known_variant(variant)
     model = variant_path(variant)
+    if variant == 'qwen4':
+        required = [model, model.with_name(model.name.replace('00001-of-00002', '00002-of-00002')), projector_path(variant)]
+        missing = [p.name for p in required if not p.is_file()]
+        if missing:
+            return {'available': False, 'detail': 'Missing: ' + ', '.join(missing)}
     if model.is_file():
         if own_server(variant) and not server_path(variant).is_file():  # its llama.cpp build is installed apart from Qwen's: without it every job would fail
             return {'available': False, 'detail': f"llama-server is missing ({server_path(variant)})"}
