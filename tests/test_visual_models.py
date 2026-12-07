@@ -7,12 +7,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from app import db, frame_model, local_text_runtime, media, single_cut_pipeline, visual_models
+from app import db, frame_model, job_kinds, local_text_runtime, media, single_cut_pipeline, visual_models
 from app.visual_contracts import AUDIO_NOTE
 import tests.test_analysis as analysis_tests
 
 LFM = visual_models.MODELS['lfm3-omni-2b']
-QWEN36 = visual_models.MODELS['qwen36-35b']
+QWEN4 = visual_models.MODELS['qwen4-35b']
 INSTALLER = Path(__file__).resolve().parent.parent / 'scripts' / 'install-model.py'
 def report(**available):
     with db.connect() as conn:
@@ -20,18 +20,23 @@ def report(**available):
                      (json.dumps({key: {'available': ok, 'detail': 'Installed' if ok else 'Not installed'} for key, ok in available.items()}), time.time()))
 
 
+def select(variant):
+    with db.connect() as conn:
+        conn.execute('UPDATE text_generation_settings SET local_model=? WHERE id=1', (variant,))
+
+
 class RegistryTest(unittest.TestCase):
     setUp = analysis_tests.AnalysisTest.setUp  # a resident model names the variant that is selected, which is read from the database
     tearDown = analysis_tests.AnalysisTest.tearDown
 
     def test_defaults_are_todays_models_and_every_role_has_one(self):
-        self.assertEqual(visual_models.DEFAULTS, {'initial_frame': 'qwen36-35b', 'keyframe_analysis': 'qwen36-35b', 'character_profile': 'qwen36-35b'})
+        self.assertEqual(visual_models.DEFAULTS, {'initial_frame': 'qwen4-35b', 'keyframe_analysis': 'qwen4-35b', 'character_profile': 'qwen4-35b'})
         for role, key in visual_models.DEFAULTS.items():
             self.assertTrue(visual_models.supports(key, role))
         self.assertNotIn('qwen35-27b', visual_models.MODELS)  # removed 2026-11-21
         self.assertIn('inkling2-mini', visual_models.MODELS)
         self.assertIn('sensenova-loop-9b', visual_models.MODELS)  # added 2026-11-30, never a default
-        self.assertEqual(visual_models.general().key, 'qwen36-35b')  # subtitle reading and the older character matcher have no role
+        self.assertEqual(visual_models.general().key, 'qwen4-35b')  # subtitle reading and the older character matcher have no role
         self.assertNotIn('qwen3-vl-8b', visual_models.MODELS)  # the video stage was replaced by keyframes
         self.assertNotIn('video_analysis', visual_models.ROLES)
 
@@ -66,14 +71,14 @@ class RegistryTest(unittest.TestCase):
         self.assertIn('never invent a name', VIDEO_INSTRUCTION)
 
     def test_a_job_runs_its_snapshot_else_the_default(self):
-        self.assertEqual(visual_models.for_job({}, 'initial_frame').key, 'qwen36-35b')
+        self.assertEqual(visual_models.for_job({}, 'initial_frame').key, 'qwen4-35b')
         self.assertEqual(visual_models.for_job({'models': {'initial_frame': 'lfm3-omni-2b'}}, 'initial_frame').key, 'lfm3-omni-2b')
-        self.assertEqual(visual_models.for_job({'models': {'initial_frame': 'qwen35-27b'}}, 'initial_frame').key, 'qwen36-35b')  # removed: a job queued with it runs on the default
+        self.assertEqual(visual_models.for_job({'models': {'initial_frame': 'qwen35-27b'}}, 'initial_frame').key, 'qwen4-35b')  # removed: a job queued with it runs on the default
         self.assertEqual(visual_models.for_job({'models': {'initial_frame': 'inkling2-mini'}}, 'initial_frame').key, 'inkling2-mini')
-        self.assertEqual(visual_models.for_job({'models': {'keyframe_analysis': 'lfm3-omni-2b'}}, 'keyframe_analysis').key, 'qwen36-35b')  # cannot run that role
-        self.assertEqual(visual_models.for_job({'models': {'initial_frame': 'qwen3-vl-8b'}}, 'initial_frame').key, 'qwen36-35b')  # removed
+        self.assertEqual(visual_models.for_job({'models': {'keyframe_analysis': 'lfm3-omni-2b'}}, 'keyframe_analysis').key, 'qwen4-35b')  # cannot run that role
+        self.assertEqual(visual_models.for_job({'models': {'initial_frame': 'qwen3-vl-8b'}}, 'initial_frame').key, 'qwen4-35b')  # removed
         self.assertEqual(single_cut_pipeline.job_models({'models': {'initial_frame': 'lfm3-omni-2b', 'video_analysis': 'qwen3-vl-8b'}}),
-                         {'initial_frame': LFM, 'keyframe_analysis': visual_models.resolve(visual_models.MODELS['qwen36-35b'])})
+                         {'initial_frame': LFM, 'keyframe_analysis': visual_models.resolve(visual_models.MODELS['qwen4-35b'])})
 
     def test_status_reports_installed_downloading_and_missing(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -111,46 +116,17 @@ class Qwen36Test(unittest.TestCase):
     setUp = analysis_tests.AnalysisTest.setUp
     tearDown = analysis_tests.AnalysisTest.tearDown
 
-    def test_it_is_the_text_model_with_its_vision_projector(self):
-        qwen = visual_models.resolve(QWEN36)
-        self.assertEqual(set(qwen.roles), set(visual_models.ROLES))
-        self.assertTrue(qwen.resident)  # the server the chat runs on, kept loaded: visual stages do not start their own
-        self.assertEqual(qwen.model_id, local_text_runtime.VARIANTS['mtp']['id'])  # the same weights (MTP by default)
-        self.assertEqual(qwen.path('model').name, 'Qwen3.6-35B-A3B-UD-Q4_K_M.gguf')
-        entry = visual_models.MANIFEST['qwen36-vision']
-        self.assertEqual([item['name'] for item in entry['files']], [QWEN36.path('projector').name])  # the text model has its own installer
-        self.assertEqual(len(entry['files'][0]['sha256']), 64)
-        self.assertIn(entry['files'][0]['sha256'][:12], qwen.revision)
-        self.assertTrue(entry['gated'])
-        self.assertEqual(QWEN36.path('projector'), local_text_runtime.projector_path())  # one projector for the visual jobs and the chat
-        self.assertNotIn('--reasoning', qwen.private_args())  # every visual request turns thinking off itself
-
-    def test_status_never_mistakes_the_text_model_for_a_download(self):
-        with tempfile.TemporaryDirectory() as folder:
-            folder = Path(folder)
-            server, model, projector = folder / 'llama-server', folder / 'text.gguf', folder / QWEN36.path('projector').name
-            env = {'LLAMA_SERVER_PATH': str(server), 'QWEN36_MTP_MODEL_PATH': str(model), 'QWEN36_PROJECTOR_PATH': str(projector)}
-            with patch.dict('os.environ', env):
-                self.assertEqual(visual_models.status('qwen36-35b'), {'available': False, 'detail': 'Not installed'})
-                projector.touch()
-                missing = visual_models.status('qwen36-35b')
-                self.assertFalse(missing['available'])
-                self.assertEqual(missing['detail'], 'text.gguf is missing (the text model comes from scripts/download-qwen36-mtp.sh or scripts/download-qwen36.sh)')  # not "Downloading 100%"
-                projector.unlink()
-                model.touch()
-                self.assertEqual(visual_models.status('qwen36-35b')['detail'], 'Not installed')
-                projector.with_name(projector.name + '.partial').write_bytes(b'x' * 1000)
-                self.assertRegex(visual_models.status('qwen36-35b')['detail'], r'^Downloading \d+%$')
-                projector.with_name(projector.name + '.partial').unlink()
-                projector.touch()
-                self.assertEqual(visual_models.status('qwen36-35b')['detail'], 'llama-server runtime is missing')
-                server.touch()
-                self.assertEqual(visual_models.status('qwen36-35b'), {'available': True, 'detail': 'Installed'})
-                with patch.dict('os.environ', {'QWEN36_PROJECTOR_PATH': str(folder / 'gone.gguf')}), self.assertRaisesRegex(RuntimeError, 'install-model.py qwen36-vision'):
-                    visual_models.require('qwen36-35b')
+    def test_qwen4_is_the_resident_default_and_qwen36_is_retired(self):
+        qwen = visual_models.resolve(QWEN4)
+        self.assertTrue(qwen.resident)
+        self.assertEqual(qwen.model_id, local_text_runtime.VARIANTS['qwen4']['id'])
+        self.assertEqual(qwen.path('projector'), local_text_runtime.projector_path('qwen4'))
+        self.assertNotIn('qwen36-35b', visual_models.MODELS)
+        for retired in ('standard', 'mtp'):
+            self.assertFalse(local_text_runtime.variant_status(retired)['available'])
 
     def test_callers_without_a_role_use_it_too(self):
-        self.assertEqual(visual_models.general().key, 'qwen36-35b')
+        self.assertEqual(visual_models.general().key, 'qwen4-35b')
         self.assertFalse(hasattr(frame_model, 'default_server_files'))  # subtitle reading and the older matcher read the registry now
 
     @unittest.skipUnless(INSTALLER.is_file(), 'scripts/ is not mounted next to tests/ (mount it read-only to run this)')
@@ -169,6 +145,54 @@ class Qwen36Test(unittest.TestCase):
         self.assertEqual(same.get_header('Authorization'), 'Bearer secret')
         installer.MANIFEST = Path(visual_models.__file__).with_name('model_manifest.json')  # the copy of the script run by the test recipe sits elsewhere
         self.assertTrue(installer.load()['qwen36-vision']['gated'])
+
+
+class Qwen4ResidentTest(unittest.TestCase):
+    setUp = analysis_tests.AnalysisTest.setUp
+    tearDown = analysis_tests.AnalysisTest.tearDown
+
+    def files(self, folder):
+        env = {}
+        model = Path(folder) / 'Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf'
+        model.with_name(model.name.replace('00001-of-00002', '00002-of-00002')).write_bytes(b'x')
+        model.write_bytes(b'x')
+        env['QWEN4_MODEL_PATH'] = str(model)
+        for variable in ('QWEN4_PROJECTOR_PATH', 'QWEN4_SERVER_PATH', 'INKLING_MODEL_PATH'):  # Qwen 3.6 MTP stays installed, so Qwen4 is not a fallback engine
+            path = Path(folder) / f'{variable}.bin'
+            path.write_bytes(b'x')
+            env[variable] = str(path)
+        return env
+
+    def test_it_takes_every_role_and_is_resident_only_as_the_text_engine(self):
+        self.assertEqual(set(QWEN4.roles), set(visual_models.ROLES))
+        payload = {'workflow': 'single_cut_v2', 'models': {'initial_frame': 'qwen4-35b', 'keyframe_analysis': 'qwen4-35b'}}
+        with tempfile.TemporaryDirectory() as folder, patch.dict('os.environ', self.files(folder)):
+            select('qwen4')
+            model = visual_models.resolve(QWEN4)
+            self.assertTrue(model.resident)
+            self.assertEqual(model.label, 'Qwen4 35B A3B · UD-Q4_K_XL + vision')
+            self.assertEqual((model.model_id, model.revision), ('unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL', 'unsloth:93903a4'))
+            self.assertFalse(job_kinds.KINDS['analyze'].needs_device(payload))
+            self.assertFalse(job_kinds.KINDS['character_profile'].needs_device({'models': {'character_profile': 'qwen4-35b'}}))
+
+    def test_a_private_server_runs_the_qwen4_build_with_its_fit_flags(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict('os.environ', self.files(folder)):
+            select('inkling')
+            model = visual_models.resolve(QWEN4)
+            self.assertFalse(model.resident)
+            server, gguf, projector = model.server_files()
+            self.assertEqual(server, local_text_runtime.server_path('qwen4'))
+            self.assertEqual(gguf, local_text_runtime.variant_path('qwen4'))
+            self.assertEqual(projector, local_text_runtime.projector_path('qwen4'))
+            args = list(model.private_args())
+            self.assertNotIn('--jinja', args)  # frame_server adds it
+            self.assertIn('--fit', args)
+            self.assertEqual(args[args.index('--fit') + 1], 'on')
+
+    def test_the_text_engine_can_be_chosen_only_once_installed(self):
+        self.assertEqual(self.client.put('/api/text-generation-settings', json={'text_provider': 'local', 'local_thinking': False,
+                         'openrouter_model': 'openrouter/free', 'local_model': 'inkling'}).status_code, 409)
+        self.assertEqual(self.client.put('/api/visual-models', json={'role': 'initial_frame', 'model': 'inkling2-mini'}).status_code, 409)
 
 
 class SettingsApiTest(unittest.TestCase):
@@ -195,7 +219,7 @@ class SettingsApiTest(unittest.TestCase):
         self.assertEqual(response.status_code, 409)
         self.assertIn('Not installed', response.json()['detail'])
         # The default is always allowed, so the user can switch back without the worker.
-        self.assertEqual(self.client.put('/api/visual-models', json={'role': 'initial_frame', 'model': 'qwen36-35b'}).status_code, 200)
+        self.assertEqual(self.client.put('/api/visual-models', json={'role': 'initial_frame', 'model': 'qwen4-35b'}).status_code, 200)
         # Inkling is an ordinary choice: it must be reported as installed first. Qwen3.5 no longer exists.
         self.assertEqual(self.client.put('/api/visual-models', json={'role': 'initial_frame', 'model': 'inkling2-mini'}).status_code, 409)
         self.assertEqual(self.client.put('/api/visual-models', json={'role': 'initial_frame', 'model': 'qwen35-27b'}).status_code, 422)
@@ -205,10 +229,10 @@ class SettingsApiTest(unittest.TestCase):
         self.assertEqual(self.client.put('/api/visual-models', json={'role': 'initial_frame', 'model': 'lfm3-omni-2b'}).json()['selected']['initial_frame'], 'lfm3-omni-2b')
         self.assertEqual(self.client.put('/api/visual-models', json={'role': 'keyframe_analysis', 'model': 'lfm3-omni-2b'}).status_code, 422)
         single = self.client.post('/api/cuts/c1/analyze').json()['job_id']
-        self.assertEqual(self.payload(single)['models'], {'initial_frame': 'lfm3-omni-2b', 'keyframe_analysis': 'qwen36-35b'})
-        self.client.put('/api/visual-models', json={'role': 'initial_frame', 'model': 'qwen36-35b'})
+        self.assertEqual(self.payload(single)['models'], {'initial_frame': 'lfm3-omni-2b', 'keyframe_analysis': 'qwen4-35b'})
+        self.client.put('/api/visual-models', json={'role': 'initial_frame', 'model': 'qwen4-35b'})
         batch = self.client.post('/api/episodes/e/visual-analysis').json()['job_ids'][0]
-        self.assertEqual(self.payload(batch)['models'], {'initial_frame': 'qwen36-35b', 'keyframe_analysis': 'qwen36-35b'})
+        self.assertEqual(self.payload(batch)['models'], {'initial_frame': 'qwen4-35b', 'keyframe_analysis': 'qwen4-35b'})
         self.assertEqual(self.payload(single)['models']['initial_frame'], 'lfm3-omni-2b')  # queued work keeps its model
 
     def test_a_saved_choice_for_the_removed_video_role_is_ignored(self):
@@ -227,10 +251,10 @@ class DefaultMigrationTest(unittest.TestCase):
             conn.executemany('INSERT INTO visual_model_settings(role,model) VALUES (?,?)',
                              [('initial_frame', 'qwen35-27b'), ('keyframe_analysis', 'qwen35-27b'), ('character_profile', 'lfm3-omni-2b'), ('video_analysis', 'qwen3-vl-8b')])
         db.init_db()
-        self.assertEqual(visual_models.selected(), {'initial_frame': 'qwen36-35b', 'keyframe_analysis': 'qwen36-35b', 'character_profile': 'lfm3-omni-2b'})
+        self.assertEqual(visual_models.selected(), {'initial_frame': 'qwen4-35b', 'keyframe_analysis': 'qwen4-35b', 'character_profile': 'lfm3-omni-2b'})
         with db.connect() as conn:  # Qwen3.5 was removed on 2026-11-21: a choice saved afterwards by an old client falls back to the default
             conn.execute("INSERT INTO visual_model_settings(role,model) VALUES ('initial_frame','qwen35-27b') ON CONFLICT(role) DO UPDATE SET model=excluded.model")
-        self.assertEqual(visual_models.selected()['initial_frame'], 'qwen36-35b')
+        self.assertEqual(visual_models.selected()['initial_frame'], 'qwen4-35b')
 
 
 @unittest.skipUnless(shutil.which('ffmpeg'), 'needs ffmpeg')

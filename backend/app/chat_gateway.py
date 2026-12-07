@@ -1,4 +1,4 @@
-"""OpenAI-compatible chat endpoint so other machines on the LAN can use Qwen 3.6 as a chat provider.
+"""OpenAI-compatible chat endpoint so other machines on the LAN can use Qwen4 as a chat provider.
 
 ``GET /v1/models`` and ``POST /v1/chat/completions`` (streaming or not) live in the API process, which
 cannot reach llama-server (it listens on 127.0.0.1 inside the inference worker and moves between ports).
@@ -37,7 +37,15 @@ from .chat_gateway_schema import init_schema, SCHEMA  # noqa: F401  (the worker 
 router = APIRouter(tags=['Chat gateway'])
 
 ACTIVE = ('queued', 'running')
-PUBLIC_MODEL = 'qwen3.6-35b-a3b'
+PUBLIC_MODEL = 'qwen4-35b-a3b'
+PUBLIC_MODELS = {'qwen4': 'qwen4-35b-a3b', 'inkling': 'inkling-2-mini', 'sensenova': 'sensenova-loop-9b'}
+
+
+def public_model():
+    """The model id the gateway advertises: the engine the worker runs, or the selected one while nothing is loaded."""
+    row = db.one("SELECT s.variant, t.local_model FROM local_text_model_state s JOIN text_generation_settings t ON s.id = 1 AND t.id = 1")
+    variant = ((row['variant'] if row else '') or (row['local_model'] if row else '') or 'qwen4')
+    return PUBLIC_MODELS.get(variant, PUBLIC_MODEL)
 MAX_BODY_MESSAGES = 500
 WORKER_STALE_SECONDS = 30
 KEEP_FINISHED_SECONDS = 24 * 3600
@@ -342,12 +350,12 @@ async def wait_for_completion(request: Request, request_id):
 @router.get('/v1/models', summary='List the chat model (OpenAI-compatible)')
 async def list_models(request: Request):
     check_key(request)
-    return {'object': 'list', 'data': [{'id': PUBLIC_MODEL, 'object': 'model', 'created': 0, 'owned_by': 'framewise'}]}
+    return {'object': 'list', 'data': [{'id': public_model(), 'object': 'model', 'created': 0, 'owned_by': 'framewise'}]}
 
 
-@router.post('/v1/chat/completions', summary='Chat with Qwen 3.6 (OpenAI-compatible, streaming and images supported)')
+@router.post('/v1/chat/completions', summary='Chat with Qwen4 (OpenAI-compatible, streaming and images supported)')
 async def chat_completions(request: Request):
-    """Needs ``Authorization: Bearer <CHAT_API_KEY>``. The reply comes from this host's Qwen 3.6 or the remote llama.cpp server, whichever is free.
+    """Needs ``Authorization: Bearer <CHAT_API_KEY>``. The reply comes from this host's Qwen4 or the remote llama.cpp server, whichever is free.
 
     User messages may carry ``image_url`` parts; such a request goes only to a server whose model can read images.
     """
@@ -364,7 +372,7 @@ async def chat_completions(request: Request):
         return openai_error(400, str(exc) or 'The request body is not valid JSON')
     if not await asyncio.to_thread(worker_online):
         return openai_error(503, 'The inference worker is not running, so no model can answer', 'server_error')
-    model = str(body.get('model') or PUBLIC_MODEL)[:200]
+    model = str(body.get('model') or public_model())[:200]
     request_id = await asyncio.to_thread(queue_request, clean, model, thinking_choice(body))
     if clean['stream']:
         return StreamingResponse(stream_events(request, request_id, clean['include_usage']), media_type='text/event-stream',

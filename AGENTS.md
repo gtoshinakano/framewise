@@ -4,6 +4,12 @@ Framewise is a local-first video analysis app. Preserve the hierarchy `Project â
 
 **Current focus (since 2026-11-22): the autopilot.** Automation of the analysis by agents in three stages the person starts (Prepare once, Evaluate and Results on target cuts; local models first, Claude as second reviewer, the human only for escalations). Plan, milestones, status board and progress log are in `docs/autopilot/HARNESS.md`; read it first when working on automation, and update its status board and progress log before ending a session.
 
+## Current inference deployment (2026-12-06)
+
+The standalone Qwen4 service now supplies text and vision over authenticated HTTP. `QWEN4_BASE_URL` and `QWEN4_API_KEY` configure the worker, with `QWEN4_SLOTS` and `QWEN4_CONTEXT_SIZE` matching the server. The inference worker uses host networking on chopper. Framewise leaves service lifecycle management to systemd (`qwen4-vulkan.service`). Earlier Qwen 3.6 selections and visual snapshots resolve to Qwen4, and its old model mounts were removed. Historical result identities stay readable. The older Qwen 3.6 deployment notes below describe previous behavior.
+
+AniRef runs on CPU, CCIP uses `CPUExecutionProvider`, and `HIP_VISIBLE_DEVICES=-1` keeps PyTorch auxiliary models off the GPU in the inference and audio workers. This lets Qwen4 stay resident. See `docs/qwen4-setup.md` and `tests/test_standalone_qwen4.py`.
+
 ## Code map
 
 - `backend/app/main.py`: FastAPI endpoints and input validation.

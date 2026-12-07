@@ -14,7 +14,7 @@ from app import db, frame_model, gpu_device, job_kinds, local_text_runtime, visu
 
 import dataclasses
 
-QWEN36 = dataclasses.replace(visual_models.MODELS['qwen36-35b'], resident=True)  # what ``visual_models.resolve`` gives while a Qwen engine is selected
+QWEN4 = dataclasses.replace(visual_models.MODELS['qwen4-35b'], resident=True)  # what ``visual_models.resolve`` gives while a Qwen engine is selected
 OTHER = visual_models.MODELS['inkling2-mini']  # not resident while a Qwen engine is selected: it runs on a private server
 LFM = visual_models.MODELS['lfm3-omni-2b']
 
@@ -22,7 +22,7 @@ LFM = visual_models.MODELS['lfm3-omni-2b']
 def runtime_serving(vision=True, url='http://127.0.0.1:9'):
     """A runtime whose server is already up (no process is started)."""
     runtime = local_text_runtime.LocalTextRuntime()
-    runtime.process, runtime.url, runtime.variant, runtime.vision = Mock(), url, 'mtp', vision
+    runtime.process, runtime.url, runtime.variant, runtime.vision = Mock(), url, 'qwen4', vision
     runtime.process.poll.return_value = None
     return runtime
 
@@ -66,7 +66,7 @@ class ModelServerTest(unittest.TestCase):
         runtime = Mock()
         runtime.visual_session.return_value = contextlib.nullcontext('http://resident')
         with patch.object(local_text_runtime, 'runtime', runtime), patch.object(frame_model, 'frame_server') as private, \
-                frame_model.model_server(QWEN36, cancel_check=None, parallel=4, context_per_slot=8192) as url:
+                frame_model.model_server(QWEN4, cancel_check=None, parallel=4, context_per_slot=8192) as url:
             self.assertEqual(url, 'http://resident')
         private.assert_not_called()
 
@@ -78,18 +78,18 @@ class ModelServerTest(unittest.TestCase):
         self.assertEqual((private.call_args.kwargs['parallel'], private.call_args.kwargs['context_per_slot']), (2, 4096))
 
     def test_a_missing_worker_is_a_clear_error(self):
-        with patch.object(local_text_runtime, 'runtime', None), self.assertRaisesRegex(RuntimeError, 'unavailable'), frame_model.model_server(QWEN36):
+        with patch.object(local_text_runtime, 'runtime', None), self.assertRaisesRegex(RuntimeError, 'unavailable'), frame_model.model_server(QWEN4):
             pass
 
     def test_requests_in_flight_are_limited_to_the_slots_of_the_resident_server_only(self):
         with patch.dict('os.environ', {'QWEN36_SLOTS': '3'}):
-            self.assertEqual(frame_model.workers(QWEN36, 4), 3)
-            self.assertEqual(frame_model.workers(QWEN36, 2), 2)
+            self.assertEqual(frame_model.workers(QWEN4, 4), 3)
+            self.assertEqual(frame_model.workers(QWEN4, 2), 2)
             self.assertEqual(frame_model.workers(OTHER, 4), 4)  # a private server is started with the stage's own number
 
     def test_thinking_is_off_for_pictures_unless_a_request_asks_for_it(self):
-        self.assertEqual(frame_model.thinking_kwargs(), {'enable_thinking': False, 'reasoning_effort': 'none'})
-        self.assertEqual(frame_model.thinking_kwargs(True), {'enable_thinking': True, 'reasoning_effort': 'high'})
+        self.assertEqual(frame_model.thinking_kwargs(), {'enable_thinking': False})
+        self.assertEqual(frame_model.thinking_kwargs(True), {'enable_thinking': True})
 
         def sent(**kwargs):
             with tempfile.TemporaryDirectory() as folder:
@@ -100,29 +100,23 @@ class ModelServerTest(unittest.TestCase):
                 with patch('urllib.request.urlopen', return_value=io.BytesIO(body)) as request:
                     frame_model.describe_frame('http://localhost:1', image, **kwargs)
             return json.loads(request.call_args.args[0].data)['chat_template_kwargs']
-        self.assertEqual(sent(), {'enable_thinking': False, 'reasoning_effort': 'none'})
-        self.assertEqual(sent(thinking=True), {'enable_thinking': True, 'reasoning_effort': 'high'})
+        self.assertEqual(sent(), {'enable_thinking': False})
+        self.assertEqual(sent(thinking=True), {'enable_thinking': True})
 
 
 class IdentityTest(unittest.TestCase):
     setUp = analysis_tests.AnalysisTest.setUp
     tearDown = analysis_tests.AnalysisTest.tearDown
 
-    def test_results_name_the_variant_that_is_selected(self):
-        mtp = visual_models.for_job({}, 'initial_frame')
-        self.assertEqual((mtp.model_id, mtp.key), (local_text_runtime.VARIANTS['mtp']['id'], 'qwen36-35b'))
-        self.assertIn('MTP', mtp.label)
-        with db.connect() as conn:
-            conn.execute("UPDATE text_generation_settings SET local_model='standard' WHERE id=1")
-        standard = visual_models.for_job({}, 'keyframe_analysis')
-        self.assertEqual(standard.model_id, local_text_runtime.VARIANTS['standard']['id'])
-        self.assertTrue(standard.revision.startswith(local_text_runtime.VARIANTS['standard']['revision'] + '+mmproj-sha256:'))
-        self.assertNotIn('MTP', standard.label)
-        self.assertEqual(visual_models.general().model_id, standard.model_id)
-        names = {item['key']: item for item in visual_models.overview()['models']}
-        self.assertEqual(names['qwen36-35b']['label'], standard.label)  # the dialog says what the worker really runs
-        self.assertTrue(visual_models.resolve(visual_models.MODELS['qwen36-35b']).resident)
-        self.assertFalse(visual_models.resolve(OTHER).resident or visual_models.resolve(LFM).resident)
+    def test_results_name_qwen4_after_a_legacy_selection(self):
+        for legacy in ('standard', 'mtp'):
+            with db.connect() as conn:
+                conn.execute('UPDATE text_generation_settings SET local_model=? WHERE id=1', (legacy,))
+            model = visual_models.for_job({}, 'initial_frame')
+            self.assertEqual((model.model_id, model.key),
+                             (local_text_runtime.VARIANTS['qwen4']['id'], 'qwen4-35b'))
+            self.assertTrue(model.resident)
+            self.assertEqual(visual_models.general().model_id, model.model_id)
 
     def test_which_jobs_keep_the_server(self):
         self.assertTrue(visual_models.runs_resident({}, ('initial_frame', 'keyframe_analysis')))
@@ -133,7 +127,7 @@ class IdentityTest(unittest.TestCase):
         analyze, profile = job_kinds.KINDS['analyze'], job_kinds.KINDS['character_profile']
         v2 = {'workflow': 'single_cut_v2'}
         self.assertFalse(analyze.needs_device(v2))
-        self.assertFalse(analyze.needs_device({**v2, 'models': {'initial_frame': 'qwen36-35b'}}))
+        self.assertFalse(analyze.needs_device({**v2, 'models': {'initial_frame': 'qwen4-35b'}}))
         self.assertTrue(analyze.needs_device({**v2, 'models': {'initial_frame': 'lfm3-omni-2b'}}))  # a private server needs the memory
         self.assertTrue(analyze.needs_device({**v2, 'models': {'keyframe_analysis': 'inkling2-mini'}}))
         self.assertTrue(analyze.needs_device({'workflow': 'legacy'}))  # the older workflows load their torch models

@@ -371,7 +371,8 @@ class ProviderVisionTest(unittest.TestCase):
         runtime.chat_session.side_effect = lambda *args, **kwargs: nullcontext()
         for loaded in (True, False):
             runtime.vision = loaded
-            with patch.object(local_text_runtime, 'runtime', runtime), patch.object(remote_text.pool, 'chat', return_value=nullcontext()), patch('app.db.connect') as connect:
+            with patch.object(local_text_runtime, 'runtime', runtime), patch.object(remote_text.pool, 'chat', return_value=nullcontext()), \
+                    patch.object(local_text_runtime, 'selected_variant', return_value='mtp'), patch('app.db.connect') as connect:
                 connect.return_value.__enter__.return_value = Mock()
                 with providers.LocalQwen().session('m', False, None, lambda text: None) as endpoint:
                     self.assertEqual(endpoint.vision, loaded)

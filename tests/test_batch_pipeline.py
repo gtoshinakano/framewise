@@ -29,6 +29,9 @@ class FakeCutRun:
     def cancel_check(self):
         pass
 
+    def progress(self, message):
+        self.log.append(message)
+
     def mark_complete(self):
         self.completed = True
 
@@ -93,6 +96,24 @@ class BatchPipelineTest(unittest.TestCase):
             pipeline.run_batch(job, 'owner', {}, [{'cut_id': run.cut_id} for run in runs])
         self.assertEqual(order, ['frames', 'keyframes'])  # the keyframe roster builds on the first frame; subtitles are an episode-wide step of their own
         self.assertTrue(all(run.completed for run in runs))
+
+    def test_private_qwen4_serves_both_stages_in_one_session(self):
+        run = FakeCutRun('a', [])
+        run.validate = lambda: None
+        job = {'id': 'job', 'payload_json': '{"models":{"initial_frame":"qwen4-35b","keyframe_analysis":"qwen4-35b"}}'}
+        with patch.object(pipeline.visual_models.local_text_runtime, 'selected_variant', return_value='inkling'), \
+             patch.object(pipeline, 'CutRun', return_value=run), \
+             patch.object(pipeline, 'ensure_models_available'), patch.object(pipeline, 'release_gpu_models'), \
+             patch.object(pipeline.frame_model, 'model_server', return_value=contextlib.nullcontext('server')) as launch, \
+             patch.object(pipeline, '_frame_stage') as first_frame, \
+             patch.object(pipeline.keyframe_analysis, 'load_pose', return_value=(None, {})), \
+             patch.object(pipeline.keyframe_analysis, 'analyze') as keyframes:
+            pipeline.run_batch(job, 'owner', {}, [{'cut_id': run.cut_id}])
+        launch.assert_called_once()
+        self.assertEqual(launch.call_args.kwargs['context_per_slot'], pipeline.keyframe_analysis.CONTEXT_PER_SLOT)
+        self.assertEqual(first_frame.call_args.args[1], 'server')
+        self.assertEqual(keyframes.call_args.args[1], 'server')
+        self.assertTrue(run.completed)
 
 
 class PerCutFailureTest(unittest.TestCase):

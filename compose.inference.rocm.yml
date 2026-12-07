@@ -17,6 +17,7 @@ services:
       dockerfile: Dockerfile.inference.rocm
     image: framewise-inference-rocm:local
     restart: unless-stopped
+    network_mode: host
     depends_on:
       video-analyzer:
         condition: service_healthy
@@ -24,6 +25,7 @@ services:
       DATA_DIR: /data
       TMPDIR: /data/tmp
       WEVISONE_MODEL_PATH: /models/wevisone-4b
+      WEVISONE_DEVICE: cpu
       ANIREF_MODEL_PATH: /models/aniref/AniRef40000-s-epoch40.pt
       ANIME_REID_MODEL_PATH: /models/anime-reid/dino_v3.onnx
       ANIME_REID_PROVIDER: ${ANIME_REID_PROVIDER:-torch-rocm}
@@ -39,6 +41,8 @@ services:
       QWEN4_SERVER_PATH: /models/llamacpp-qwen4/llama-server
       QWEN4_MODEL_PATH: /models/qwen4-35b/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
       QWEN4_PROJECTOR_PATH: /models/qwen4-35b/mmproj-BF16.gguf
+      # Replaces Qwen4's whole default flag set (fit/MTP/sampling): see QWEN4_DEFAULT_ARGS in local_text_runtime.py.
+      QWEN4_ARGS: ${QWEN4_ARGS:-}
       INKLING_SERVER_PATH: /models/llamacpp-inkling/llama-server
       INKLING_MODEL_PATH: /models/inkling-2-mini/Inkling-2-Mini-UD-Q4_K_M.gguf
       INKLING_PROJECTOR_PATH: /models/inkling-2-mini/mmproj-F16.gguf
@@ -58,23 +62,14 @@ services:
       DWPOSE_THREADS: ${DWPOSE_THREADS:-}
       # Keyframe windows described at once by the vision model's server (16384 tokens each); lower to 1 if the server fails to start.
       KEYFRAME_PARALLEL: ${KEYFRAME_PARALLEL:-2}
-      QWEN36_MODEL_PATH: /models/qwen3.6-35b/Qwen3.6-35B-A3B-Q4_K_M.gguf
-      # Vision projector of Qwen 3.6 (python3 scripts/install-model.py qwen36-vision). It makes Qwen 3.6 the default model of the
-      # visual jobs (first frame, keyframes, character profile, subtitles) and lets Cut Assistance look at frames (view_frames).
-      QWEN36_PROJECTOR_PATH: /models/qwen3.6-35b/mmproj-Qwen3.6-35B-A3B-BF16.gguf
-      # 0 starts the chat/text server without the projector (no images in Cut Assistance; saves about 1-2 GB of VRAM).
-      QWEN36_TEXT_VISION: ${QWEN36_TEXT_VISION:-1}
-      # Same model with multi-token-prediction heads (speculative decoding); choose it in the text engine dialog.
-      QWEN36_MTP_MODEL_PATH: /models/qwen3.6-35b-mtp/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf
-      QWEN36_MTP_ARGS: ${QWEN36_MTP_ARGS:---spec-type draft-mtp --spec-draft-n-max 3}
-      # One resident Qwen 3.6 server (MTP by default) serves text, pictures, subtitles and chat. QWEN36_SLOTS is its number of
-      # parallel slots; empty means as many as the widest stage below needs (4). QWEN36_CONTEXT_SIZE is the KV pool; with
-      # QWEN36_KV_UNIFIED=1 every slot shares it, so the extra slots do not shrink the room of a text job
-      # (TEXT_JOB_CONCURRENCY slots of CONTEXT_SIZE / TEXT_JOB_CONCURRENCY tokens). Recreate this container after changing any of them.
-      QWEN36_SLOTS: ${QWEN36_SLOTS:-}
-      QWEN36_KV_UNIFIED: ${QWEN36_KV_UNIFIED:-1}
-      QWEN36_CONTEXT_SIZE: ${QWEN36_CONTEXT_SIZE:-65536}
-      QWEN36_THINKING_BUDGET: ${QWEN36_THINKING_BUDGET:-2048}
+      QWEN4_BASE_URL: ${QWEN4_BASE_URL:-http://127.0.0.1:8087}
+      QWEN4_API_KEY: ${QWEN4_API_KEY:?Set the standalone Qwen4 API key}
+      QWEN4_SLOTS: ${QWEN4_SLOTS:-1}
+      QWEN4_CONTEXT_SIZE: ${QWEN4_CONTEXT_SIZE:-32768}
+      # Keep the standalone model resident. Auxiliary models run on the CPU.
+      HIP_VISIBLE_DEVICES: "-1"
+      ANIREF_DEVICE: cpu
+      CCIP_PROVIDER: CPUExecutionProvider
       TEXT_JOB_CONCURRENCY: ${TEXT_JOB_CONCURRENCY:-2}
       FRAME_PARALLEL: ${FRAME_PARALLEL:-4}
       SUBTITLE_READ_PARALLEL: ${SUBTITLE_READ_PARALLEL:-4}
@@ -89,8 +84,6 @@ services:
       - ${ANIREF_MODEL_DIR:-./.models/aniref}:/models/aniref:ro
       - ${ANIME_REID_MODEL_DIR:-./.models/anime-reid}:/models/anime-reid:ro
       - ${CCIP_MODEL_DIR:-./.models/ccip}:/models/ccip:ro
-      - ${TEXT_MODEL_DIR:-./.models/qwen3.6-35b}:/models/qwen3.6-35b:ro
-      - ${TEXT_MTP_MODEL_DIR:-./.models/qwen3.6-35b-mtp}:/models/qwen3.6-35b-mtp:ro
       - ${LLAMACPP_RUNTIME_DIR:-./.models/llamacpp-runtime}:/models/llamacpp:ro
       - ${LLAMACPP_QWEN4_DIR:-./.models/llamacpp-qwen4}:/models/llamacpp-qwen4:ro
       - ${QWEN4_MODEL_DIR:-./.models/qwen4-unsloth}:/models/qwen4-35b:ro

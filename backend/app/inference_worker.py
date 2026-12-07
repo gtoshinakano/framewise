@@ -139,7 +139,7 @@ def get_model():
         device = os.environ.get("WEVISONE_DEVICE", "auto")
         if device == "auto" and not torch.cuda.is_available():
             raise RuntimeError("No compatible GPU detected by PyTorch; check the inference worker GPU runtime")
-        _model = WeVisOneVL(model_dir, backend="transformers", device=device, dtype="bfloat16")
+        _model = WeVisOneVL(model_dir, backend="transformers", device=device, dtype="float32" if device == "cpu" else "bfloat16")
     return _model
 
 
@@ -213,6 +213,7 @@ class _Abortable:
 
 
 def request_json(request, cancel_check=None, timeout=180):
+    local_text_runtime.authenticate(request)
     def read():
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.load(response)
@@ -1365,7 +1366,7 @@ def main():
                 done = threading.Event()
                 beat = threading.Thread(target=worker.heartbeat, args=(job_id, owner, done), daemon=True)
                 beat.start()
-                model_beat = threading.Thread(target=local_text_runtime.runtime.heartbeat, args=(done,), daemon=True)
+                model_beat = threading.Thread(target=local_text_runtime.runtime.heartbeat, args=(done, visual_models.publish), daemon=True)
                 model_beat.start()
                 try:
                     kind = db.one("SELECT pipeline FROM jobs WHERE id=?", (job_id,))["pipeline"]

@@ -12,6 +12,7 @@ services:
       TORCH_HOME: /models/torch
       XDG_CACHE_HOME: /models/cache
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      QWEN4_BASE_URL: ${QWEN4_BASE_URL:-http://127.0.0.1:8087}
       MAX_UPLOAD_GB: ${MAX_UPLOAD_GB:-40}
       # Bearer token for the OpenAI-compatible /v1 chat endpoint; empty keeps it disabled.
       CHAT_API_KEY: ${CHAT_API_KEY:-}

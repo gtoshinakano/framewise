@@ -1,3 +1,4 @@
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -27,3 +28,17 @@ class Qwen4Test(unittest.TestCase):
         with patch.object(local_text_runtime, 'selected_variant', return_value='qwen4'):
             self.assertEqual(local_text_runtime.thinking_kwargs(False)['reasoning_effort'], 'off')
             self.assertEqual(local_text_runtime.thinking_kwargs(True)['reasoning_effort'], 'high')
+
+    def test_variant_args_carry_the_proven_fit_flags(self):
+        env = dict(os.environ)
+        env.pop('QWEN4_ARGS', None)
+        with patch.dict('os.environ', env, clear=True):
+            args = local_text_runtime.variant_args('qwen4')
+        pairs = list(zip(args, args[1:]))
+        for pair in (('--fit', 'on'), ('--n-gpu-layers', 'auto'), ('--lazy-mode', 'on'), ('--moe-cache-mib', '2048'),
+                     ('-ctk', 'q8_0'), ('--spec-type', 'draft-mtp'), ('--temp', '1.0')):
+            self.assertIn(pair, pairs)
+
+    def test_qwen4_args_replace_the_defaults(self):
+        with patch.dict('os.environ', {'QWEN4_ARGS': '--n-gpu-layers 4'}):
+            self.assertEqual(local_text_runtime.variant_args('qwen4'), ['--n-gpu-layers', '4'])

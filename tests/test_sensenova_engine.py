@@ -8,7 +8,7 @@ import tests.test_analysis as analysis_tests
 from app import db, job_kinds, local_text_runtime, visual_models
 
 SENSENOVA = visual_models.MODELS['sensenova-loop-9b']
-QWEN36 = visual_models.MODELS['qwen36-35b']
+QWEN4 = visual_models.MODELS['qwen4-35b']
 ENTRY = visual_models.MANIFEST['sensenova-loop-9b']
 
 
@@ -55,7 +55,8 @@ class RegistryTest(unittest.TestCase):
             self.assertEqual(local_text_runtime.variant_args('sensenova')[-4:], ['--image-min-tokens', '1024', '-lv', '4'])
         self.assertEqual(local_text_runtime.sampling_extra('sensenova'), {'top_p': 0.95})
         # Its chat template reads enable_thinking, which is always sent.
-        self.assertEqual(local_text_runtime.thinking_kwargs(False)['enable_thinking'], False)
+        with patch.object(local_text_runtime, 'selected_variant', return_value='sensenova'):
+            self.assertEqual(local_text_runtime.thinking_kwargs(False)['enable_thinking'], False)
 
     def test_an_installed_model_without_its_server_is_not_available(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -73,10 +74,9 @@ class RegistryTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             qwen = Path(folder) / 'qwen.gguf'
             qwen.write_bytes(b'x')
-            env = {'SENSENOVA_MODEL_PATH': str(Path(folder) / 'none.gguf'), 'QWEN36_MTP_MODEL_PATH': str(qwen),
-                   'QWEN36_MODEL_PATH': str(Path(folder) / 'none2.gguf'), 'INKLING_MODEL_PATH': str(Path(folder) / 'none3.gguf')}
+            env = {'SENSENOVA_MODEL_PATH': str(Path(folder) / 'none.gguf'), 'QWEN4_MODEL_PATH': str(qwen), 'INKLING_MODEL_PATH': str(Path(folder) / 'none3.gguf')}
             with patch.dict('os.environ', env):
-                self.assertEqual(local_text_runtime.resolve_variant('sensenova'), 'mtp')
+                self.assertEqual(local_text_runtime.resolve_variant('sensenova'), 'qwen4')
 
 
 class ResidentRuleTest(unittest.TestCase):
@@ -85,11 +85,10 @@ class ResidentRuleTest(unittest.TestCase):
 
     def files(self, folder):
         env = {}
-        for variable in ('SENSENOVA_MODEL_PATH', 'QWEN36_MTP_MODEL_PATH'):
+        for variable in ('SENSENOVA_MODEL_PATH', 'QWEN4_MODEL_PATH'):
             path = Path(folder) / f'{variable}.gguf'
             path.write_bytes(b'x')
             env[variable] = str(path)
-        env['QWEN36_MODEL_PATH'] = str(Path(folder) / 'none.gguf')
         return env
 
     def test_it_takes_every_role_and_is_resident_only_as_the_text_engine(self):
@@ -102,7 +101,7 @@ class ResidentRuleTest(unittest.TestCase):
             self.assertTrue(job_kinds.KINDS['character_profile'].needs_device({'models': {'character_profile': 'sensenova-loop-9b'}}))
             select('sensenova')
             self.assertTrue(visual_models.resolve(SENSENOVA).resident)
-            self.assertFalse(visual_models.resolve(QWEN36).resident)
+            self.assertFalse(visual_models.resolve(QWEN4).resident)
             self.assertTrue(visual_models.runs_resident(payload, ('initial_frame', 'keyframe_analysis')))
             self.assertFalse(job_kinds.KINDS['character_profile'].needs_device({'models': {'character_profile': 'sensenova-loop-9b'}}))
 

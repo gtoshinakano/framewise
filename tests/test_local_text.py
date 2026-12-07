@@ -164,7 +164,7 @@ class LocalTextTest(unittest.TestCase):
             jid, owner = worker.claim_job(('consistency_summary','regen'))
             inference_worker.process_regen(jid, owner)
         row = db.one('SELECT * FROM analysis_results WHERE job_id=?', (job_ids[1],))
-        self.assertEqual(row['model_id'], local_text_runtime.MODEL_ID)
+        self.assertEqual(row['model_id'], local_text_runtime.model_id_for('standard'))
         settings = json.loads(row['settings_json'])
         self.assertEqual(settings['provider'], 'local')
         self.assertTrue(settings['thinking'])
@@ -207,7 +207,7 @@ class LocalTextTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             model = Path(folder)/'model.gguf'
             model.with_name(model.name+'.partial').write_bytes(b'download-in-progress')
-            with patch.dict(os.environ, {'QWEN36_MODEL_PATH': str(model), 'QWEN36_MTP_MODEL_PATH': str(model)}):
+            with patch.dict(os.environ, {'QWEN4_MODEL_PATH': str(model)}):
                 runtime=local_text_runtime.LocalTextRuntime()
                 runtime.reconcile()
                 self.assertEqual(db.one('SELECT state FROM local_text_model_state WHERE id=1')['state'],'downloading')
@@ -226,7 +226,7 @@ class LocalTextTest(unittest.TestCase):
             partial.write_bytes(b'incomplete')
             old = time.time() - 301
             os.utime(partial, (old, old))
-            with patch.dict(os.environ, {'QWEN36_MODEL_PATH': str(model), 'QWEN36_MTP_MODEL_PATH': str(model)}):
+            with patch.dict(os.environ, {'QWEN4_MODEL_PATH': str(model)}):
                 runtime = local_text_runtime.LocalTextRuntime()
                 runtime.reconcile()
                 status = self.client.get('/api/local-text-model').json()
@@ -312,31 +312,17 @@ class LocalTextTest(unittest.TestCase):
         self.assertNotEqual(local_text_runtime.revision_for('mtp'), local_text_runtime.revision_for('standard'))
         self.assertEqual(local_text_runtime.revision_for('unknown'), local_text_runtime.MODEL_REVISION)
 
-    def test_selecting_mtp_needs_an_installed_file_and_falls_back_while_missing(self):
-        from pathlib import Path
-        import tempfile
-        with tempfile.TemporaryDirectory() as folder:
-            mtp, standard = Path(folder) / 'mtp.gguf', Path(folder) / 'standard.gguf'
-            standard.write_bytes(b'x')
-            partial = mtp.with_name('mtp.gguf.partial'); partial.write_bytes(b'x' * 1000)
-            with patch.dict(os.environ, {'QWEN36_MTP_MODEL_PATH': str(mtp), 'QWEN36_MODEL_PATH': str(standard)}):
-                runtime = local_text_runtime.LocalTextRuntime()
-                variants = self.client.get('/api/local-text-model').json()['variants']
-                self.assertFalse(variants['mtp']['available']); self.assertIn('Downloading', variants['mtp']['detail'])
-                # MTP is the default choice, so it is already selected: the standard build serves while the file is missing
-                self.assertEqual(self.client.get('/api/text-generation-settings').json()['local_model'], 'mtp')
-                self.assertEqual(runtime.target_variant(), 'standard')
-                self.assertEqual(self.client.put('/api/text-generation-settings', json={'text_provider': 'local', 'local_model': 'standard'}).status_code, 200)
-                self.assertEqual(self.client.put('/api/text-generation-settings', json={'text_provider': 'local', 'local_model': 'mtp'}).status_code, 409)
-                self.assertEqual(self.client.get('/api/text-generation-settings').json()['local_model'], 'standard')
-                partial.rename(mtp); runtime.publish_variants()
-                saved = self.client.put('/api/text-generation-settings', json={'text_provider': 'local', 'local_model': 'mtp'})
-                self.assertEqual(saved.status_code, 200, saved.text); self.assertEqual(saved.json()['local_model'], 'mtp')
-                self.assertEqual(runtime.target_variant(), 'mtp')
-                # an older client that omits the field keeps the choice
-                self.assertEqual(self.client.put('/api/text-generation-settings', json={'text_provider': 'local'}).json()['local_model'], 'mtp')
-                mtp.unlink()
-                self.assertEqual(runtime.target_variant(), 'standard')
+    def test_retired_qwen36_choices_are_unavailable_and_keep_historical_identity(self):
+        runtime = local_text_runtime.LocalTextRuntime()
+        variants = self.client.get('/api/local-text-model').json()['variants']
+        self.assertNotIn('standard', variants)
+        self.assertNotIn('mtp', variants)
+        for name in ('standard', 'mtp'):
+            response = self.client.put('/api/text-generation-settings',
+                                       json={'text_provider': 'local', 'local_model': name})
+            self.assertEqual(response.status_code, 409)
+        self.assertEqual(self.client.get('/api/text-generation-settings').json()['local_model'], 'qwen4')
+        self.assertIn('3.6', local_text_runtime.model_id_for('standard'))
 
     def test_resident_server_slots_context_pool_and_unified_kv(self):
         names = ('QWEN36_SLOTS', 'TEXT_JOB_CONCURRENCY', 'FRAME_PARALLEL', 'KEYFRAME_PARALLEL', 'SUBTITLE_READ_PARALLEL', 'QWEN36_CONTEXT_SIZE', 'QWEN36_KV_UNIFIED')
@@ -362,7 +348,7 @@ class LocalTextTest(unittest.TestCase):
             files = {name: Path(folder) / name for name in ('llama-server', 'mtp.gguf', 'proj.gguf')}
             for path in files.values():
                 path.write_bytes(b'x')
-            env = {'LLAMA_SERVER_PATH': str(files['llama-server']), 'QWEN36_MTP_MODEL_PATH': str(files['mtp.gguf']), 'QWEN36_PROJECTOR_PATH': str(files['proj.gguf'])}
+            env = {'QWEN4_SERVER_PATH': str(files['llama-server']), 'QWEN4_MODEL_PATH': str(files['mtp.gguf']), 'QWEN4_PROJECTOR_PATH': str(files['proj.gguf'])}
             started = []
             class Server:
                 def poll(self): return None

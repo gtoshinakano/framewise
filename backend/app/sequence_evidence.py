@@ -929,18 +929,14 @@ def review_input(bible, shots, results, level=0, states=None, instructions=None)
 # --------------------------------------------------------------------- budget
 
 def slot_tokens(provider):
-    """Context of one generation slot: the local server splits its window between the parallel text jobs."""
+    """Context available to one request on its selected server."""
     if provider != 'local':
         return 60000
     from . import local_text_runtime, remote_text
     remote = remote_text.bound()
     if remote is not None:  # a remote lane: the other PC reports each model's per-slot context
         return remote_text.model_context(remote.model)
-    try:
-        total = int(os.environ.get('QWEN36_CONTEXT_SIZE', '65536'))
-    except ValueError:
-        total = 65536
-    return total // local_text_runtime.text_job_concurrency()
+    return local_text_runtime.text_context_limit()
 
 
 def fit(build, system, max_tokens, provider, reserve=0):
@@ -955,7 +951,13 @@ def fit(build, system, max_tokens, provider, reserve=0):
         size = compact.estimate_tokens(json.dumps(payload, ensure_ascii=False))
         if size <= room:
             return payload, level
-    raise RuntimeError(f'The evidence for this step is about {size} tokens and only {max(0, room)} fit the text model; choose a shorter range of cuts or raise QWEN36_CONTEXT_SIZE')
+    from . import local_text_runtime, remote_text
+    if provider == 'local' and remote_text.bound() is None:
+        setting = 'QWEN4_CONTEXT_SIZE' if local_text_runtime.external_url() else 'QWEN36_CONTEXT_SIZE'
+        advice = f'raise {setting} to match a larger server context'
+    else:
+        advice = "use a text model with a larger context"
+    raise RuntimeError(f'The evidence for this step is about {size} tokens and only {max(0, room)} fit the text model; choose a shorter range of cuts or {advice}')
 
 
 # --------------------------------------------------------------------- hashes

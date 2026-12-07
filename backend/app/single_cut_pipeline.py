@@ -29,7 +29,7 @@ import threading
 import time
 import os
 import tempfile
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from . import character_detection, db, frame_model, job_inputs, keyframe_analysis, keyframes, media, pose_detail, structured_results, visual_models, worker
@@ -271,8 +271,19 @@ def run_batch(job, owner, episode, items, snapshots=None):
     release_gpu_models()
     try:
         with tempfile.TemporaryDirectory(prefix='framewise-cut-analysis-') as scratch:
-            _first_frame_stage(runs, scratch, models['initial_frame'])
-            keyframe_analysis.stage(runs, scratch, models['keyframe_analysis'])
+            frame, motion = (models[stage] for stage in ALL_STAGES)
+            if needed == set(ALL_STAGES) and frame == motion and frame.key == 'qwen4-35b' and not frame.resident:
+                # Qwen4 takes long enough to load that starting it once for each stage dominates short jobs.
+                first_frames = [run for run in runs if run.needs('initial_frame')]
+                parallel = max(min(FRAME_PARALLEL, len(first_frames)), keyframe_analysis.PARALLEL)
+                first_frames[0].progress(f'Loading {frame.short_name} for visual analysis')
+                with frame_model.model_server(frame, cancel_check=first_frames[0].cancel_check, parallel=parallel,
+                                              context_per_slot=keyframe_analysis.CONTEXT_PER_SLOT) as server:
+                    _first_frame_stage(runs, scratch, frame, server)
+                    keyframe_analysis.stage(runs, scratch, motion, server)
+            else:
+                _first_frame_stage(runs, scratch, frame)
+                keyframe_analysis.stage(runs, scratch, motion)
     finally:
         release_gpu_models()
     # Finished cuts are kept even when another cut failed; a retry only redoes the failed ones.
@@ -331,13 +342,17 @@ def _for_each(cut_runs, work, parallel=1):
 
 # -- stage 1: first frame (the chosen still model through one llama-server) -----
 
-def _first_frame_stage(runs, scratch, model=None):
+def _first_frame_stage(runs, scratch, model=None, server_url=None):
     todo = [cut_run for cut_run in runs if not cut_run.failure and cut_run.needs('initial_frame')]
     if not todo:
         return
     model = model or visual_models.for_job({}, 'initial_frame')
-    parallel = frame_model.workers(model, FRAME_PARALLEL, 'First frames')
-    with frame_model.model_server(model, cancel_check=todo[0].cancel_check, parallel=parallel) as server:
+    parallel = frame_model.workers(model, min(FRAME_PARALLEL, len(todo)), 'First frames')
+    if server_url is None and not model.resident:
+        todo[0].progress(f'Loading {model.short_name} for the first frame')
+    session = (nullcontext(server_url) if server_url is not None else
+               frame_model.model_server(model, cancel_check=todo[0].cancel_check, parallel=parallel))
+    with session as server:
         _for_each(todo, lambda cut_run: _frame_stage(cut_run, server, scratch, model), parallel=parallel)
 
 

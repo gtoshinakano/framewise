@@ -125,15 +125,6 @@ def _label(model, variant):
     return f"{model.short_name} · {info['label'].split('·', 1)[-1].strip()} + vision"
 
 
-def _qwen36():
-    return VisualModel(
-        key='qwen36-35b', label='Qwen3.6-35B-A3B', short_name='Qwen3.6 35B-A3B', model_id='', revision='', runtime='llama-server',
-        roles=('initial_frame', 'keyframe_analysis', 'character_profile'), files={},
-        variants=('mtp', 'standard'), projector_file=('qwen36-vision', 'mmproj-Qwen3.6-35B-A3B-BF16.gguf'),
-        manifest='qwen36-vision', external='the text model comes from scripts/download-qwen36-mtp.sh or scripts/download-qwen36.sh',
-        note='The text model of Cut Assistance (MTP by default) with its vision projector, kept loaded for text and pictures alike.')
-
-
 def _inkling():
     return VisualModel(
         key='inkling2-mini', label='Inkling 2 Mini', short_name='Inkling 2 Mini', model_id='', revision='', runtime='llama-server',
@@ -173,7 +164,6 @@ def _seed(model):
 
 
 MODELS = {model.key: _seed(model) for model in (
-    _qwen36(),
     VisualModel(key='qwen4-35b', label='Qwen4 35B A3B', short_name='Qwen4 35B A3B', model_id='', revision='', runtime='llama-server', roles=ROLES, files={}, variants=('qwen4',), note='Qwen4 with vision; quality has not yet been evaluated.'),
     _inkling(),
     _sensenova(),
@@ -184,8 +174,8 @@ MODELS = {model.key: _seed(model) for model in (
                 manifest='dwpose',
                 note='Body keypoints on the CPU, merged into the keyframe analysis (arms, legs, position, walking). Without it the keyframe analysis runs on the vision model alone.'),
 )}
-DEFAULTS = {'initial_frame': 'qwen36-35b', 'keyframe_analysis': 'qwen36-35b', 'character_profile': 'qwen36-35b'}
-GENERAL = 'qwen36-35b'  # for the callers that are not a role: subtitle reading and the older character matcher
+DEFAULTS = {'initial_frame': 'qwen4-35b', 'keyframe_analysis': 'qwen4-35b', 'character_profile': 'qwen4-35b'}
+GENERAL = 'qwen4-35b'  # for the callers that are not a role: subtitle reading and the older character matcher
 
 
 def general():
@@ -199,7 +189,7 @@ def runs_resident(payload, roles):
 
 
 def supports(key, role):
-    return key in MODELS and role in MODELS[key].roles
+    return key in MODELS and role in MODELS[key].roles and (not local_text_runtime.external_url() or key == 'qwen4-35b')
 
 
 # -- files on disk (inference worker only) ---------------------------------------------------------
@@ -209,6 +199,8 @@ def status(key):
     model = MODELS[key]
     if key == 'qwen4-35b':
         return local_text_runtime.variant_status('qwen4')
+    if local_text_runtime.external_url() and model.roles:
+        return {'available': False, 'detail': 'Standalone Qwen4 is configured'}
     if model.runtime == 'onnx':
         server, files = None, [model.path(name) for name in model.files]
     else:

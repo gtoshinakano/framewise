@@ -90,7 +90,7 @@ class Provider:
 
 
 class LocalQwen(Provider):
-    id, label = 'local', 'Local · Qwen 3.6 35B'
+    id, label = 'local', 'Local · Qwen4'
 
     def describe(self):
         from .. import local_text_runtime
@@ -109,10 +109,9 @@ class LocalQwen(Provider):
 
     @staticmethod
     def context_limit():
-        try:
-            return int(os.environ.get('QWEN36_CONTEXT_SIZE', '65536'))
-        except ValueError:
-            return 65536
+        from .. import local_text_runtime
+        return local_text_runtime.text_context_limit()
+
 
     def available(self):
         from .. import local_text_runtime
@@ -139,7 +138,7 @@ class LocalQwen(Provider):
         with runtime.chat_session(cancel_check, on_stage, wait=wait_for_gpu), remote_text.pool.chat('local'):
             if not wait_for_gpu:
                 keep_loaded()  # Only once the GPU is ours; a fallback must not queue a model load behind visual work.
-            loaded = runtime.process is not None and runtime.process.poll() is None
+            loaded = bool(runtime.url) if local_text_runtime.external_url() else runtime.process is not None and runtime.process.poll() is None
             if not loaded:
                 on_stage('Loading local model')
             started = time.monotonic()
@@ -152,7 +151,7 @@ class LocalQwen(Provider):
             if not url:
                 raise ProviderError('Local model is not ready')
             runtime.publish('generating', 'Cut Assistance chat')
-            endpoint = Endpoint(url + '/v1/chat/completions', local_text_runtime.model_id_for(runtime.variant), context_limit=self.context_limit(), timeout=900, fixed_model=True,
+            endpoint = Endpoint(url + '/v1/chat/completions', local_text_runtime.model_id_for(runtime.variant), context_limit=self.context_limit(), timeout=900, fixed_model=True, headers=local_text_runtime.external_headers(),
                                 extra={'chat_template_kwargs': local_text_runtime.thinking_kwargs(thinking), 'cache_prompt': True, **local_text_runtime.sampling_extra(runtime.variant)})
             endpoint.extra['_load_seconds'] = 0 if loaded else round(time.monotonic() - started, 2)
             endpoint.extra['_server'] = 'local'
@@ -160,7 +159,7 @@ class LocalQwen(Provider):
             try:
                 yield endpoint
             finally:
-                if runtime.process and runtime.process.poll() is None:
+                if local_text_runtime.external_url() or (runtime.process and runtime.process.poll() is None):
                     runtime.publish('loaded', 'Ready')
 
 

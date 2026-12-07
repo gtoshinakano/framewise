@@ -3,6 +3,7 @@
 The model a job really used is the registry's ``VisualModel`` (its ``model_id``/``revision`` are saved with every result)."""
 import base64
 import json
+import logging
 import os
 import socket
 import subprocess
@@ -14,6 +15,8 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .visual_contracts import FRAME_INSTRUCTION, frame_schema, person_context, resolve_frame, series_note, subtitle_note
+
+logger = logging.getLogger('framewise.frame_model')
 
 FRAME_MAX_TOKENS = 3072  # detailed outfits make answers longer; the cap only stops a runaway
 # A crowded frame can need more: one retry with this budget before the cut fails (Episode 3 lost cuts 248 and 262 to
@@ -38,7 +41,8 @@ def frame_server(runtime, model, projector, startup_timeout=300, cancel_check=No
                                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, env=env)
         try:
             url = f'http://127.0.0.1:{port}'
-            deadline = time.monotonic() + startup_timeout
+            started = time.monotonic()
+            deadline = started + startup_timeout
             while True:
                 if cancel_check:
                     cancel_check()
@@ -52,8 +56,10 @@ def frame_server(runtime, model, projector, startup_timeout=300, cancel_check=No
                 except (OSError, urllib.error.URLError):
                     pass
                 if time.monotonic() >= deadline:
-                    raise RuntimeError('Frame model server did not become ready in time')
+                    log.seek(0)
+                    raise RuntimeError(f'Frame model server did not become ready in {startup_timeout}s: ' + log.read()[-1800:])
                 time.sleep(1)
+            logger.info('Frame model %s ready in %.1fs (%s slots)', model.name, time.monotonic() - started, parallel)
             yield url
         finally:
             if process.poll() is None:

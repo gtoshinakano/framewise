@@ -8,7 +8,7 @@ import tests.test_analysis as analysis_tests
 from app import db, frame_model, local_text_runtime, visual_models
 
 INKLING = visual_models.MODELS['inkling2-mini']
-QWEN36 = visual_models.MODELS['qwen36-35b']
+QWEN4 = visual_models.MODELS['qwen4-35b']
 
 
 def select(variant):
@@ -53,9 +53,10 @@ class VariantRegistryTest(unittest.TestCase):
             self.assertEqual(local_text_runtime.variant_args('inkling')[-2:], ['--flash-attn', 'on'])
 
     def test_both_reasoning_switches_are_always_sent(self):
-        self.assertEqual(local_text_runtime.thinking_kwargs(False), {'enable_thinking': False, 'reasoning_effort': 'none'})
-        self.assertEqual(local_text_runtime.thinking_kwargs(True), {'enable_thinking': True, 'reasoning_effort': 'high'})
-        self.assertEqual(frame_model.thinking_kwargs(False), local_text_runtime.thinking_kwargs(False))
+        with patch.object(local_text_runtime, 'selected_variant', return_value='inkling'):
+            self.assertEqual(local_text_runtime.thinking_kwargs(False), {'enable_thinking': False, 'reasoning_effort': 'none'})
+            self.assertEqual(local_text_runtime.thinking_kwargs(True), {'enable_thinking': True, 'reasoning_effort': 'high'})
+        self.assertEqual(frame_model.thinking_kwargs(False), {'enable_thinking': False})  # picture requests send only the shared switch
 
     def test_chat_sampling_is_the_engines_own(self):
         self.assertEqual(local_text_runtime.sampling_extra('mtp'), {'top_p': 0.95, 'top_k': 20})
@@ -79,10 +80,10 @@ class StatusTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             qwen = Path(folder) / 'qwen.gguf'
             qwen.write_bytes(b'x')
-            env = {'INKLING_MODEL_PATH': str(Path(folder) / 'none.gguf'), 'QWEN36_MTP_MODEL_PATH': str(qwen), 'QWEN36_MODEL_PATH': str(Path(folder) / 'none2.gguf')}
+            env = {'INKLING_MODEL_PATH': str(Path(folder) / 'none.gguf'), 'QWEN4_MODEL_PATH': str(qwen)}
             with patch.dict('os.environ', env):
-                self.assertEqual(local_text_runtime.resolve_variant('inkling'), 'mtp')
-                self.assertEqual(local_text_runtime.resolve_variant('mtp'), 'mtp')
+                self.assertEqual(local_text_runtime.resolve_variant('inkling'), 'qwen4')
+                self.assertEqual(local_text_runtime.resolve_variant('mtp'), 'qwen4')
 
 
 class ResidentRuleTest(unittest.TestCase):
@@ -95,16 +96,16 @@ class ResidentRuleTest(unittest.TestCase):
             path = Path(folder) / f'{variant}.gguf'
             if installed:
                 path.write_bytes(b'x')
-            env[{'inkling': 'INKLING_MODEL_PATH', 'mtp': 'QWEN36_MTP_MODEL_PATH', 'standard': 'QWEN36_MODEL_PATH'}[variant]] = str(path)
+            env[{'inkling': 'INKLING_MODEL_PATH', 'mtp': 'QWEN4_MODEL_PATH', 'standard': 'QWEN36_MODEL_PATH'}[variant]] = str(path)
         return env
 
     def test_the_model_of_the_selected_engine_is_resident_and_the_other_runs_privately(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict('os.environ', self.files(folder, inkling=True, mtp=True, standard=False)):
             select('mtp')
-            self.assertTrue(visual_models.resolve(QWEN36).resident)
+            self.assertTrue(visual_models.resolve(QWEN4).resident)
             self.assertFalse(visual_models.resolve(INKLING).resident)
             select('inkling')
-            self.assertFalse(visual_models.resolve(QWEN36).resident)
+            self.assertFalse(visual_models.resolve(QWEN4).resident)
             self.assertTrue(visual_models.resolve(INKLING).resident)
 
     def test_a_job_on_a_non_resident_model_takes_the_whole_device(self):
@@ -123,7 +124,7 @@ class ResidentRuleTest(unittest.TestCase):
             self.assertIn('+mmproj-sha256:', model.revision)
             self.assertIn('Inkling 2 Mini', model.label)
             # Qwen on a private server records its own build, not the resident engine's.
-            self.assertEqual(visual_models.resolve(QWEN36).model_id, local_text_runtime.VARIANTS['mtp']['id'])
+            self.assertEqual(visual_models.resolve(QWEN4).model_id, local_text_runtime.VARIANTS['qwen4']['id'])
 
     def test_a_private_server_gets_the_engines_arguments_without_jinja_twice(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict('os.environ', self.files(folder, inkling=True, mtp=True, standard=False)):

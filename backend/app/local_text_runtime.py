@@ -15,9 +15,9 @@ from pathlib import Path
 
 from . import db, gpu_device
 
-MODEL_ID = 'Qwen/Qwen3.6-35B-A3B:Q4_K_M'
+MODEL_ID = 'unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL'
 MODEL_REVISION = 'ggml-org:7878dc9a905c7c9379e5e8d6a1aa9affdd6839c5'
-DEFAULT_VARIANT = 'mtp'
+DEFAULT_VARIANT = 'qwen4'
 LEGACY_VARIANT = 'standard'  # what a stored result without a variant was made with
 QWEN_SERVER = ('LLAMA_SERVER_PATH', '/models/llamacpp/llama-server')
 QWEN_PROJECTOR = ('QWEN36_PROJECTOR_PATH', '/models/qwen3.6-35b/mmproj-Qwen3.6-35B-A3B-BF16.gguf')
@@ -34,7 +34,7 @@ SENSENOVA_ID = 'Harsha001/SenseNova-Loop-9B-ROCmFPX:Q8_0_ROCMFPX'
 # 2026-11-30): its architecture is not in mainline llama.cpp, so it runs from its own build of the ROCmFPX fork, the only one that
 # loads the installed Q8_0_ROCMFPX file (scripts/build-llamacpp-sensenova.sh); its chat template reads ``enable_thinking`` like Qwen's.
 VARIANTS = {
-    'standard': {'label': 'Qwen 3.6 35B A3B · Q4_K_M', 'id': MODEL_ID, 'revision': MODEL_REVISION, 'size': 20419565568, 'family': 'qwen',
+    'standard': {'label': 'Qwen 3.6 35B A3B · Q4_K_M', 'id': 'Qwen/Qwen3.6-35B-A3B:Q4_K_M', 'revision': MODEL_REVISION, 'size': 20419565568, 'family': 'qwen',
                  'name': 'Qwen 3.6', 'server': QWEN_SERVER, 'projector': QWEN_PROJECTOR,
                  'model': ('QWEN36_MODEL_PATH', '/models/qwen3.6-35b/Qwen3.6-35B-A3B-Q4_K_M.gguf'),
                  'install': 'scripts/download-qwen36.sh', 'projector_install': 'python3 scripts/install-model.py qwen36-vision'},
@@ -68,6 +68,32 @@ MTP_DEFAULT_ARGS = '--spec-type draft-mtp --spec-draft-n-max 3'
 INKLING_SAMPLING = ('--temp', '1.0', '--top-p', '1.0', '--top-k', '0', '--min-p', '0.0')
 # SenseNova's generation_config.json: temperature 1.0, top_p 0.95. The ROCmFPX file has no MTP head; SENSENOVA_ARGS adds any other flag.
 SENSENOVA_SAMPLING = ('--temp', '1.0', '--top-p', '0.95')
+# Qwen4-35B-A3B (36.2 GB) does not fit the 32 GB GPU: llama-server places the tensors itself (--fit),
+# keeps the engram in host RAM lazily, and the KV cache goes q8_0. These are the flags
+# scripts/run-qwen4-server.sh proved on this GPU; QWEN4_ARGS replaces the whole set (drop the
+# --spec-* pair first if the server misbehaves).
+QWEN4_DEFAULT_ARGS = ('--n-gpu-layers auto --fit on --fit-target 2048 --lazy-mode on --load-mode mmap '
+                      '--moe-cache-mib 2048 -fa on -ctk q8_0 -ctv q8_0 -ctkd q8_0 -ctvd q8_0 '
+                      '--spec-type draft-mtp --spec-draft-n-max 2 --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0')
+
+
+
+def external_url():
+    return os.environ.get('QWEN4_BASE_URL', '').strip().rstrip('/')
+
+
+def external_headers():
+    path = os.environ.get('QWEN4_API_KEY_FILE', '').strip()
+    key = Path(path).read_text().strip() if path else os.environ.get('QWEN4_API_KEY', '').strip()
+    return {'Authorization': f'Bearer {key}'} if key else {}
+
+
+def authenticate(request):
+    """Attach credentials only to requests to the configured standalone endpoint."""
+    base = external_url()
+    if base and request.full_url.startswith(base + '/'):
+        for name, value in external_headers().items():
+            request.add_header(name, value)
 
 
 def known_variant(variant):
@@ -151,7 +177,7 @@ def own_server(variant):
 
 def variant_args(variant):
     """Extra llama-server arguments for a variant; the MTP flags can be replaced with QWEN36_MTP_ARGS, Inkling's with INKLING_ARGS,
-    and SENSENOVA_ARGS is added to SenseNova's."""
+    Qwen4's whole default set with QWEN4_ARGS, and SENSENOVA_ARGS is added to SenseNova's."""
     variant = known_variant(variant)
     if variant == 'mtp':
         return shlex.split(os.environ.get('QWEN36_MTP_ARGS') or MTP_DEFAULT_ARGS)
@@ -159,6 +185,8 @@ def variant_args(variant):
         return [*INKLING_SAMPLING, *shlex.split(os.environ.get('INKLING_ARGS') or '')]
     if variant == 'sensenova':
         return [*SENSENOVA_SAMPLING, *shlex.split(os.environ.get('SENSENOVA_ARGS') or '')]
+    if variant == 'qwen4':
+        return shlex.split(os.environ.get('QWEN4_ARGS') or QWEN4_DEFAULT_ARGS)
     return []
 
 
@@ -186,6 +214,8 @@ def vision_status(runtime, variant):
     info = VARIANTS[known_variant(variant)]
     if os.environ.get('QWEN36_TEXT_VISION', '1').strip().lower() in ('0', 'false', 'off', 'no'):
         return False, 'Turned off (QWEN36_TEXT_VISION=0)'
+    if external_url():
+        return bool(runtime and runtime.vision), 'Standalone Qwen4 must report vision in /props' if not runtime or not runtime.vision else ''
     if not projector_path(variant).is_file():
         return False, f"The vision projector is not installed ({info['projector_install']})"
     if runtime is not None and variant in runtime.vision_failed:
@@ -197,16 +227,22 @@ def vision_status(runtime, variant):
 
 def desired_variant():
     """The variant the user selected in the text engine dialog (the default when nothing valid is saved)."""
+    if external_url():
+        return 'qwen4'
     row = db.one('SELECT local_model FROM text_generation_settings WHERE id=1')
     chosen = row['local_model'] if row else None
-    return chosen if chosen in VARIANTS else DEFAULT_VARIANT
+    return chosen if chosen in VARIANTS and chosen not in ('standard', 'mtp') else DEFAULT_VARIANT
 
 
 def resolve_variant(want):
     """``want``, or another installed variant (in registry order, so Qwen first) while ``want`` is not installed."""
+    if external_url():
+        return 'qwen4'
+    if want in ('standard', 'mtp'):
+        want = DEFAULT_VARIANT
     if not variant_path(want).is_file():
         for other in VARIANTS:
-            if other != want and variant_path(other).is_file():
+            if other not in ('standard', 'mtp', want) and variant_path(other).is_file():
                 return other
     return want
 
@@ -222,6 +258,10 @@ class ServerExited(RuntimeError):
 
 def variant_status(variant):
     variant = known_variant(variant)
+    if variant in ('standard', 'mtp'):
+        return {'available': False, 'detail': 'Replaced by Qwen4'}
+    if external_url():
+        return {'available': variant == 'qwen4', 'detail': 'Standalone Qwen4 service' if variant == 'qwen4' else 'Standalone Qwen4 is configured'}
     model = variant_path(variant)
     if variant == 'qwen4':
         required = [model, model.with_name(model.name.replace('00001-of-00002', '00002-of-00002')), projector_path(variant)]
@@ -263,12 +303,23 @@ def server_slots():
     slots as the widest of them. ``QWEN36_SLOTS`` overrides it; stages ask for ``min(their setting, slots)``.
     """
     widest = max(text_job_concurrency(), _env_int('FRAME_PARALLEL', 4), _env_int('KEYFRAME_PARALLEL', 2), _env_int('SUBTITLE_READ_PARALLEL', 4, 8))
-    return _env_int('QWEN36_SLOTS', widest)
+    return _env_int('QWEN4_SLOTS', 1) if external_url() else _env_int('QWEN36_SLOTS', widest)
 
 
 def context_pool():
     """``--ctx-size`` of the server: with a unified KV cache it is one pool shared by every slot."""
-    return _env_int('QWEN36_CONTEXT_SIZE', 65536)
+    return _env_int('QWEN4_CONTEXT_SIZE', 32768) if external_url() else _env_int('QWEN36_CONTEXT_SIZE', 65536)
+
+
+def text_context_limit():
+    """Budget one text request against the server that actually receives it.
+
+    The standalone server owns its slots and divides its configured context between them.
+    Worker threads can queue there; they do not divide a single server slot's context again.
+    The managed server shares its unified pool between the configured text workers.
+    """
+    slots = server_slots() if external_url() else text_job_concurrency()
+    return context_pool() // slots
 
 
 def server_context():
@@ -331,7 +382,7 @@ class LocalTextRuntime:
         try:
             with db.connect() as conn:
                 conn.execute('UPDATE local_text_model_state SET variants_json=? WHERE id=1',
-                             (json.dumps({name: {**variant_status(name), 'label': info['label']} for name, info in VARIANTS.items()}),))
+                             (json.dumps({name: {**variant_status(name), 'label': info['label']} for name, info in VARIANTS.items() if name not in ('standard', 'mtp')}),))
         except Exception:
             pass  # a locked database must not stop the worker loop
 
@@ -361,13 +412,15 @@ class LocalTextRuntime:
             else:
                 conn.execute('UPDATE local_text_model_state SET state=?,detail=?,heartbeat=?,variant=? WHERE id=1', (state, detail[:1000], time.time(), variant))
 
-    def heartbeat(self, done):
+    def heartbeat(self, done, publish_visual_models=None):
         """Keep the worker visible during long jobs without changing its state."""
         while not done.wait(5):
             try:
                 self.yield_to_audio()
                 with db.connect() as conn:
                     conn.execute('UPDATE local_text_model_state SET heartbeat=? WHERE id=1', (time.time(),))
+                if publish_visual_models:
+                    publish_visual_models()
             except Exception:
                 # A transient database lock must not end the heartbeat for a
                 # job that can legitimately run for many minutes.
@@ -386,6 +439,8 @@ class LocalTextRuntime:
             self._stop(detail)
 
     def _stop(self, detail=''):
+        if external_url():
+            return
         if self.process:
             self.publish('unloading', detail or 'Releasing GPU memory')
             self.process.terminate()
@@ -535,6 +590,25 @@ class LocalTextRuntime:
             return self._ensure(cancel_check, idle_load)
 
     def _ensure(self, cancel_check=None, idle_load=False):
+        if external_url():
+            if cancel_check:
+                cancel_check()
+            if self.url and time.monotonic() - getattr(self, '_external_checked', 0) < 10:
+                return self.url
+            try:
+                request = urllib.request.Request(external_url() + '/props', headers=external_headers())
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    props = json.load(response)
+                self.vision = bool((props.get('modalities') or {}).get('vision'))
+                self.url, self.variant = external_url(), 'qwen4'
+                self._external_checked = time.monotonic()
+                self.failed = False
+                self.publish('loaded', 'Standalone Qwen4 connected', 'qwen4')
+                return self.url
+            except (OSError, ValueError) as exc:
+                self.url, self.vision = None, False
+                self.publish('error', f'Standalone Qwen4 is unavailable: {exc}', 'qwen4')
+                raise RuntimeError(f'Standalone Qwen4 is unavailable: {exc}') from exc
         variant = self.target_variant()
         if self.process and self.process.poll() is None:
             if variant == self.variant or not self.can_switch():
@@ -643,6 +717,12 @@ class LocalTextRuntime:
 
     def _reconcile(self):
         self.publish_variants()
+        if external_url():
+            try:
+                self._ensure()
+            except RuntimeError:
+                pass
+            return
         if gpu_device.audio_requested():
             self.yield_to_audio()
             self.publish('unloaded', 'GPU is processing audio')

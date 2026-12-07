@@ -320,7 +320,7 @@ Order rationale: M0 makes every later write safe and measurable. M1 is cheap (no
 | Milestone | Status | Owner/session | Notes |
 |---|---|---|---|
 | M0 Foundation | done (2026-11-22) | Claude Code | per-table provenance, undo handlers and override hooks land with each resolver |
-| M1 Diagnose and triage | done (2026-11-22) | Claude Code | live-checked on a copy of the database; not yet run with `--go` on the live service |
+| M1 Diagnose and triage | done (2026-11-22) | Claude Code | live-checked on a database copy; standalone Qwen4 transport deployed on 2026-12-06 with CPU auxiliary models |
 | M2 Missed-cut checker | replay (2026-11-22) | Claude Code | 146/146 replay splits real; not yet run on the live service (not restarted at the user's request) |
 | M3 Line splitter | replay (2026-11-22) | Claude Code | 7/8 user splits reproduced; not yet run on the live service (not restarted at the user's request) |
 | M4 Consistency answers | replay (2026-11-22) | Claude Code | recommended option 69% vs the user; decider unmeasured until a shadow run on the rebuilt service; not rebuilt (user's request) |
@@ -345,6 +345,8 @@ Statuses: `not started`, `design`, `in progress`, `replay` (built, being scored)
 6. ~~Lines edited by hand~~ → D11.
 
 ## 11. Decision log
+
+- **2026-12-06:** Share a single private Qwen4 server when an Evaluate visual job needs both visual stages and selects Qwen4 for both. Give the shared server the larger keyframe context per slot and keep the existing per-cut checkpoints.
 
 - **D1 (2026-11-22, user):** agents apply decisions; no human approval gate. Escalations go to an inbox and are non-blocking.
 - **D2 (2026-11-22, user):** local GPU first; Claude only as second reviewer where the small models cannot decide.
@@ -386,6 +388,10 @@ Statuses: `not started`, `design`, `in progress`, `replay` (built, being scored)
 - **D36 (2026-11-24, user):** character registration starts from a stopped timeline frame or an existing first-frame box. Store a timeline crop as a local thumbnail. Character research uses the shared app-wide list of public sources, seeded with Japanese and English Wikipedia, and OpenRouter free inference. The user applies suggestions and saves. Unsupported details stay editable.
 
 ## 12. Progress log
+
+- **2026-12-06: standalone Qwen4 transport deployed.** Text, chat, visual roles and subtitle reading now connect to the existing authenticated Qwen4 service. Old Qwen 3.6 choices map to Qwen4 and its model mounts were removed. The worker uses host networking because bridge-to-host traffic timed out on chopper. Character detection and audio use CPU to leave Qwen4 resident. The secondary LAN text server was disabled so jobs use this service. 92 engine/transport tests, 35 visual-pipeline tests, 52 chat/image gateway tests and 34 standalone/subtitle tests passed, and the frontend build passed. Live text JSON and AniRef/CCIP CPU checks passed. Aishiteruze Baby Episode 1 cut 8 saved both visual stages and Performance beats through the standalone server. After the queue emptied, the standalone service was restarted once to refit the freed GPU memory. Cut 5 (job `779f51d4`) then completed both visual stages in 32 seconds without a model start. Server decode measured 61–71 tokens/s, up from about 7 before the refit. The queue is clear, the service reports connected and its process stayed constant across the final job.
+
+- **2026-12-06: Qwen4 visual loading.** On Seishun Buta Yarou Episode 4, cuts 41 and 42 each completed both stages in about 4 minutes 20 seconds. Cut 42's first server took about three minutes to load under memory pressure, while the queue said “Starting.” The private Qwen4 server is now shared across both visual stages when the job needs both and selects Qwen4 for both. The queue shows when the model is loading, the worker logs startup time, and the model availability report refreshes during long jobs. Rebuilt and reloaded the inference worker on chopper. Aishiteruze Baby Episode 1 cut 7 (job `0cc74a2a`) saved both Qwen4 results in 126 seconds with one 95-second startup and no keyframe retries. The model availability report stayed current during the run. 94 focused backend tests passed.
 
 - **2026-11-24: character registration built and deployed on chopper.** Reuses the existing character, glossary, outfit and voice records. Adds the timeline capture, point detector reuse, edit dialog, audio waveform and previews, app-wide source settings, and `POST /api/v1/tools/web-search`. Backend 1476 passed and 1 skipped, frontend 192 passed. Browser checks covered drag and double-click selection, applying suggestions, previewing audio, save and edit, source settings, and restart persistence. A live AniRef call returned a box for the clicked person. The free OpenRouter router returned source-backed Japanese spelling and appearance from an approved Wikipedia character page. The free provider rate-limited a later live check. Targeted tests cover the Gemma free retry for rejected or malformed router responses.
 

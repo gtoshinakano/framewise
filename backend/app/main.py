@@ -2685,7 +2685,9 @@ class TextGenerationSettings(BaseModel):
 def text_generation_settings(conn=None):
     row = db.one('SELECT text_provider,local_thinking,openrouter_model,local_model,openrouter_audio_model FROM text_generation_settings WHERE id=1', conn=conn)
     if not row:
-        return {**TextGenerationSettings().model_dump(), 'local_model': 'mtp', 'openrouter_audio_model': DEFAULT_AUDIO_MODEL}
+        return {**TextGenerationSettings().model_dump(), 'local_model': 'qwen4', 'openrouter_audio_model': DEFAULT_AUDIO_MODEL}
+    if row.get('local_model') in ('standard', 'mtp'):
+        row['local_model'] = 'qwen4'
     row['local_thinking'] = bool(row['local_thinking'])
     return row
 
@@ -2699,6 +2701,8 @@ def get_text_generation_settings():
 def put_text_generation_settings(body: TextGenerationSettings):
     current = text_generation_settings()
     local_model = body.local_model or current['local_model']
+    if local_model in ('standard', 'mtp'):
+        raise HTTPException(409, 'Qwen 3.6 has been replaced by Qwen4')
     audio_model = body.openrouter_audio_model or current['openrouter_audio_model']
     if local_model != current['local_model'] and local_model != 'standard':
         # The worker reports which model files exist; selecting one that is missing would fail every local text job.
@@ -2768,6 +2772,8 @@ def local_text_model_status():
     row = db.one('SELECT * FROM local_text_model_state WHERE id=1')
     if not row:
         raise HTTPException(503, 'Model status is unavailable')
+    from . import local_text_runtime
+    row['external'] = bool(local_text_runtime.external_url())
     row['desired_loaded'] = bool(row['desired_loaded'])
     row['variants'] = local_model_variants()
     row.pop('variants_json', None)
@@ -2783,6 +2789,9 @@ class LocalModelLoadInput(BaseModel):
 
 @app.put('/api/local-text-model')
 def set_local_text_model(body: LocalModelLoadInput):
+    from . import local_text_runtime
+    if local_text_runtime.external_url() and not body.loaded:
+        raise HTTPException(409, 'The standalone Qwen4 service stays loaded and is managed outside Framewise')
     with db.connect() as conn:
         conn.execute('UPDATE local_text_model_state SET desired_loaded=? WHERE id=1', (int(body.loaded),))
     return local_text_model_status()

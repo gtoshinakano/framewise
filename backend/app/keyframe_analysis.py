@@ -31,6 +31,7 @@ import urllib.error
 import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 
 from . import db, frame_cache, keyframe_camera, keyframe_pose, keyframe_prompts, keyframe_rules, keyframe_schema, keyframes, visual_models, worker
@@ -545,15 +546,19 @@ def analyze(cut_run, server_url, scratch, model, pose, pose_provenance, ask=None
         log.info('keyframe analysis cut=%s method=%s frames=%d windows=%d took %.1fs', cut.get('cut_index'), method, len(frames), len(windows), timings['total'])
 
 
-def stage(runs, scratch, model):
+def stage(runs, scratch, model, server_url=None):
     """The ``keyframe_analysis`` stage of a visual job: one vision-model server and one DWPose load for every cut, cuts one at a time."""
     from . import frame_model, single_cut_pipeline
     todo = [cut_run for cut_run in runs if not cut_run.failure and cut_run.needs('keyframe_analysis')]
     if not todo:
         return
+    if server_url is None and not model.resident:
+        todo[0].progress(f'Loading {model.short_name} for keyframes')
     pose, pose_provenance = load_pose()
-    with frame_model.model_server(model, cancel_check=todo[0].cancel_check, parallel=frame_model.workers(model, PARALLEL, 'Keyframe windows'),
-                                  context_per_slot=CONTEXT_PER_SLOT) as server:
+    session = (nullcontext(server_url) if server_url is not None else
+               frame_model.model_server(model, cancel_check=todo[0].cancel_check,
+                                        parallel=frame_model.workers(model, PARALLEL, 'Keyframe windows'), context_per_slot=CONTEXT_PER_SLOT))
+    with session as server:
         single_cut_pipeline._for_each(todo, lambda cut_run: analyze(cut_run, server, scratch, model, pose, pose_provenance))
 
 

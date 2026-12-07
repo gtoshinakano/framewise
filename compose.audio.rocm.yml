@@ -22,6 +22,7 @@ services:
       audio-cache-init:
         condition: service_completed_successfully
     environment:
+      HIP_VISIBLE_DEVICES: "-1"
       DATA_DIR: /data
       TMPDIR: /data/tmp
       HF_HOME: /models/cache/huggingface
