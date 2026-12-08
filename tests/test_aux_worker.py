@@ -3,9 +3,9 @@ import os
 import sys
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from app import aux_worker, inference_worker, job_kinds, keyframe_pose
+from app import anime_bulk, aux_worker, inference_worker, job_kinds, keyframe_pose
 
 
 class AuxWorkerTest(unittest.TestCase):
@@ -31,7 +31,7 @@ class AuxWorkerTest(unittest.TestCase):
                 patch.object(inference_worker, 'run_character_detection') as run, \
                 patch.object(inference_worker, 'fail_job') as fail:
             aux_worker.run('j', 'o')
-        run.assert_called_once_with('j', 'o', {'workflow': 'target_frames_v1'}, 'e')
+        run.assert_called_once_with('j', 'o', {'workflow': 'target_frames_v1'}, 'e', None)
         fail.assert_not_called()
         with patch('app.db.one', return_value=job(None)), \
                 patch.object(inference_worker, 'run_character_detection') as run, \
@@ -62,6 +62,54 @@ class AuxWorkerTest(unittest.TestCase):
                 pose = keyframe_pose.DWPose('/nowhere')
             self.assertEqual(calls[-1], ['CPUExecutionProvider'])
             self.assertEqual(pose.provider, 'CPUExecutionProvider')
+
+    def test_release_job_keeps_models_and_forgets_job_state(self):
+        runtime = anime_bulk.BulkRuntime()
+        runtime.detector = detector = object()
+        runtime.embedder = embedder = object()
+        runtime.gallery = gallery = object()
+        runtime.prepared_frames = {'j': 1}
+        runtime.inputs = {'j': 2}
+        runtime.release_job()
+        self.assertIs(runtime.detector, detector)
+        self.assertIs(runtime.embedder, embedder)
+        self.assertIs(runtime.gallery, gallery)
+        self.assertEqual(runtime.prepared_frames, {})
+        self.assertEqual(runtime.inputs, {})
+
+    def test_close_forgets_the_pose_model(self):
+        runtime = anime_bulk.BulkRuntime()
+        runtime.target_pose = object()
+        runtime.close()
+        self.assertFalse(hasattr(runtime, 'target_pose'))
+        self.assertIsNone(runtime.detector)
+
+    def test_given_runtime_is_reused_not_closed(self):
+        runtime = Mock()
+        with patch('app.target_characters.process') as process, \
+                patch('app.worker.sweep_character_frames'):
+            inference_worker.run_character_detection('j', 'o', {'workflow': 'target_frames_v1'}, 'e', runtime)
+        process.assert_called_once_with('j', 'o', runtime)
+        runtime.release_job.assert_called_once_with()
+        runtime.close.assert_not_called()
+
+    def test_without_runtime_a_fresh_one_is_closed(self):
+        with patch('app.anime_bulk.BulkRuntime') as bulk_runtime, \
+                patch('app.target_characters.process'), \
+                patch('app.worker.sweep_character_frames'):
+            inference_worker.run_character_detection('j', 'o', {'workflow': 'target_frames_v1'}, 'e')
+        runtime = bulk_runtime.return_value
+        runtime.close.assert_called_once_with()
+        runtime.release_job.assert_not_called()
+
+    def test_aux_run_passes_the_runtime_on(self):
+        job = {'pipeline': 'character_detect', 'episode_id': 'e',
+               'payload_json': json.dumps({'workflow': 'target_frames_v1'})}
+        runtime = object()
+        with patch('app.db.one', return_value=job), \
+                patch.object(inference_worker, 'run_character_detection') as run:
+            aux_worker.run('j', 'o', runtime)
+        run.assert_called_once_with('j', 'o', {'workflow': 'target_frames_v1'}, 'e', runtime)
 
 
 if __name__ == '__main__':

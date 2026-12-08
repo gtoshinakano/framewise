@@ -16,6 +16,10 @@ The keyframe stage's DWPose still runs on the inference worker's CPU (about 3 s 
 - `gpu_device.audio_requested()` counts only audio kinds that need the main device, so none today. Audio no longer makes the text server yield.
 - `compose.aux.cuda.yml` sets `CLAIM_AUX_LANE=0` and `POINT_DETECT_WORKER=0` on the inference worker. Without the aux worker the inference worker claims the lane itself, and the models run where its PyTorch can reach them (the CPU on chopper).
 
+## Models stay loaded
+
+The aux worker keeps one `BulkRuntime` for its whole life: AniRef, CCIP, DWPose and the gallery (cached by its evidence fingerprint) are loaded once and reused for every `character_detect` job. After each job only the per-job state is cleared (`BulkRuntime.release_job`); after an unexpected error the models are closed and reloaded for the next job. `AUX_KEEP_MODELS=0` restores one runtime per job. Measured before the change: a ~7 s Target-frames job spent ~4 s loading models.
+
 ## Configuration
 
 `COMPOSE_FILE=compose.yml:compose.inference.rocm.yml:compose.aux.cuda.yml:compose.audio.cuda.yml`. `compose.audio.cuda.yml` replaces `compose.audio.rocm.yml`, because both define `audio-worker`. Also set `COMPOSE_PROFILES=inference,audio`.
@@ -25,6 +29,7 @@ The keyframe stage's DWPose still runs on the inference worker's CPU (about 3 s 
 | `AUX_GPU_DEVICE` | `0` | NVIDIA device index or UUID (`nvidia-smi -L`) for both services |
 | `AUX_CCIP_PROVIDER` | `torch-gpu` | CCIP's ONNX graph through PyTorch on CUDA (`torch-rocm` is the older name). onnxruntime's `CUDAExecutionProvider` refuses CCIP: a few shape nodes are placed on the CPU and the app disables CPU fallback |
 | `AUX_DWPOSE_PROVIDER` | `CUDAExecutionProvider` | DWPose provider in the aux worker; the CPU stays as fallback for unsupported operators |
+| `AUX_KEEP_MODELS` | `1` | The aux worker keeps one `BulkRuntime` (AniRef, CCIP, DWPose, gallery) loaded between jobs; `0` makes a fresh runtime per job |
 
 onnxruntime-gpu 1.23.2 is the CUDA 12 / cuDNN 9 build. It loads the CUDA and cuDNN libraries installed by the CUDA 12.8 PyTorch wheels (`anime_models.preload_cuda`). DWPose provenance records the provider it really used.
 

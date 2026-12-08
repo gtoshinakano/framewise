@@ -95,9 +95,16 @@ class BulkRuntime:
             self.gallery_project = key
         return self.gallery
 
+    def release_job(self):
+        """Forget per-job state but keep the loaded models and the gallery cache (the aux worker reuses them)."""
+        self.prepared_frames.clear()
+        self.inputs.clear()
+
     def close(self):
         import gc
         self.detector = self.embedder = self.gallery = None
+        self.__dict__.pop('target_pose', None)
+        self.gallery_project = None
         self.prepared_frames.clear()
         self.inputs.clear()
         gc.collect()

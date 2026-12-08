@@ -1176,10 +1176,14 @@ def aux_pipelines():
     return job_kinds.pipelines_for('aux') if os.environ.get('CLAIM_AUX_LANE', '1') != '0' else ()
 
 
-def run_character_detection(job_id, owner, payload, episode_id):
-    """First-frame boxes and recognition (anime_bulk) or Target frames (target_characters) for one claimed job."""
+def run_character_detection(job_id, owner, payload, episode_id, runtime=None):
+    """First-frame boxes and recognition (anime_bulk) or Target frames (target_characters) for one claimed job.
+
+    With ``runtime`` (the aux worker's long-lived BulkRuntime) the models stay loaded after the job; without it a
+    runtime is made for this job and closed afterwards.
+    """
     from . import anime_bulk
-    anime_runtime = anime_bulk.BulkRuntime()
+    anime_runtime = runtime or anime_bulk.BulkRuntime()
     try:
         if payload.get('workflow') == 'target_frames_v1':
             from . import target_characters
@@ -1187,7 +1191,10 @@ def run_character_detection(job_id, owner, payload, episode_id):
         else:
             anime_bulk.process_batch(db.one('SELECT * FROM jobs WHERE id=?', (job_id,)), owner, anime_runtime)
     finally:
-        anime_runtime.close()
+        if runtime is None:
+            anime_runtime.close()
+        else:
+            anime_runtime.release_job()
         worker.sweep_character_frames({episode_id}, include_stopping=False)
 
 
