@@ -23,6 +23,7 @@ services:
       ANIREF_MODEL_PATH: /models/aniref/AniRef40000-s-epoch40.pt
       ANIREF_DEVICE: "0"
       POINT_DETECT_DEVICE: "0"
+      AUX_KEEP_MODELS: ${AUX_KEEP_MODELS:-1}
       ANIME_REID_MODEL_PATH: /models/anime-reid/dino_v3.onnx
       ANIME_REID_BACKEND: ${ANIME_REID_BACKEND:-ccip}
       CCIP_MODEL_DIR: /models/ccip
