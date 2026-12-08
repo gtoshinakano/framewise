@@ -94,6 +94,10 @@ def conflict(first, second):
         # The local text server has multiple compatible slots for work on one episode.
         if 'gpu' in first.resources | second.resources or not same_episode:
             return True
+    # The auxiliary device (the RTX: audio, character detection) runs one job at a time and never conflicts with the
+    # R9700's Qwen4 work above.
+    if first.owner != second.owner and 'aux_gpu' in first.resources and 'aux_gpu' in second.resources:
+        return True
     same_project = first.project_id == second.project_id
     if not same_episode and not same_project:
         return False

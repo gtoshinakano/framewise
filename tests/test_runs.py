@@ -90,10 +90,11 @@ class RunsTest(unittest.TestCase):
         self.assertEqual(self.client.get('/api/episodes/missing/events').status_code, 404)
 
     def test_every_pipeline_a_worker_claims_has_a_kind(self):
-        lanes = ('media', 'export', 'audio', 'inference', 'text')
+        lanes = ('media', 'export', 'audio', 'inference', 'text', 'aux')
         claimed = {name for lane in lanes for name in job_kinds.pipelines_for(lane)}
         self.assertEqual(claimed, set(job_kinds.KINDS))
-        self.assertTrue({'analyze', 'transcribe', 'prepare', 'brief_export', 'subtitles'} <= claimed)
+        self.assertTrue({'analyze', 'transcribe', 'prepare', 'brief_export', 'subtitles', 'character_detect'} <= claimed)
+        self.assertEqual(job_kinds.pipelines_for('aux'), ('character_detect',))
         for name, kind in job_kinds.KINDS.items():
             with self.subTest(pipeline=name):
                 self.assertTrue(kind.resources)
@@ -153,23 +154,48 @@ class RunsTest(unittest.TestCase):
         with db.connect() as conn:
             conn.execute("""INSERT INTO episodes(id,project_id,title,original_filename,original_ext,settings_json)
                 VALUES ('elsewhere','p','Elsewhere','other.mp4','.mp4','{}')""")
-        add_job('audio', 'transcribe')
-        add_job('visual', 'analyze', episode='elsewhere')
-        add_job('text', 'regen', episode='elsewhere', payload={'text_provider': 'local'})
-        audio = worker.claim_job(('transcribe',))
-        self.assertEqual(audio[0], 'audio')
-        self.assertTrue(gpu_device.audio_requested())
+        add_job('visual', 'analyze', episode='elsewhere', payload={'workflow': 'single_cut_v2'})
+        add_job('text', 'regen', payload={'text_provider': 'local'})
+        add_job('more', 'analyze')
+        visual = worker.claim_job(('analyze',))
+        self.assertEqual(visual[0], 'visual')
+        # The R9700 is exclusive across episodes: no second visual job and no local text job meanwhile.
         self.assertIsNone(worker.claim_job(('analyze', 'regen')))
         remote = worker.claim_job(('regen',), local_provider_only=True, remote_lane=True)
         self.assertEqual(remote[0], 'text')
-        self.assertEqual(self.client.post('/api/jobs/audio/cancel').status_code, 200)
+        self.assertEqual(self.client.post('/api/jobs/visual/cancel').status_code, 200)
+        # A cancelled job keeps the device until its worker lets go.
         self.assertIsNone(worker.claim_job(('analyze',)))
-        worker.release_lease(*audio)
-        self.assertFalse(gpu_device.audio_requested())
+        worker.release_lease(*visual)
         with db.connect() as conn:
             conn.execute("UPDATE jobs SET status='done' WHERE id='text'")
         worker.release_lease(*remote)
+        self.assertEqual(worker.claim_job(('analyze',))[0], 'more')
+
+    def test_aux_device_runs_beside_qwen_work_and_one_job_at_a_time(self):
+        with db.connect() as conn:
+            conn.execute("""INSERT INTO episodes(id,project_id,title,original_filename,original_ext,settings_json)
+                VALUES ('elsewhere','p','Elsewhere','other.mp4','.mp4','{}'),('third','p','Third','third.mp4','.mp4','{}')""")
+        add_job('visual', 'analyze', episode='elsewhere')
+        add_job('audio', 'transcribe')
+        add_job('detect', 'character_detect', episode='third', payload={'workflow': 'anime_bulk_v1'})
         self.assertEqual(worker.claim_job(('analyze',))[0], 'visual')
+        audio = worker.claim_job(('transcribe',))
+        self.assertEqual(audio[0], 'audio')
+        # Audio uses the auxiliary device: it never makes the Qwen server yield, and it shares that device with detection only.
+        self.assertFalse(gpu_device.audio_requested())
+        self.assertIsNone(worker.claim_job(('character_detect',)))
+        with db.connect() as conn:
+            conn.execute("UPDATE jobs SET status='done' WHERE id='audio'")
+        worker.release_lease(*audio)
+        self.assertEqual(worker.claim_job(('character_detect',))[0], 'detect')
+        from app import job_scopes
+        def footprint(owner, episode, resources):
+            return job_scopes.Footprint(episode, 'p', owner, frozenset(resources), {}, {})
+        self.assertTrue(job_scopes.conflict(footprint('a', 'e', {'aux_gpu', 'audio'}), footprint('b', 'x', {'aux_gpu'})))
+        self.assertFalse(job_scopes.conflict(footprint('a', 'e', {'aux_gpu'}), footprint('b', 'x', {'gpu'})))
+        self.assertFalse(job_scopes.conflict(footprint('a', 'e', {'aux_gpu'}), footprint('b', 'x', {'gpu_text'})))
+        self.assertTrue(job_scopes.conflict(footprint('a', 'e', {'gpu'}), footprint('b', 'x', {'gpu'})))
 
     def test_cancelling_is_not_a_failure(self):
         add_job('summary', 'regen', payload={'cut_id': 'c1'})

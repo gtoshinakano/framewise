@@ -138,7 +138,7 @@ class AnimeReId:
             raise RuntimeError(f'DINOv3 anime Re-ID ONNX weights are missing: {path}')
         self.revision = onnx_revision(path)
         self.provider = provider or os.environ.get('ANIME_REID_PROVIDER', 'torch-rocm')
-        if self.provider == 'torch-rocm':
+        if self.provider in TORCH_PROVIDERS:
             self.session = _TorchOnnxSession(path)
         else:
             self.session = _onnx_session(path, self.provider)
@@ -198,7 +198,7 @@ class CcipEmbedder:
         # The published "same character" threshold is a difference (1 - cos) / 2.
         self.published_similarity = 1 - 2 * float(json.loads(metrics.read_text())['threshold']) if metrics.is_file() else None
         self.provider = provider or os.environ.get('CCIP_PROVIDER') or os.environ.get('ANIME_REID_PROVIDER', 'torch-rocm')
-        if self.provider == 'torch-rocm':
+        if self.provider in TORCH_PROVIDERS:
             self.session = _TorchOnnxSession(path, patch_graph=_squeeze_attnpool_if)
         else:
             self.session = _onnx_session(path, self.provider)
@@ -244,8 +244,23 @@ def _squeeze_attnpool_if(graph):
     return graph
 
 
+# The ONNX graph run through PyTorch on whatever GPU it sees (ROCm or CUDA). `torch-rocm` is the older name.
+# onnxruntime's CUDA provider places CCIP's shape nodes on the CPU, which the disabled CPU fallback refuses.
+TORCH_PROVIDERS = ('torch-gpu', 'torch-rocm')
+
+
+def preload_cuda(ort, providers):
+    """Load the CUDA and cuDNN libraries that the CUDA PyTorch wheels ship, so onnxruntime-gpu finds them."""
+    if 'CUDAExecutionProvider' in providers and hasattr(ort, 'preload_dlls'):
+        try:
+            ort.preload_dlls()
+        except Exception:  # the session reports the real problem
+            pass
+
+
 def _onnx_session(path, provider):
     import onnxruntime as ort
+    preload_cuda(ort, [provider])
     available = ort.get_available_providers()
     if provider not in available:
         raise RuntimeError(f'Anime Re-ID provider {provider} is unavailable; installed providers: {available}')
@@ -260,14 +275,14 @@ def _onnx_session(path, provider):
 
 
 class _TorchOnnxSession:
-    """Execute the ONNX graph on ROCm through PyTorch when conversion supports it."""
+    """Execute the ONNX graph on the GPU (ROCm or CUDA) through PyTorch when conversion supports it."""
     def __init__(self, path, patch_graph=None):
         from types import SimpleNamespace
         import onnx
         import torch
         from onnx2torch import convert
-        if not torch.cuda.is_available() or not torch.version.hip:
-            raise RuntimeError('Anime Re-ID requires ROCm PyTorch and an available GPU')
+        if not torch.cuda.is_available():
+            raise RuntimeError('Anime Re-ID requires GPU PyTorch (ROCm or CUDA) and an available GPU')
         graph = onnx.load(str(path))
         if patch_graph:
             graph = patch_graph(graph)

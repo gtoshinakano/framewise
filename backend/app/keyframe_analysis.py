@@ -287,6 +287,8 @@ def load_pose():
         sessions = keyframe_pose.DWPose(model.path('detector').parent, threads=threads)
         import onnxruntime
         provenance['onnxruntime'] = onnxruntime.__version__
+        if isinstance(getattr(sessions, 'provider', None), str):
+            provenance['provider'] = sessions.provider
         return sessions, provenance
     except Exception as exc:  # noqa: BLE001 - a broken install falls back to Qwen alone, recorded in provenance
         log.exception('DWPose could not be loaded; keyframe analysis runs without it')

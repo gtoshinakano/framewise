@@ -1,0 +1,52 @@
+# Character detection (AniRef, CCIP, DWPose on the Target frames) and point detection on the auxiliary NVIDIA GPU
+# (Dockerfile.cuda, stage `aux`, app/aux_worker.py), beside Qwen4 on the R9700. Add this file to COMPOSE_FILE after
+# compose.inference.rocm.yml: it also tells the inference worker to leave the `aux` lane and point detection to it.
+services:
+  inference-worker:
+    environment:
+      CLAIM_AUX_LANE: "0"
+      POINT_DETECT_WORKER: "0"
+  aux-worker:
+    profiles: ["inference"]
+    build:
+      context: .
+      dockerfile: Dockerfile.cuda
+      target: aux
+    image: framewise-aux-cuda:local
+    restart: unless-stopped
+    depends_on:
+      video-analyzer:
+        condition: service_healthy
+    environment:
+      DATA_DIR: /data
+      TMPDIR: /data/tmp
+      ANIREF_MODEL_PATH: /models/aniref/AniRef40000-s-epoch40.pt
+      ANIREF_DEVICE: "0"
+      POINT_DETECT_DEVICE: "0"
+      ANIME_REID_MODEL_PATH: /models/anime-reid/dino_v3.onnx
+      ANIME_REID_BACKEND: ${ANIME_REID_BACKEND:-ccip}
+      CCIP_MODEL_DIR: /models/ccip
+      CCIP_VARIANT: ${CCIP_VARIANT:-}
+      # torch-gpu: the ONNX graph through PyTorch on CUDA (matches the CPU embeddings, cosine 1.0). onnxruntime's
+      # CUDAExecutionProvider refuses CCIP because a few shape nodes land on the CPU and the fallback is disabled.
+      CCIP_PROVIDER: ${AUX_CCIP_PROVIDER:-torch-gpu}
+      YOLO_CONFIG_DIR: /tmp/Ultralytics
+      ANIME_REID_MIN_SIMILARITY: ${ANIME_REID_MIN_SIMILARITY:-}
+      ANIME_REID_MIN_MARGIN: ${ANIME_REID_MIN_MARGIN:-}
+      DWPOSE_DIR: /models/dwpose
+      DWPOSE_PROVIDER: ${AUX_DWPOSE_PROVIDER:-CUDAExecutionProvider}
+      DWPOSE_THREADS: ${DWPOSE_THREADS:-}
+    volumes:
+      - video_data:/data
+      - model_cache:/models/cache
+      - ${ANIREF_MODEL_DIR:-./.models/aniref}:/models/aniref:ro
+      - ${ANIME_REID_MODEL_DIR:-./.models/anime-reid}:/models/anime-reid:ro
+      - ${CCIP_MODEL_DIR:-./.models/ccip}:/models/ccip:ro
+      - ${DWPOSE_MODEL_DIR:-./.models/dwpose}:/models/dwpose:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${AUX_GPU_DEVICE:-0}"]
+              capabilities: [gpu]

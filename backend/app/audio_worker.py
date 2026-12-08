@@ -497,7 +497,7 @@ def main():
                     with db.connect() as conn:
                         worker.require_lease(conn, job_id, owner)
 
-                with gpu_device.hold(check):
+                with gpu_device.hold(check, device='aux'):
                     try:
                         pipeline = db.one('SELECT pipeline FROM jobs WHERE id=?', (job_id,))['pipeline']
                         kind = job_kinds.KINDS[pipeline]

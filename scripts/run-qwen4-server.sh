@@ -11,6 +11,10 @@
 #     http://127.0.0.1:8080/api/local-text-model
 # and reload it afterwards with {"loaded":true}.
 #
+# Superseded on chopper by the user unit qwen4-vulkan.service (Vulkan build, --device Vulkan0 -ngl 999):
+# see docs/qwen4-setup.md "GPU placement". -ngl auto --fit decides from the VRAM free at start and can leave
+# the whole model in host memory.
+#
 # Usage: run-qwen4-server.sh [start|stop|status]
 set -euo pipefail
 

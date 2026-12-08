@@ -667,7 +667,8 @@ KINDS = {kind.pipeline: kind for kind in (
     Kind('character_detect', 'Character detection', True, label=_character_label, cuts=_one_cut, keys=_character_keys,
          # Bulk detection keeps one lease per cut and skips a cut whose lease is gone; the older workflow cannot stop midway.
          cancel_running=lambda payload: payload.get('workflow') in ('anime_bulk_v1', 'target_frames_v1'),
-         lane='inference', resources=frozenset({'gpu'}), scope=_detection_scope,
+         # AniRef, CCIP and DWPose run on the auxiliary device (the RTX, or the CPU), never beside Qwen4 on the R9700.
+         lane='aux', resources=frozenset({'aux_gpu'}), scope=_detection_scope,
          priority_class=lambda payload: 'batch' if payload.get('episode_batch') else 'interactive',
          inputs=_detection_inputs, gather=_gather_detection, invalidates=_detection_invalidates),
     # Describes one labelled box of a character created from it and appends the text to its Details.
@@ -733,17 +734,17 @@ KINDS = {kind.pipeline: kind for kind in (
          scope=lambda payload: Scope(frozenset({'original', 'proxy', 'transcript'}), frozenset({'subtitles'})),
          priority_class=lambda payload: 'batch', inputs=_subtitle_inputs, gather=_subtitle_gather, invalidates=_subtitle_invalidates),
     Kind('transcribe', 'Transcription', True, audio_range=_transcribe_range, cancel_running=_always,
-         keys=lambda payload, cut_ids: [_transcribe_key(payload)], lane='audio', resources=frozenset({'gpu', 'audio'}),
+         keys=lambda payload, cut_ids: [_transcribe_key(payload)], lane='audio', resources=frozenset({'aux_gpu', 'audio'}),
          scope=_transcription_scope, priority_class=lambda payload: 'interactive' if payload.get('range') else 'batch',
          inputs=_audio_inputs, gather=_audio_gather, invalidates=_audio_invalidates),
     Kind('voice_sample', 'Voice sample', True, audio_range=_voice_range, cancel_running=_always,
          keys=lambda payload, cut_ids: [f"voice_sample:{payload.get('character_context_id')}"],
-         lane='audio', resources=frozenset({'gpu', 'audio'}), scope=_voice_scope, priority_class=lambda payload: 'interactive',
+         lane='audio', resources=frozenset({'aux_gpu', 'audio'}), scope=_voice_scope, priority_class=lambda payload: 'interactive',
          inputs=_audio_inputs, gather=_audio_gather, invalidates=_audio_invalidates),
     # Unknown voices given to characters (voice_resolver.py, autopilot M5): voice scores need the audio worker's embedding model;
     # the decisions are written in the publish transaction.
     Kind('voice_resolver', 'Voice resolver (agent)', True, keys=lambda payload, cut_ids: ['voice_resolver'], cancel_running=_always, retry=_always,
-         lane='audio', handler='voice_resolver.process', resources=frozenset({'gpu', 'audio'}),
+         lane='audio', handler='voice_resolver.process', resources=frozenset({'aux_gpu', 'audio'}),
          scope=lambda payload: Scope(frozenset({'prepared_audio', 'voices', 'transcript', 'context', 'results', 'subtitles', 'cut_boundaries'}),
                                      frozenset({'transcript'})),
          priority_class=lambda payload: 'batch', inputs=_voice_resolver_inputs, gather=_voice_resolver_gather, invalidates=_voice_resolver_invalidates),

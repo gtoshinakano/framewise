@@ -1,0 +1,34 @@
+# CUDA images for the auxiliary device (the RTX 4060 Ti): character detection + point detection (`aux`) and audio (`audio`).
+# Qwen4 owns the R9700 through its standalone server, so these small models run here instead of on the CPU.
+# Python packages match Dockerfile.inference.rocm except the PyTorch build (CUDA 12.8) and onnxruntime-gpu (CUDA 12, cuDNN 9:
+# it uses the CUDA and cuDNN libraries the PyTorch wheels install, loaded by anime_models.preload_cuda).
+FROM python:3.12-slim AS deps
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 DATA_DIR=/data TMPDIR=/data/tmp HOME=/home/appuser \
+    HF_HOME=/models/cache/huggingface TORCH_HOME=/models/cache/torch XDG_CACHE_HOME=/models/cache
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg git ca-certificates libgomp1 libgl1 libglib2.0-0 && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+RUN python -m pip install --no-cache-dir --timeout 180 --retries 8 --extra-index-url https://download.pytorch.org/whl/cu128 \
+      'torch==2.11.0+cu128' 'torchvision==0.26.0+cu128'
+RUN python -m pip install --no-cache-dir 'accelerate==1.14.0' 'av==19.0.2' 'huggingface-hub==1.21.0' 'matplotlib==3.11.0' 'numpy==2.2.6' 'Pillow==12.2.0' 'pycocotools==2.0.11' 'qwen_vl_utils==0.0.14' 'safetensors==0.8.0' 'scipy==1.18.1' 'supervision==0.31.0' 'transformers==5.12.1' \
+      'ultralytics==8.3.225' 'opencv-python==4.11.0.86' 'ultralytics-thop==2.0.18' \
+      'onnx==1.19.1' 'onnx2torch==1.5.15' 'onnxruntime-gpu==1.23.2' && \
+    python -m pip install --no-cache-dir --no-deps 'git+https://github.com/Tencent/WeVisOne-VL.git@9a6bcd85404505df0d05cfb5d97512ccacf35dee' && \
+    python -m pip check && python -c 'import torch, onnxruntime; assert torch.version.cuda, "Expected CUDA PyTorch"; assert "CUDAExecutionProvider" in onnxruntime.get_available_providers()'
+RUN groupadd --gid 10001 appuser && useradd --system --uid 10001 --gid 10001 --create-home appuser && \
+    mkdir -p /models/cache/torch/kernels /models/cache/huggingface && chown -R appuser:appuser /models/cache
+
+# Audio: the same packages as Dockerfile.audio.rocm on the CUDA build. Decoding stays on CPU TorchCodec.
+FROM deps AS audio
+RUN python -m pip uninstall -y wevisone-vl && python -m pip install --no-cache-dir --timeout 120 --retries 10 --extra-index-url https://download.pytorch.org/whl/cu128 --extra-index-url https://download.pytorch.org/whl/cpu \
+    'torch==2.11.0+cu128' 'torchaudio==2.11.0+cu128' 'numpy==2.2.6' 'torchcodec==0.11.0+cpu' 'gradio==6.17.3' 'qwen-asr==0.0.6' 'pyannote.audio==4.0.5' && \
+    python -m pip check && python -c 'import torch; assert torch.version.cuda; from qwen_asr import Qwen3ASRModel; from pyannote.audio import Pipeline; from torchcodec.decoders import AudioDecoder'
+COPY backend/app ./app
+RUN mkdir -p /home/appuser/.config && chown -R 10001:10001 /home/appuser/.config
+USER appuser
+CMD ["python", "-m", "app.audio_worker"]
+
+# Last, so `docker build -f Dockerfile.cuda .` builds the aux worker by default.
+FROM deps AS aux
+COPY backend/app ./app
+USER appuser
+CMD ["python", "-m", "app.aux_worker"]

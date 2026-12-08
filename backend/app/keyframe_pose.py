@@ -164,14 +164,20 @@ def track_stats(frames):
 # -- DWPose (onnxruntime, numpy, cv2) -------------------------------------------------------------------------------------------
 
 class DWPose:
-    def __init__(self, folder=MODEL_DIR, threads=None):
+    def __init__(self, folder=MODEL_DIR, threads=None, provider=None):
         import onnxruntime as ort
         options = ort.SessionOptions()
         if threads:
             options.intra_op_num_threads = threads
-        providers = ['CPUExecutionProvider']  # never the GPU: Qwen3.5 holds it while this runs
+        # CPU by default: the inference worker's GPU belongs to the vision model. The aux worker sets DWPOSE_PROVIDER to
+        # CUDAExecutionProvider for the RTX; the CPU stays listed as the fallback for operators CUDA lacks.
+        provider = provider or os.environ.get('DWPOSE_PROVIDER') or 'CPUExecutionProvider'
+        providers = [provider] if provider == 'CPUExecutionProvider' else [provider, 'CPUExecutionProvider']
+        from .anime_models import preload_cuda
+        preload_cuda(ort, providers)
         self.det = ort.InferenceSession(str(Path(folder) / DETECTOR), options, providers=providers)
         self.pose = ort.InferenceSession(str(Path(folder) / POSE), options, providers=providers)
+        self.provider = self.det.get_providers()[0]
         self.files = {name: str(Path(folder) / name) for name in (DETECTOR, POSE)}
 
     def detect(self, bgr):

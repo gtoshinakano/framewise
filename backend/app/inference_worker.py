@@ -1168,6 +1168,29 @@ def start_chat_gateway():
     return chat_gateway_worker.start()
 
 
+CHARACTER_WORKFLOWS = ('anime_bulk_v1', 'target_frames_v1')
+
+
+def aux_pipelines():
+    """The auxiliary lane (character detection) when this worker runs it; ``CLAIM_AUX_LANE=0`` leaves it to aux_worker.py."""
+    return job_kinds.pipelines_for('aux') if os.environ.get('CLAIM_AUX_LANE', '1') != '0' else ()
+
+
+def run_character_detection(job_id, owner, payload, episode_id):
+    """First-frame boxes and recognition (anime_bulk) or Target frames (target_characters) for one claimed job."""
+    from . import anime_bulk
+    anime_runtime = anime_bulk.BulkRuntime()
+    try:
+        if payload.get('workflow') == 'target_frames_v1':
+            from . import target_characters
+            target_characters.process(job_id, owner, anime_runtime)
+        else:
+            anime_bulk.process_batch(db.one('SELECT * FROM jobs WHERE id=?', (job_id,)), owner, anime_runtime)
+    finally:
+        anime_runtime.close()
+        worker.sweep_character_frames({episode_id}, include_stopping=False)
+
+
 def start_point_detect():
     """Find the person under a double-clicked point on a frame (point_detect.py), on the CPU beside the job lanes."""
     if os.environ.get('POINT_DETECT_WORKER', '1') == '0':
@@ -1350,7 +1373,7 @@ def main():
             main_cfg = remote_text.config()
             # Text jobs need one of this host's job slots (and no chat waiting); visual and other jobs are claimed regardless.
             text_slot = remote_text.pool.try_job('local', main_cfg)
-            main_pipelines = (*job_kinds.pipelines_for('inference'), *worker.TEXT_PIPELINES)
+            main_pipelines = (*job_kinds.pipelines_for('inference'), *worker.TEXT_PIPELINES, *aux_pipelines())
             try:
                 claimed = worker.claim_job(main_pipelines, remote_only=local_leaves_to_remote(main_cfg), local_text_slot=text_slot)
             except Exception:
@@ -1394,20 +1417,13 @@ def main():
                             # else: every model of the job runs on the resident Qwen server, which stays loaded for it
                         elif uses_local_text:
                             devices.enter_context(local_text_runtime.runtime.chat_session(cancel_check=cancel_check))
+                        if 'aux_gpu' in kind_entry.resources:
+                            # This worker claims the auxiliary lane only when no aux worker runs (CLAIM_AUX_LANE).
+                            devices.enter_context(gpu_device.hold(cancel_check, device='aux'))
                         if kind_entry.handler:
                             kind_entry.run(job_id, owner)
-                        elif kind == 'character_detect' and payload.get('workflow') in ('anime_bulk_v1', 'target_frames_v1'):
-                            from . import anime_bulk
-                            anime_runtime = anime_bulk.BulkRuntime()
-                            try:
-                                if payload.get('workflow') == 'target_frames_v1':
-                                    from . import target_characters
-                                    target_characters.process(job_id, owner, anime_runtime)
-                                else:
-                                    anime_bulk.process_batch(db.one('SELECT * FROM jobs WHERE id=?', (job_id,)), owner, anime_runtime)
-                            finally:
-                                anime_runtime.close()
-                                worker.sweep_character_frames({job_episode}, include_stopping=False)
+                        elif kind == 'character_detect' and payload.get('workflow') in CHARACTER_WORKFLOWS:
+                            run_character_detection(job_id, owner, payload, job_episode)
                         else:
                             (process_character_detection if kind == 'character_detect' else process)(job_id, owner)
                 except (SummaryCancelled, worker.LeaseLost):
