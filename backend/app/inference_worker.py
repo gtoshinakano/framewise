@@ -464,6 +464,15 @@ def chat_json(model, system, evidence, fields, max_tokens=6144, summary_topics=F
             last_error = str(exc)
             rejected = locals().get('content')
             log.warning("Rejected %s response (attempt %s/%s, finish_reason=%s): %s\n--- model output ---\n%s\n--- end ---", provider, attempt + 1, attempts, locals().get('choice', {}).get('finish_reason') if isinstance(locals().get('choice'), dict) else None, last_error, (rejected if isinstance(rejected, str) else repr(rejected))[:6000])
+            finish = locals().get('choice', {}).get('finish_reason') if isinstance(locals().get('choice'), dict) else None
+            if (provider == 'local' and thinking and last_error == 'response was empty' and finish == 'length'
+                    and (payload.get('chat_template_kwargs') or {}).get('enable_thinking')):
+                # The reasoning used the whole budget and no answer was written (Qwen4 does this on long inputs): a bigger
+                # budget did not help, so the next attempts answer without thinking. The grammar still constrains the JSON.
+                log.warning('%s: the reasoning used all %s tokens without an answer; asking again without thinking', provider, payload.get('max_tokens'))
+                payload['chat_template_kwargs'] = local_text_runtime.thinking_kwargs(False)
+                if usage_out is not None:
+                    usage_out['thinking_fallback'] = True
             if attempt < attempts - 1:
                 # Keep the original evidence, but don't compound context with
                 # invalid, truncated, or potentially very long model output.
