@@ -117,6 +117,8 @@ from .review_report import CUT_FLAGS, router as review_router
 app.include_router(review_router)
 from .cut_needs import router as cut_needs_router
 app.include_router(cut_needs_router)
+from .review_agent_api import router as review_agent_router
+app.include_router(review_agent_router)
 from .batch_runs_api import router as batch_runs_router
 app.include_router(batch_runs_router)
 app.mount("/api/swagger-assets", StaticFiles(directory=Path(__file__).parent / "swagger-ui"), name="swagger-assets")

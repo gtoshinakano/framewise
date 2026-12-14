@@ -1,0 +1,250 @@
+"""ComfyUI checks for the Framewise review agent (stdlib only; ffmpeg on PATH for the vocal check).
+
+The ComfyUI stack on the RTX 4060 Ti (``COMFY_URL``, default http://192.168.0.6:8189) runs the detectors the agent uses
+to check what it is told, never to decide alone:
+
+* ``detect_people``: SAM3.1 with a text prompt (default "person") and RT-DETR v4 (COCO person) on one frame;
+* ``faces``: MediaPipe face landmarker on a crop (is a face visible at all, how many);
+* ``vocal_activity``: MelBand RoFormer separates the voices from music and effects, then the vocal level is measured
+  every 50 ms (where somebody speaks).
+
+Each workflow is a JSON file in ``workflows/`` (ComfyUI API format, ``{{name}}`` placeholders), so a new check is one more
+file and one more function. Inputs are uploaded with ``/upload/image`` under one name per process and kind, so a run
+leaves at most a few small files in ComfyUI's ``input/``.
+"""
+import json
+import math
+import os
+import struct
+import subprocess
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from pathlib import Path
+
+URL = os.environ.get('COMFY_URL', 'http://192.168.0.6:8189').rstrip('/')
+HERE = Path(__file__).resolve().parent
+WORKFLOWS = HERE / 'workflows'
+TIMEOUT = float(os.environ.get('COMFY_TIMEOUT', '300'))
+
+
+class ComfyError(Exception):
+    pass
+
+
+def _request(path, data=None, headers=None, timeout=60):
+    request = urllib.request.Request(URL + path, data=data, headers=headers or {})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.read()
+    except urllib.error.HTTPError as exc:
+        raise ComfyError(f'ComfyUI answered {exc.code} on {path}: {exc.read()[:400].decode("utf-8", "replace")}') from None
+    except (urllib.error.URLError, OSError) as exc:
+        raise ComfyError(f'ComfyUI at {URL} is not reachable ({exc}); is comfyui-cuda.service running?') from None
+
+
+def upload(data, name, kind='image/jpeg'):
+    """Upload bytes into ComfyUI's input folder under ``name`` (overwritten); returns the name a loader node takes."""
+    boundary = '----framewise' + uuid.uuid4().hex
+    body = (f'--{boundary}\r\nContent-Disposition: form-data; name="image"; filename="{name}"\r\nContent-Type: {kind}\r\n\r\n').encode()
+    body += data + f'\r\n--{boundary}\r\nContent-Disposition: form-data; name="overwrite"\r\n\r\ntrue\r\n--{boundary}--\r\n'.encode()
+    answer = json.loads(_request('/upload/image', body, {'Content-Type': f'multipart/form-data; boundary={boundary}'}))
+    return answer['name'] if not answer.get('subfolder') else f"{answer['subfolder']}/{answer['name']}"
+
+
+def workflow(name, **values):
+    """The workflow ``name`` with its ``{{placeholders}}`` filled (numbers stay numbers)."""
+    graph = json.loads((WORKFLOWS / f'{name}.json').read_text())
+    graph.pop('_about', None)
+
+    def fill(value):
+        if isinstance(value, str) and value.startswith('{{') and value.endswith('}}'):
+            key = value[2:-2]
+            if key not in values:
+                raise ComfyError(f'workflow {name} needs {key}')
+            return values[key]
+        if isinstance(value, dict):
+            return {key: fill(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [fill(item) for item in value]
+        return value
+    return fill(graph)
+
+
+def run(graph, timeout=TIMEOUT):
+    """Queue a graph and wait for it; returns ``(outputs, seconds)``."""
+    started = time.time()
+    queued = json.loads(_request('/prompt', json.dumps({'prompt': graph, 'client_id': 'framewise-review'}).encode(), {'Content-Type': 'application/json'}))
+    if queued.get('node_errors'):
+        raise ComfyError(f"ComfyUI refused the workflow: {json.dumps(queued['node_errors'])[:600]}")
+    prompt_id = queued['prompt_id']
+    while time.time() - started < timeout:
+        history = json.loads(_request(f'/history/{prompt_id}'))
+        if prompt_id in history:
+            status = history[prompt_id].get('status') or {}
+            if status.get('status_str') == 'error':
+                errors = [message[1] for message in status.get('messages') or [] if message[0] == 'execution_error']
+                detail = errors[-1] if errors else status
+                raise ComfyError(f"ComfyUI failed: {json.dumps(detail)[:600]}")
+            return history[prompt_id].get('outputs') or {}, round(time.time() - started, 1)
+        time.sleep(0.4)
+    raise ComfyError(f'ComfyUI did not finish within {timeout:.0f} s (prompt {prompt_id}); the GPU may be busy')
+
+
+def _text(outputs, node):
+    texts = (outputs.get(node) or {}).get('text') or []
+    if not texts:
+        return []
+    try:
+        value = json.loads(texts[0])
+    except ValueError:
+        return []
+    while isinstance(value, list) and len(value) == 1 and isinstance(value[0], list):
+        value = value[0]  # one image: the batch list holds one list of boxes
+    return value if isinstance(value, list) else []
+
+
+def _xyxy(item, scale=1.0):
+    x, y, width, height = (float(item.get(key, 0)) for key in ('x', 'y', 'width', 'height'))
+    return [round(x * scale, 1), round(y * scale, 1), round((x + width) * scale, 1), round((y + height) * scale, 1)]
+
+
+def iou(a, b):
+    width, height = min(a[2], b[2]) - max(a[0], b[0]), min(a[3], b[3]) - max(a[1], b[1])
+    if width <= 0 or height <= 0:
+        return 0.0
+    inter = width * height
+    return inter / ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter)
+
+
+def inside(inner, outer):
+    """Share of ``inner``'s area that lies inside ``outer``."""
+    width, height = min(inner[2], outer[2]) - max(inner[0], outer[0]), min(inner[3], outer[3]) - max(inner[1], outer[1])
+    if width <= 0 or height <= 0:
+        return 0.0
+    return width * height / max(1e-6, (inner[2] - inner[0]) * (inner[3] - inner[1]))
+
+
+def image_size(jpeg):
+    """``(width, height)`` of a baseline or progressive JPEG (SOF marker)."""
+    index = 2
+    while index < len(jpeg) - 9:
+        if jpeg[index] != 0xFF:
+            index += 1
+            continue
+        marker = jpeg[index + 1]
+        length = struct.unpack('>H', jpeg[index + 2:index + 4])[0]
+        if marker in (0xC0, 0xC1, 0xC2, 0xC3):
+            height, width = struct.unpack('>HH', jpeg[index + 5:index + 9])
+            return width, height
+        index += 2 + length
+    raise ComfyError('Not a JPEG the checker can read')
+
+
+def detect_people(jpeg, *, target_size=None, prompt='person', sam_threshold=0.4, detr_threshold=0.4):
+    """People in one frame, in ``target_size`` pixels (the packet's ``image_size``) when given.
+
+    Returns ``{sam: [{xyxy, score}], rtdetr: [{xyxy, score}], seconds}``; SAM3 follows the text prompt, RT-DETR only knows
+    COCO people (it often misses drawn people seen from far away or from the back, SAM3 less so)."""
+    width, height = image_size(jpeg)
+    scale = (target_size[0] / width) if target_size else 1.0
+    name = upload(jpeg, f'fwrev_{os.getpid()}_people.jpg')
+    outputs, seconds = run(workflow('detect_people', image=name, prompt=str(prompt or 'person')[:200],
+                                    sam_threshold=float(sam_threshold), detr_threshold=float(detr_threshold)))
+    found = {}
+    for key, node in (('sam', 'sam_boxes'), ('rtdetr', 'detr_boxes')):
+        found[key] = sorted(({'xyxy': _xyxy(item, scale), 'score': round(float(item.get('score') or 0), 3)} for item in _text(outputs, node)
+                             if isinstance(item, dict)), key=lambda item: -item['score'])
+    return {**found, 'seconds': seconds, 'size': list(target_size) if target_size else [width, height]}
+
+
+def compare(app_boxes, detected, *, match_iou=0.45):
+    """Match the app's boxes (``[{name, xyxy}]``) with detections (``[{xyxy, score}]``): which app box is confirmed, which
+    detection no app box covers (a person the app missed), which app box holds two detections (two people in one box)
+    and which app box no detector sees (maybe not a person, or a fragment)."""
+    matched, used = [], set()
+    pairs = sorted(((iou(box['xyxy'], item['xyxy']), b, d) for b, box in enumerate(app_boxes) for d, item in enumerate(detected)), reverse=True)
+    taken_boxes = set()
+    for overlap, b, d in pairs:
+        if overlap < match_iou or b in taken_boxes or d in used:
+            continue
+        taken_boxes.add(b)
+        used.add(d)
+        matched.append({'box': app_boxes[b]['name'], 'detection': detected[d]['xyxy'], 'iou': round(overlap, 2), 'score': detected[d]['score']})
+    merged = []
+    for b, box in enumerate(app_boxes):
+        inner = [item for item in detected if inside(item['xyxy'], box['xyxy']) >= 0.8 and iou(item['xyxy'], box['xyxy']) < 0.7]
+        if len(inner) >= 2:
+            merged.append({'box': box['name'], 'people_inside': [item['xyxy'] for item in inner]})
+    missing = [{'xyxy': item['xyxy'], 'score': item['score']} for d, item in enumerate(detected)
+               if d not in used and not any(inside(item['xyxy'], box['xyxy']) >= 0.8 for box in app_boxes)]
+    unseen = [box['name'] for b, box in enumerate(app_boxes) if b not in taken_boxes and not any(m['box'] == box['name'] for m in merged)]
+    return {'matched': matched, 'two_people_in_one_box': merged, 'not_boxed': missing, 'no_detection': unseen}
+
+
+def faces(jpeg, *, min_confidence=0.4):
+    """Faces MediaPipe finds in a picture (a crop of one person): ``{faces: n, boxes: [...], seconds}``. Drawn faces in
+    profile or from behind are often not found: no face is a hint (back view, too small), never proof."""
+    name = upload(jpeg, f'fwrev_{os.getpid()}_face.jpg')
+    outputs, seconds = run(workflow('face_check', image=name, min_confidence=float(min_confidence)))
+    boxes = [_xyxy(item) for item in _text(outputs, 'face_boxes') if isinstance(item, dict)]
+    width, height = image_size(jpeg)
+    return {'faces': len(boxes), 'boxes': boxes, 'size': [width, height], 'seconds': seconds}
+
+
+def _view(entry):
+    query = urllib.parse.urlencode({'filename': entry['filename'], 'subfolder': entry.get('subfolder', ''), 'type': entry.get('type', 'output')})
+    return _request(f'/view?{query}', timeout=120)
+
+
+def vocal_activity(wav, *, offset=0.0, step=0.05, threshold_db=-38.0, min_seconds=0.15):
+    """Where somebody speaks in a WAV span, after separating the voices: ``{segments: [[from, to]], speech_share, peak_db}``
+    in the caller's seconds (``offset`` is added). Music and effects are removed first, so a loud score does not count."""
+    name = upload(wav, f'fwrev_{os.getpid()}_voice.wav', 'audio/wav')
+    prefix = f'framewise-review/{os.getpid()}-{uuid.uuid4().hex[:8]}'
+    outputs, seconds = run(workflow('vocals', audio=name, prefix=prefix))
+    entry = next((item for node in outputs.values() for item in node.get('audio') or []), None)
+    if not entry:
+        raise ComfyError('ComfyUI saved no vocal track')
+    flac = _view(entry)
+    pcm = subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-i', 'pipe:0', '-ac', '1', '-ar', '16000', '-f', 's16le', 'pipe:1'],
+                         input=flac, capture_output=True, check=True, timeout=120).stdout
+    samples = struct.unpack(f'<{len(pcm) // 2}h', pcm[:len(pcm) // 2 * 2])
+    window = max(1, int(16000 * step))
+    levels = []
+    for start in range(0, len(samples), window):
+        chunk = samples[start:start + window]
+        rms = math.sqrt(sum(value * value for value in chunk) / max(1, len(chunk))) / 32768.0
+        levels.append(20 * math.log10(max(rms, 1e-6)))
+    segments, current = [], None
+    for index, level in enumerate(levels):
+        moment = index * step
+        if level >= threshold_db:
+            current = [moment, moment + step] if current is None else [current[0], moment + step]
+        elif current is not None:
+            segments.append(current)
+            current = None
+    if current is not None:
+        segments.append(current)
+    merged = []
+    for segment in segments:
+        if merged and segment[0] - merged[-1][1] <= 0.2:
+            merged[-1][1] = segment[1]
+        else:
+            merged.append(segment)
+    merged = [[round(offset + a, 2), round(offset + b, 2)] for a, b in merged if b - a >= min_seconds]
+    voiced = sum(b - a for a, b in merged)
+    total = len(levels) * step
+    return {'segments': merged, 'speech_share': round(voiced / total, 2) if total else 0.0,
+            'peak_db': round(max(levels), 1) if levels else None, 'seconds': seconds}
+
+
+def health():
+    try:
+        stats = json.loads(_request('/system_stats', timeout=5))
+    except ComfyError as exc:
+        return {'ok': False, 'error': str(exc)}
+    devices = [{'name': item.get('name'), 'vram_free_mb': round((item.get('vram_free') or 0) / 2 ** 20)} for item in stats.get('devices') or []]
+    return {'ok': True, 'url': URL, 'devices': devices}

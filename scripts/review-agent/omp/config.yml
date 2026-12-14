@@ -1,0 +1,6 @@
+# OMP profile "framewise-review" (installed into ~/.omp/profiles/framewise-review/agent/ by ../setup-profile.sh).
+# The deciding model runs on OpenRouter so the local GPUs stay free; OPENROUTER_API_KEY comes from the environment.
+setupVersion: 3
+modelRoles:
+  default: openrouter/upstage/solar-mini-4-5
+  smol: openrouter/upstage/solar-mini-4-5

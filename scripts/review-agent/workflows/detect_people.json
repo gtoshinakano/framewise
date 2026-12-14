@@ -1,0 +1,11 @@
+{
+  "_about": "Framewise review agent: people in one frame. SAM3.1 (text prompt) and RT-DETR v4 (COCO person) on the RTX ComfyUI. {{...}} are filled by comfy_tools.py.",
+  "img": {"class_type": "LoadImage", "inputs": {"image": "{{image}}"}},
+  "sam": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "sam3.1_multiplex_fp16.safetensors"}},
+  "text": {"class_type": "CLIPTextEncode", "inputs": {"text": "{{prompt}}", "clip": ["sam", 1]}},
+  "detect": {"class_type": "SAM3_Detect", "inputs": {"model": ["sam", 0], "image": ["img", 0], "threshold": "{{sam_threshold}}", "refine_iterations": 1, "individual_masks": true, "conditioning": ["text", 0]}},
+  "sam_boxes": {"class_type": "PreviewAny", "inputs": {"source": ["detect", 1]}},
+  "rtdetr": {"class_type": "UNETLoader", "inputs": {"unet_name": "rt_detr_v4-x-hgnet_fp16.safetensors", "weight_dtype": "default"}},
+  "rtdetr_detect": {"class_type": "RTDETR_detect", "inputs": {"model": ["rtdetr", 0], "image": ["img", 0], "threshold": "{{detr_threshold}}", "class_name": "person", "max_detections": 20}},
+  "detr_boxes": {"class_type": "PreviewAny", "inputs": {"source": ["rtdetr_detect", 0]}}
+}

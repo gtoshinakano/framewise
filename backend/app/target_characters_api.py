@@ -184,19 +184,24 @@ def label_slot(run_id: str, slot: int, body: TargetSlotLabel):
     """Name a person once: every box of this colour in the cut's evaluated frames follows."""
     with db.connect() as conn:
         conn.execute('BEGIN IMMEDIATE')
-        run = _editable_run(conn, run_id)
-        if not conn.execute('SELECT 1 FROM target_slots WHERE run_id=? AND slot=?', (run_id, slot)).fetchone():
-            raise HTTPException(404, 'Slot not found')
-        character_id = body.character_context_id
-        if character_id and not conn.execute('''SELECT 1 FROM context_items ci JOIN cuts c ON c.id=? JOIN episodes e ON e.id=c.episode_id
-                                                WHERE ci.id=? AND ci.kind='character' AND ci.project_id=e.project_id''', (run['cut_id'], character_id)).fetchone():
-            raise HTTPException(400, 'Character not found in this project')
-        conn.execute("UPDATE target_slots SET character_context_id=?,label_source='manual' WHERE run_id=? AND slot=?",
-                     (character_id, run_id, slot))
-        from . import character_decisions
-        episode = conn.execute('SELECT episode_id FROM cuts WHERE id=?', (run['cut_id'],)).fetchone()
-        if episode:
-            character_decisions.close_settled(conn, episode['episode_id'])
+        return label_slot_in(conn, run_id, slot, body)
+
+
+def label_slot_in(conn, run_id: str, slot: int, body: TargetSlotLabel):
+    """``label_slot`` in the caller's write transaction (the review agent logs its edit in the same one)."""
+    run = _editable_run(conn, run_id)
+    if not conn.execute('SELECT 1 FROM target_slots WHERE run_id=? AND slot=?', (run_id, slot)).fetchone():
+        raise HTTPException(404, 'Slot not found')
+    character_id = body.character_context_id
+    if character_id and not conn.execute('''SELECT 1 FROM context_items ci JOIN cuts c ON c.id=? JOIN episodes e ON e.id=c.episode_id
+                                            WHERE ci.id=? AND ci.kind='character' AND ci.project_id=e.project_id''', (run['cut_id'], character_id)).fetchone():
+        raise HTTPException(400, 'Character not found in this project')
+    conn.execute("UPDATE target_slots SET character_context_id=?,label_source='manual' WHERE run_id=? AND slot=?",
+                 (character_id, run_id, slot))
+    from . import character_decisions
+    episode = conn.execute('SELECT episode_id FROM cuts WHERE id=?', (run['cut_id'],)).fetchone()
+    if episode:
+        character_decisions.close_settled(conn, episode['episode_id'])
     return {'ok': True}
 
 
@@ -204,15 +209,20 @@ def label_slot(run_id: str, slot: int, body: TargetSlotLabel):
 def ignore_slot(run_id: str, slot: int, body: SlotIgnored):
     with db.connect() as conn:
         conn.execute('BEGIN IMMEDIATE')
-        run = _editable_run(conn, run_id)
-        source = _slots(conn, run_id).get(slot)
-        if not source:
-            raise HTTPException(404, 'Slot not found')
-        if bool(source['ignored']) != body.ignored:
-            boxes = [target_reviews.box_row(row) for row in conn.execute('SELECT * FROM target_detections WHERE run_id=? AND slot=?', (run_id, slot))]
-            conn.execute('UPDATE target_slots SET ignored=? WHERE run_id=? AND slot=?', (body.ignored, run_id, slot))
-            target_reviews.record(conn, run, 'ignore' if body.ignored else 'restore', boxes if body.ignored else (),
-                                  () if body.ignored else boxes, slot=slot)
+        return ignore_slot_in(conn, run_id, slot, body)
+
+
+def ignore_slot_in(conn, run_id: str, slot: int, body: SlotIgnored):
+    """``ignore_slot`` in the caller's write transaction (the review agent logs its edit in the same one)."""
+    run = _editable_run(conn, run_id)
+    source = _slots(conn, run_id).get(slot)
+    if not source:
+        raise HTTPException(404, 'Slot not found')
+    if bool(source['ignored']) != body.ignored:
+        boxes = [target_reviews.box_row(row) for row in conn.execute('SELECT * FROM target_detections WHERE run_id=? AND slot=?', (run_id, slot))]
+        conn.execute('UPDATE target_slots SET ignored=? WHERE run_id=? AND slot=?', (body.ignored, run_id, slot))
+        target_reviews.record(conn, run, 'ignore' if body.ignored else 'restore', boxes if body.ignored else (),
+                              () if body.ignored else boxes, slot=slot)
     return {'ok': True}
 
 
@@ -220,20 +230,25 @@ def ignore_slot(run_id: str, slot: int, body: SlotIgnored):
 def swap_slots_from_frame(run_id: str, slot: int, body: SwapFrom):
     with db.connect() as conn:
         conn.execute('BEGIN IMMEDIATE')
-        run = _editable_run(conn, run_id)
-        _frame(run, body.frame_ordinal)
-        slots = _slots(conn, run_id)
-        if body.other == slot or any(number not in slots or slots[number]['ignored'] for number in (slot, body.other)):
-            raise HTTPException(400, 'Pick two visible colours')
-        rows = conn.execute('''SELECT * FROM target_detections WHERE run_id=? AND frame_ordinal>=? AND slot IN (?,?)''',
-                            (run_id, body.frame_ordinal, slot, body.other)).fetchall()
-        if not rows:
-            raise HTTPException(409, 'These colours have no boxes from this frame onward')
-        before = [target_reviews.box_row(row) for row in rows]
-        after = [{**row, 'slot': body.other if row['slot'] == slot else slot, 'source': 'manual'} for row in before]
-        conn.executemany("UPDATE target_detections SET slot=?,source='manual' WHERE id=?", ((row['slot'], row['id']) for row in after))
-        target_reviews.record(conn, run, 'swap', before, after, from_ordinal=body.frame_ordinal, slots=[slot, body.other])
-        target_reviews.update_frames(conn, run, {row['frame_ordinal'] for row in after})
+        return swap_slots_from_frame_in(conn, run_id, slot, body)
+
+
+def swap_slots_from_frame_in(conn, run_id: str, slot: int, body: SwapFrom):
+    """``swap_slots_from_frame`` in the caller's write transaction (the review agent logs its edit in the same one)."""
+    run = _editable_run(conn, run_id)
+    _frame(run, body.frame_ordinal)
+    slots = _slots(conn, run_id)
+    if body.other == slot or any(number not in slots or slots[number]['ignored'] for number in (slot, body.other)):
+        raise HTTPException(400, 'Pick two visible colours')
+    rows = conn.execute('''SELECT * FROM target_detections WHERE run_id=? AND frame_ordinal>=? AND slot IN (?,?)''',
+                        (run_id, body.frame_ordinal, slot, body.other)).fetchall()
+    if not rows:
+        raise HTTPException(409, 'These colours have no boxes from this frame onward')
+    before = [target_reviews.box_row(row) for row in rows]
+    after = [{**row, 'slot': body.other if row['slot'] == slot else slot, 'source': 'manual'} for row in before]
+    conn.executemany("UPDATE target_detections SET slot=?,source='manual' WHERE id=?", ((row['slot'], row['id']) for row in after))
+    target_reviews.record(conn, run, 'swap', before, after, from_ordinal=body.frame_ordinal, slots=[slot, body.other])
+    target_reviews.update_frames(conn, run, {row['frame_ordinal'] for row in after})
     return {'swapped': len(after)}
 
 
@@ -248,38 +263,43 @@ def merge_slot(run_id: str, slot: int, body: TargetSlotMerge):
     """
     with db.connect() as conn:
         conn.execute('BEGIN IMMEDIATE')
-        run = _editable_run(conn, run_id)
-        if body.into == slot:
-            raise HTTPException(400, 'Pick another colour to merge into')
-        slots = {row['slot']: row for row in conn.execute('SELECT * FROM target_slots WHERE run_id=? AND slot IN (?,?)', (run_id, slot, body.into))}
-        if slot not in slots or body.into not in slots or slots[slot]['ignored'] or slots[body.into]['ignored']:
-            raise HTTPException(404, 'Slot not found')
-        mirrored = {frame['ordinal'] for frame in json.loads(run['frames_json']) if frame.get('mirror')}
-        boxes = conn.execute('SELECT * FROM target_detections WHERE run_id=? AND slot IN (?,?)', (run_id, slot, body.into)).fetchall()
-        mine = [box for box in boxes if box['slot'] == slot]
-        theirs = {box['frame_ordinal']: box for box in boxes if box['slot'] == body.into}
-        if any(box['frame_ordinal'] in mirrored for box in mine):
-            raise HTTPException(409, 'This colour is in the first frame as a different person. Change the first frame in Characters in this cut, then detect again.')
-        moved = dropped = 0
-        for box in mine:
-            other = theirs.get(box['frame_ordinal'])
-            if other and not (box['source'] == 'manual' and other['source'] != 'manual'):
-                conn.execute('DELETE FROM target_detections WHERE id=?', (box['id'],))
-                dropped += 1
-                continue
-            if other:
-                conn.execute('DELETE FROM target_detections WHERE id=?', (other['id'],))
-                dropped += 1
-            conn.execute("UPDATE target_detections SET slot=?,source='manual' WHERE id=?", (body.into, box['id']))
-            moved += 1
-        if slots[slot]['character_context_id'] and not slots[body.into]['character_context_id']:
-            conn.execute('UPDATE target_slots SET character_context_id=?,label_source=? WHERE run_id=? AND slot=?',
-                         (slots[slot]['character_context_id'], slots[slot]['label_source'], run_id, body.into))
-        conn.execute('DELETE FROM target_slots WHERE run_id=? AND slot=?', (run_id, slot))
-        before = [target_reviews.box_row(box) for box in boxes]
-        after = [target_reviews.box_row(box) for box in conn.execute('SELECT * FROM target_detections WHERE run_id=? AND slot=?', (run_id, body.into))]
-        target_reviews.record(conn, run, 'merge', before, after, old_slot=slot, new_slot=body.into)
-        target_reviews.update_frames(conn, run, {box['frame_ordinal'] for box in mine})
+        return merge_slot_in(conn, run_id, slot, body)
+
+
+def merge_slot_in(conn, run_id: str, slot: int, body: TargetSlotMerge):
+    """``merge_slot`` in the caller's write transaction (the review agent logs its edit in the same one)."""
+    run = _editable_run(conn, run_id)
+    if body.into == slot:
+        raise HTTPException(400, 'Pick another colour to merge into')
+    slots = {row['slot']: row for row in conn.execute('SELECT * FROM target_slots WHERE run_id=? AND slot IN (?,?)', (run_id, slot, body.into))}
+    if slot not in slots or body.into not in slots or slots[slot]['ignored'] or slots[body.into]['ignored']:
+        raise HTTPException(404, 'Slot not found')
+    mirrored = {frame['ordinal'] for frame in json.loads(run['frames_json']) if frame.get('mirror')}
+    boxes = conn.execute('SELECT * FROM target_detections WHERE run_id=? AND slot IN (?,?)', (run_id, slot, body.into)).fetchall()
+    mine = [box for box in boxes if box['slot'] == slot]
+    theirs = {box['frame_ordinal']: box for box in boxes if box['slot'] == body.into}
+    if any(box['frame_ordinal'] in mirrored for box in mine):
+        raise HTTPException(409, 'This colour is in the first frame as a different person. Change the first frame in Characters in this cut, then detect again.')
+    moved = dropped = 0
+    for box in mine:
+        other = theirs.get(box['frame_ordinal'])
+        if other and not (box['source'] == 'manual' and other['source'] != 'manual'):
+            conn.execute('DELETE FROM target_detections WHERE id=?', (box['id'],))
+            dropped += 1
+            continue
+        if other:
+            conn.execute('DELETE FROM target_detections WHERE id=?', (other['id'],))
+            dropped += 1
+        conn.execute("UPDATE target_detections SET slot=?,source='manual' WHERE id=?", (body.into, box['id']))
+        moved += 1
+    if slots[slot]['character_context_id'] and not slots[body.into]['character_context_id']:
+        conn.execute('UPDATE target_slots SET character_context_id=?,label_source=? WHERE run_id=? AND slot=?',
+                     (slots[slot]['character_context_id'], slots[slot]['label_source'], run_id, body.into))
+    conn.execute('DELETE FROM target_slots WHERE run_id=? AND slot=?', (run_id, slot))
+    before = [target_reviews.box_row(box) for box in boxes]
+    after = [target_reviews.box_row(box) for box in conn.execute('SELECT * FROM target_detections WHERE run_id=? AND slot=?', (run_id, body.into))]
+    target_reviews.record(conn, run, 'merge', before, after, old_slot=slot, new_slot=body.into)
+    target_reviews.update_frames(conn, run, {box['frame_ordinal'] for box in mine})
     return {'moved': moved, 'dropped': dropped}
 
 
@@ -288,32 +308,37 @@ def add_box(run_id: str, body: TargetBoxCreate):
     """Draw a box the detector missed. It takes the first colour not used in that frame unless ``slot`` says which."""
     with db.connect() as conn:
         conn.execute('BEGIN IMMEDIATE')
-        run = _editable_run(conn, run_id)
-        _check_box(_frame(run, body.frame_ordinal), body.box)
-        slots = _slots(conn, run_id)
-        visible = {number for number, row in slots.items() if not row['ignored']}
-        used = {row['slot'] for row in _frame_boxes(conn, run_id, body.frame_ordinal) if row['slot'] in visible}
-        limit = target_characters.frame_capacity(slots.values(), bool(run['cast_locked']))
-        if len(used) >= limit:
-            raise HTTPException(409, f'A frame holds at most {limit} boxes')
-        created = False
-        if body.slot is not None:
-            if body.slot not in visible:
-                raise HTTPException(404, 'Slot not found')
-            if body.slot in used:
-                raise HTTPException(409, 'That colour already has a box in this frame')
-            slot = body.slot
-        else:
-            slot = next((number for number in slots if number in visible and number not in used), None)
+        return add_box_in(conn, run_id, body)
+
+
+def add_box_in(conn, run_id: str, body: TargetBoxCreate):
+    """``add_box`` in the caller's write transaction (the review agent logs its edit in the same one)."""
+    run = _editable_run(conn, run_id)
+    _check_box(_frame(run, body.frame_ordinal), body.box)
+    slots = _slots(conn, run_id)
+    visible = {number for number, row in slots.items() if not row['ignored']}
+    used = {row['slot'] for row in _frame_boxes(conn, run_id, body.frame_ordinal) if row['slot'] in visible}
+    limit = target_characters.frame_capacity(slots.values(), bool(run['cast_locked']))
+    if len(used) >= limit:
+        raise HTTPException(409, f'A frame holds at most {limit} boxes')
+    created = False
+    if body.slot is not None:
+        if body.slot not in visible:
+            raise HTTPException(404, 'Slot not found')
+        if body.slot in used:
+            raise HTTPException(409, 'That colour already has a box in this frame')
+        slot = body.slot
+    else:
+        slot = next((number for number in slots if number in visible and number not in used), None)
+        if slot is None:
+            slot = next((number for number in range(target_tracking.MAX_SLOTS) if number not in slots), None)
             if slot is None:
-                slot = next((number for number in range(target_tracking.MAX_SLOTS) if number not in slots), None)
-                if slot is None:
-                    raise HTTPException(409, 'Every colour is already in use')
-                conn.execute("INSERT INTO target_slots(run_id,slot,origin) VALUES (?,?,'appeared')", (run_id, slot))
-                created = True
-        box_id = _manual_box(conn, run_id, body.frame_ordinal, slot, body.box)
-        target_reviews.record(conn, run, 'add', after=[target_reviews.box_row(_box_row(conn, box_id))])
-        target_reviews.update_frames(conn, run, {body.frame_ordinal})
+                raise HTTPException(409, 'Every colour is already in use')
+            conn.execute("INSERT INTO target_slots(run_id,slot,origin) VALUES (?,?,'appeared')", (run_id, slot))
+            created = True
+    box_id = _manual_box(conn, run_id, body.frame_ordinal, slot, body.box)
+    target_reviews.record(conn, run, 'add', after=[target_reviews.box_row(_box_row(conn, box_id))])
+    target_reviews.update_frames(conn, run, {body.frame_ordinal})
     return {'id': box_id, 'slot': slot, 'created_slot': created}
 
 
@@ -328,12 +353,17 @@ def _box_row(conn, detection_id):
 def move_box(detection_id: str, body: TargetBoxUpdate):
     with db.connect() as conn:
         conn.execute('BEGIN IMMEDIATE')
-        row = _box_row(conn, detection_id)
-        run = _editable_run(conn, row['run_id'])
-        _check_box(_frame(run, row['frame_ordinal']), body.box)
-        conn.execute("UPDATE target_detections SET box_json=?,source='manual' WHERE id=?", (json.dumps(list(body.box)), detection_id))
-        target_reviews.record(conn, run, 'move', [target_reviews.box_row(row)], [target_reviews.box_row(_box_row(conn, detection_id))])
-        target_reviews.update_frames(conn, run, {row['frame_ordinal']})
+        return move_box_in(conn, detection_id, body)
+
+
+def move_box_in(conn, detection_id: str, body: TargetBoxUpdate):
+    """``move_box`` in the caller's write transaction (the review agent logs its edit in the same one)."""
+    row = _box_row(conn, detection_id)
+    run = _editable_run(conn, row['run_id'])
+    _check_box(_frame(run, row['frame_ordinal']), body.box)
+    conn.execute("UPDATE target_detections SET box_json=?,source='manual' WHERE id=?", (json.dumps(list(body.box)), detection_id))
+    target_reviews.record(conn, run, 'move', [target_reviews.box_row(row)], [target_reviews.box_row(_box_row(conn, detection_id))])
+    target_reviews.update_frames(conn, run, {row['frame_ordinal']})
     return {'ok': True}
 
 
@@ -342,20 +372,25 @@ def move_box_to_slot(detection_id: str, body: TargetBoxSlot):
     """Say this box is another person. If that colour already has a box in the frame, the two swap."""
     with db.connect() as conn:
         conn.execute('BEGIN IMMEDIATE')
-        row = _box_row(conn, detection_id)
-        run = _editable_run(conn, row['run_id'])
-        _frame(run, row['frame_ordinal'])
-        if not conn.execute('SELECT 1 FROM target_slots WHERE run_id=? AND slot=? AND ignored=0', (row['run_id'], body.slot)).fetchone():
-            raise HTTPException(404, 'Slot not found')
-        other = conn.execute('SELECT * FROM target_detections WHERE run_id=? AND frame_ordinal=? AND slot=? AND id!=?',
-                             (row['run_id'], row['frame_ordinal'], body.slot, detection_id)).fetchone()
-        if other:
-            conn.execute("UPDATE target_detections SET slot=?,source='manual' WHERE id=?", (row['slot'], other['id']))
-        conn.execute("UPDATE target_detections SET slot=?,source='manual' WHERE id=?", (body.slot, detection_id))
-        before = [target_reviews.box_row(box) for box in (row, other) if box]
-        target_reviews.record(conn, run, 'swap' if other else 'recolour', before,
-                              [target_reviews.box_row(_box_row(conn, box['id'])) for box in before])
-        target_reviews.update_frames(conn, run, {row['frame_ordinal']})
+        return move_box_to_slot_in(conn, detection_id, body)
+
+
+def move_box_to_slot_in(conn, detection_id: str, body: TargetBoxSlot):
+    """``move_box_to_slot`` in the caller's write transaction (the review agent logs its edit in the same one)."""
+    row = _box_row(conn, detection_id)
+    run = _editable_run(conn, row['run_id'])
+    _frame(run, row['frame_ordinal'])
+    if not conn.execute('SELECT 1 FROM target_slots WHERE run_id=? AND slot=? AND ignored=0', (row['run_id'], body.slot)).fetchone():
+        raise HTTPException(404, 'Slot not found')
+    other = conn.execute('SELECT * FROM target_detections WHERE run_id=? AND frame_ordinal=? AND slot=? AND id!=?',
+                         (row['run_id'], row['frame_ordinal'], body.slot, detection_id)).fetchone()
+    if other:
+        conn.execute("UPDATE target_detections SET slot=?,source='manual' WHERE id=?", (row['slot'], other['id']))
+    conn.execute("UPDATE target_detections SET slot=?,source='manual' WHERE id=?", (body.slot, detection_id))
+    before = [target_reviews.box_row(box) for box in (row, other) if box]
+    target_reviews.record(conn, run, 'swap' if other else 'recolour', before,
+                          [target_reviews.box_row(_box_row(conn, box['id'])) for box in before])
+    target_reviews.update_frames(conn, run, {row['frame_ordinal']})
     return {'ok': True}
 
 
@@ -363,12 +398,17 @@ def move_box_to_slot(detection_id: str, body: TargetBoxSlot):
 def delete_box(detection_id: str):
     with db.connect() as conn:
         conn.execute('BEGIN IMMEDIATE')
-        row = _box_row(conn, detection_id)
-        run = _editable_run(conn, row['run_id'])
-        _frame(run, row['frame_ordinal'])
-        conn.execute('DELETE FROM target_detections WHERE id=?', (detection_id,))
-        target_reviews.record(conn, run, 'remove', [target_reviews.box_row(row)])
-        target_reviews.update_frames(conn, run, {row['frame_ordinal']})
+        return delete_box_in(conn, detection_id)
+
+
+def delete_box_in(conn, detection_id: str):
+    """``delete_box`` in the caller's write transaction (the review agent logs its edit in the same one)."""
+    row = _box_row(conn, detection_id)
+    run = _editable_run(conn, row['run_id'])
+    _frame(run, row['frame_ordinal'])
+    conn.execute('DELETE FROM target_detections WHERE id=?', (detection_id,))
+    target_reviews.record(conn, run, 'remove', [target_reviews.box_row(row)])
+    target_reviews.update_frames(conn, run, {row['frame_ordinal']})
     return {'ok': True}
 
 
@@ -376,15 +416,20 @@ def delete_box(detection_id: str):
 def review_frame(run_id: str, ordinal: int, body: FrameReview):
     with db.connect() as conn:
         conn.execute('BEGIN IMMEDIATE')
-        run = _editable_run(conn, run_id)
-        _frame(run, ordinal)
-        target_reviews.update_frames(conn, run, {ordinal}, reviewed=body.reviewed)
-        if not body.reviewed:
-            target_reviews.note_frame_override(conn, run_id, {ordinal})
-        from . import character_decisions
-        episode = conn.execute('SELECT episode_id FROM cuts WHERE id=?', (run['cut_id'],)).fetchone()
-        if episode:
-            character_decisions.close_settled(conn, episode['episode_id'])
+        return review_frame_in(conn, run_id, ordinal, body)
+
+
+def review_frame_in(conn, run_id: str, ordinal: int, body: FrameReview):
+    """``review_frame`` in the caller's write transaction (the review agent logs its edit in the same one)."""
+    run = _editable_run(conn, run_id)
+    _frame(run, ordinal)
+    target_reviews.update_frames(conn, run, {ordinal}, reviewed=body.reviewed)
+    if not body.reviewed:
+        target_reviews.note_frame_override(conn, run_id, {ordinal})
+    from . import character_decisions
+    episode = conn.execute('SELECT episode_id FROM cuts WHERE id=?', (run['cut_id'],)).fetchone()
+    if episode:
+        character_decisions.close_settled(conn, episode['episode_id'])
     return {'ok': True}
 
 
@@ -429,22 +474,27 @@ def decide_candidate(run_id: str, candidate_id: str, body: CandidateDecision):
     """Promote a crop or apply a geometric split with explicit permission for this frame."""
     with db.connect() as conn:
         conn.execute('BEGIN IMMEDIATE')
-        run = _editable_run(conn, run_id)
-        candidates = json.loads(run['candidates_json'])
-        candidate = next((item for item in candidates if item['id'] == candidate_id), None)
-        if not candidate:
-            raise HTTPException(404, 'Candidate not found')
-        ordinal = candidate['frame_ordinal']
-        frame = _frame(run, ordinal)
-        boxes, slots = _frame_boxes(conn, run_id, ordinal), _slots(conn, run_id)
-        before, ids = [], []
-        if body.action == 'promote' and candidate['tag'] == 'unmatched':
-            before, ids = _promote_candidate(conn, run, candidate, frame, slots, boxes, body.slot)
-        elif body.action == 'split' and candidate['tag'] == 'merge':
-            before, ids = _accept_split(conn, run, candidate, frame, slots, boxes)
-        elif body.action != 'reject':
-            raise HTTPException(400, 'That action does not apply to this candidate')
-        target_reviews.record(conn, run, body.action, [candidate, *before],
-                              [target_reviews.box_row(_box_row(conn, box_id)) for box_id in ids])
-        target_reviews.update_frames(conn, run, {ordinal}, candidates=[item for item in candidates if item['id'] != candidate_id])
+        return decide_candidate_in(conn, run_id, candidate_id, body)
+
+
+def decide_candidate_in(conn, run_id: str, candidate_id: str, body: CandidateDecision):
+    """``decide_candidate`` in the caller's write transaction (the review agent logs its edit in the same one)."""
+    run = _editable_run(conn, run_id)
+    candidates = json.loads(run['candidates_json'])
+    candidate = next((item for item in candidates if item['id'] == candidate_id), None)
+    if not candidate:
+        raise HTTPException(404, 'Candidate not found')
+    ordinal = candidate['frame_ordinal']
+    frame = _frame(run, ordinal)
+    boxes, slots = _frame_boxes(conn, run_id, ordinal), _slots(conn, run_id)
+    before, ids = [], []
+    if body.action == 'promote' and candidate['tag'] == 'unmatched':
+        before, ids = _promote_candidate(conn, run, candidate, frame, slots, boxes, body.slot)
+    elif body.action == 'split' and candidate['tag'] == 'merge':
+        before, ids = _accept_split(conn, run, candidate, frame, slots, boxes)
+    elif body.action != 'reject':
+        raise HTTPException(400, 'That action does not apply to this candidate')
+    target_reviews.record(conn, run, body.action, [candidate, *before],
+                          [target_reviews.box_row(_box_row(conn, box_id)) for box_id in ids])
+    target_reviews.update_frames(conn, run, {ordinal}, candidates=[item for item in candidates if item['id'] != candidate_id])
     return {'ok': True, 'boxes': ids}

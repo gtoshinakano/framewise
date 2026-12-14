@@ -297,9 +297,14 @@ def agent_held(conn, cut_ids):
 
 
 def agent_wrote(conn, cut_id, text):
-    """True when the cut's saved answers are exactly what a live agent decision wrote: nobody saved them since."""
-    row = conn.execute("""SELECT after_json FROM agent_decisions WHERE kind=? AND target_id=? AND undone_at IS NULL AND overridden_at IS NULL
+    """True when the cut's saved answers are exactly what a live agent decision wrote: nobody saved them since.
+
+    The review agent (tier ``reviewer``) answers in the person's place, so its answers count as saved by the person here
+    (the review gate); they still stay out of the trust table (``agent_held``), which measures the person's own."""
+    row = conn.execute("""SELECT after_json,tier FROM agent_decisions WHERE kind=? AND target_id=? AND undone_at IS NULL AND overridden_at IS NULL
         ORDER BY rowid DESC LIMIT 1""", (KIND, cut_id)).fetchone()
+    if row and row['tier'] == 'reviewer':
+        return False
     try:
         return bool(row) and (json.loads(row['after_json'] or '{}').get('content') or '') == (text or '')
     except (TypeError, ValueError):

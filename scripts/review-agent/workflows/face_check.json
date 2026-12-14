@@ -1,0 +1,7 @@
+{
+  "_about": "Framewise review agent: faces in one crop (MediaPipe face landmarker on the RTX ComfyUI).",
+  "img": {"class_type": "LoadImage", "inputs": {"image": "{{image}}"}},
+  "model": {"class_type": "LoadMediaPipeFaceLandmarker", "inputs": {"model_name": "mediapipe_face_fp32.safetensors"}},
+  "faces": {"class_type": "MediaPipeFaceLandmarker", "inputs": {"face_detection_model": ["model", 0], "image": ["img", 0], "detector_variant": "both", "num_faces": 6, "min_confidence": "{{min_confidence}}", "missing_frame_fallback": "empty"}},
+  "face_boxes": {"class_type": "PreviewAny", "inputs": {"source": ["faces", 1]}}
+}

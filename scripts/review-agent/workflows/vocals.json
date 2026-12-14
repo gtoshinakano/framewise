@@ -1,0 +1,7 @@
+{
+  "_about": "Framewise review agent: the voices of a span, separated from music and effects (MelBand RoFormer on the RTX ComfyUI).",
+  "audio": {"class_type": "LoadAudio", "inputs": {"audio": "{{audio}}"}},
+  "model": {"class_type": "MelBandRoFormerModelLoader", "inputs": {"model_name": "MelBandRoformer_fp32.safetensors"}},
+  "split": {"class_type": "MelBandRoFormerSampler", "inputs": {"model": ["model", 0], "audio": ["audio", 0]}},
+  "save": {"class_type": "SaveAudio", "inputs": {"audio": ["split", 0], "filename_prefix": "{{prefix}}"}}
+}

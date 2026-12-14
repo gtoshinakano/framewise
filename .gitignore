@@ -39,3 +39,4 @@ audio_experiment/watcher.log
 
 # graft's local graph cache — regenerable, not committed (run `graft build`).
 /graft/
+scripts/review-agent/runs/

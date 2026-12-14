@@ -2,7 +2,7 @@
 
 Framewise uses the persistent Qwen4 llama.cpp service for text, chat, first frames, keyframes, character profiles and subtitle reading. The service owns the model lifecycle. Framewise connects over HTTP and cancels individual requests through their connections.
 
-On chopper the enabled user service is `qwen4-vulkan.service`, listening at `http://127.0.0.1:8087`. The inference worker uses host networking to reach it. Its image support is checked through authenticated `/props` requests.
+On chopper the server at `http://127.0.0.1:8087` is, since 2026-12-10, Magnitude behind a llama-server-compatible proxy (see Magnitude below); before that it was the user service `qwen4-vulkan.service`, now disabled and kept for rollback. The inference worker uses host networking to reach it. Its image support is checked through authenticated `/props` requests.
 
 Set these values in the ignored local `.env` file, then recreate the inference worker.
 
@@ -46,3 +46,15 @@ Measured after the change, with one slot and thinking off: about 1600 tokens/s o
 ## Thinking that never answers
 
 With thinking on, Qwen4 can spend more than 12k tokens reasoning and return an empty answer (`finish_reason=length`); a bigger token budget does not help. `inference_worker.chat_json` then retries the request with thinking off (the grammar still constrains the JSON) and records `usage.thinking_fallback`. Seen on Episode 4 speaker attribution, 2026-12-07.
+
+## Magnitude (2026-12-10)
+
+Qwen4 is now served by Magnitude (`magnitude serve`, user unit `magnitude.service`, loopback port 10100, API under `/inference/v1`) with a small proxy on `:8087` (`qwen4-proxy.service`). Both live outside this repository in `~/server-setup/magnitude/`, whose README has the details, the measurements and the rollback (`systemctl --user disable --now qwen4-proxy magnitude && systemctl --user enable --now qwen4-vulkan`). Framewise's settings did not change: same URL, key, `QWEN4_SLOTS=4` and `QWEN4_CONTEXT_SIZE=131072`.
+
+What the proxy does for Framewise: it checks the same Bearer key, answers `/props` itself (Magnitude has none) with `modalities.vision`, fills in the `model` field Magnitude requires, turns `chat_template_kwargs.reasoning_effort: none` into `off` (Qwen4's template rejects `none`; Framewise already sends `off` for Qwen4) and a top-level `off` into `none`, streams answers through, and closes the upstream request when a client disconnects (Magnitude then stops generating). Magnitude reads the GGUF and `mmproj` in `/models/video-analyzer/qwen4-unsloth` in place.
+
+Configuration (`~/.magnitude/config.json`): the R9700 only (automatic mode picked the RTX 4060 Ti), context 128K (its default of 512K put about 11 GB in system RAM), automatic updates off, model store `/models/magnitude`, and **no drafter**. Measured on 2026-12-10: no drafter gives about 97 tok/s for one request and about 197 tok/s total for four at once. Magnitude's own DFlash2 drafter gave 41-85 tok/s alone and no gain from four requests, and the built-in MTP heads gave about 80 tok/s. The old llama-server decoded about 63 tok/s alone (its logs) and about 66 tok/s total for four (2026-12-07 bench with 2.6k-token prompts; Magnitude was measured with short prompts). Placement is about 24.5 GB VRAM and 2 GB GTT.
+
+Verified with Framewise's own `chat_json` inside the inference worker: a JSON schema with thinking off and on, and a picture, through `:8087`. Results record `model_variant: qwen4`, and the llama.cpp-style `timings` statistics arrive as before. The worker reported "Standalone Qwen4 connected". No full visual job has run on Magnitude yet.
+
+Magnitude loads the model on the first request after it starts (about 20 s) and unloads it after an hour without requests. Never run another LLM server beside it: on 2026-12-10 its background speed measurement, together with the old server (which had fallen back to about 28 GB of GTT), ran the host out of memory and the kernel killed the old server.

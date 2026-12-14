@@ -15,7 +15,8 @@ import uuid
 
 from . import db
 
-TIERS = ('rules', 'local', 'claude', 'human')
+# 'reviewer': the review agent (review_agent.py) doing the person's checks on a block of cuts, with its own provenance.
+TIERS = ('rules', 'local', 'claude', 'reviewer', 'human')
 AGENT = 'agent'  # the origin / label_source value of everything the autopilot writes
 
 

@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "framewise-review": {
+      "type": "stdio",
+      "command": "python3",
+      "args": ["__REPO__/scripts/review-agent/framewise_review_mcp.py"],
+      "env": {
+        "FRAMEWISE_URL": "http://chopper.local:8080",
+        "COMFY_URL": "http://192.168.0.6:8189",
+        "FW_LOOK_MODEL": "qwen/qwen4-35b-a3b",
+        "FW_AGENT_MODEL": "upstage/solar-mini-4-5"
+      }
+    }
+  }
+}

@@ -294,7 +294,7 @@ def init_db():
             episode_id TEXT NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
             cut_id TEXT,
             kind TEXT NOT NULL,
-            tier TEXT NOT NULL CHECK(tier IN ('rules','local','claude','human')),
+            tier TEXT NOT NULL CHECK(tier IN ('rules','local','claude','reviewer','human')),
             target_table TEXT NOT NULL,
             target_id TEXT NOT NULL,
             before_json TEXT,
@@ -910,7 +910,29 @@ def init_db():
             for table in ('analysis_results', 'cut_review_drafts', 'sequence_results'):
                 db.execute(f"UPDATE {table} SET stale_reason=NULL WHERE stale_reason='Episode subtitles changed'")
             db.execute("INSERT INTO app_flags(name) VALUES ('prep-flags-cleanup-v1')")
+        add_reviewer_tier(db)
         db.commit()
+
+
+def add_reviewer_tier(conn):
+    """2026-12-14: the review agent (``review_agent.py``) logs its changes with tier ``reviewer``. SQLite cannot change a
+    CHECK constraint, so a database made before then gets ``agent_decisions`` rebuilt once with the new list (no table
+    refers to it, so nothing else moves)."""
+    sql = (conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='agent_decisions'").fetchone() or [''])[0] or ''
+    if not sql or "'reviewer'" in sql:
+        return
+    new = sql.replace("CHECK(tier IN ('rules','local','claude','human'))", "CHECK(tier IN ('rules','local','claude','reviewer','human'))", 1)
+    if new == sql:
+        return
+    columns = [row['name'] for row in conn.execute('PRAGMA table_info(agent_decisions)')]
+    names = ','.join(columns)
+    conn.execute(new.replace('CREATE TABLE agent_decisions', 'CREATE TABLE agent_decisions_reviewer_tier', 1))
+    conn.execute(f'INSERT INTO agent_decisions_reviewer_tier ({names}) SELECT {names} FROM agent_decisions ORDER BY rowid')
+    conn.execute('DROP TABLE agent_decisions')
+    conn.execute('ALTER TABLE agent_decisions_reviewer_tier RENAME TO agent_decisions')
+    conn.execute('CREATE INDEX IF NOT EXISTS agent_decisions_run_idx ON agent_decisions(run_id)')
+    conn.execute('CREATE INDEX IF NOT EXISTS agent_decisions_episode_idx ON agent_decisions(episode_id,kind)')
+    conn.execute('CREATE INDEX IF NOT EXISTS agent_decisions_target_idx ON agent_decisions(target_table,target_id)')
 
 
 def one(sql, args=(), *, conn=None):
