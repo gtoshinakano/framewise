@@ -16,6 +16,7 @@ Only the references are stored with the result (``evidence.pictures``), the way 
 import concurrent.futures
 import json
 import math
+import os
 import tempfile
 from pathlib import Path
 
@@ -31,6 +32,9 @@ OUTPUT_RESERVE = 8192  # thinking budget plus the answer
 LINE_GAP = 0.6  # transcript fragments of one speaker closer than this read as one line
 BEFORE_SECONDS, AFTER_SECONDS, BEFORE_LINES, AFTER_LINES = 30.0, 15.0, 8, 6
 RENDER_THREADS = 4
+# Pictures one request may carry. Magnitude (the Qwen4 server on :8087) answers 400 "image count is outside
+# processor limits" above 16 (measured 2026-12-15: 16 passes, 17 fails); llama-server had no such cap.
+MAX_PICTURES = max(1, int(os.environ.get('VISION_MAX_IMAGES') or 16))
 EXPRESSIVE_PARTS = ('expression', 'eyes', 'mouth', 'head')
 
 
@@ -235,8 +239,9 @@ def _resize(picture, edge, aspect):
     return {**picture, 'edge': edge, 'size': _frame_size(edge, aspect)}
 
 
-def fit(pictures, evidence, system, slot_tokens, keyframes=None, aspect=9 / 16):
-    """``(pictures, evidence, level)`` lowered step by step until the request fits ``slot_tokens``.
+def fit(pictures, evidence, system, slot_tokens, keyframes=None, aspect=9 / 16, max_pictures=MAX_PICTURES):
+    """``(pictures, evidence, level)`` lowered step by step until the request fits ``slot_tokens``,
+    then cut to at most ``max_pictures`` (``cap_count``).
 
     Level 0 is everything. Then: neighbours shrink to one line each, keyframes after the first go to 512 px, only the keyframes that
     show a face or mouth change (and the first and last) stay, at most three line strips, no neighbour pictures, no
@@ -284,7 +289,60 @@ def fit(pictures, evidence, system, slot_tokens, keyframes=None, aspect=9 / 16):
             break
         pictures, evidence = step(pictures, evidence)
         level += 1
-    return pictures, evidence, level
+    return cap_count(pictures, max_pictures, keyframes), evidence, level
+
+
+def _thin(pictures, candidates):
+    """``pictures`` without the candidate keyframe whose removal leaves the smallest gap in time."""
+    frames = [item for item in pictures if item['kind'] == 'keyframe']
+    best, gap = None, None
+    for index, item in enumerate(frames):
+        if id(item) not in candidates:
+            continue
+        before = float(frames[index - 1].get('t') or 0) if index else 0.0
+        after = float(frames[index + 1].get('t') or 0) if index + 1 < len(frames) else float(item.get('t') or 0)
+        if gap is None or after - before < gap:
+            best, gap = item, after - before
+    return [item for item in pictures if item is not best]
+
+
+def cap_count(pictures, limit, keyframes=None):
+    """At most ``limit`` pictures (pure), dropping the least useful one at a time.
+
+    Order: neighbour pictures, line strips beyond three, references beyond two, keyframes that show no face or mouth
+    change (evenly, never the first or last), the other references, line strips beyond one, the remaining middle
+    keyframes, then the last line strip. The first picture always stays.
+    """
+    if not limit or len(pictures) <= limit:
+        return pictures
+    changed = _changed_frames(keyframes)
+
+    def drop_last(kind, keep):
+        def step(pics):
+            found = [item for item in pics if item['kind'] == kind]
+            if len(found) <= keep:
+                return None
+            return [item for item in pics if item is not found[-1]]
+        return step
+
+    def thin(only_unchanged):
+        def step(pics):
+            frames = [item for item in pics if item['kind'] == 'keyframe']
+            middle = frames[1:-1]
+            candidates = {id(item) for item in middle if not (only_unchanged and item['label'] in changed)}
+            return _thin(pics, candidates) if candidates else None
+        return step
+
+    steps = (drop_last('neighbour', 0), drop_last('line', 3), drop_last('reference', 2), thin(True),
+             drop_last('reference', 0), drop_last('line', 1), thin(False), drop_last('line', 0))
+    pictures = list(pictures)
+    for step in steps:
+        while len(pictures) > limit:
+            smaller = step(pictures)
+            if smaller is None:
+                break
+            pictures = smaller
+    return pictures[:limit]
 
 
 # --- gathering and rendering -----------------------------------------------------------------------------------

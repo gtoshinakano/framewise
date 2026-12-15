@@ -62,6 +62,23 @@ class PlanTest(unittest.TestCase):
         kept = consistency_evidence.fit(consistency_evidence.plan(CUT, many, [], []), {}, 's', consistency_evidence.OUTPUT_RESERVE + 1400, KEYFRAMES)[0]
         self.assertEqual([item['label'] for item in kept if item['kind'] == 'keyframe'], ['F1', 'F2', 'F3', 'F6'])
 
+    def test_the_request_never_carries_more_pictures_than_the_server_accepts(self):
+        # 15 keyframes (F3-F4 show a face change), 6 spoken lines, 4 references, both neighbours: 27 pictures
+        frames = [{'label': f'F{n}', 't': (n - 1) * 0.25} for n in range(1, 16)]
+        segments = [{'start_time': 10 + n * 0.6, 'end_time': 10.4 + n * 0.6, 'text': str(n), 'speaker_label': f'S{n}'} for n in range(6)]
+        many = {'frames': frames, 'segments': [{'from': 'F3', 'to': 'F4', 'characters': [{'name': 'Mai', 'speaking': 'yes'}]}]}
+        refs = [{'name': name, 'cut_id': 'c0', 'at': 'first'} for name in 'ABCD']
+        pictures = consistency_evidence.plan(CUT, many, segments, [], refs, {'previous': 'c0', 'next': 'c2'})
+        self.assertEqual(len(pictures), 27)
+        kept, _, _ = consistency_evidence.fit(pictures, {}, 's', 10 ** 7, many, max_pictures=16)
+        kinds = [item['kind'] for item in kept]
+        self.assertEqual(len(kept), 16)
+        self.assertEqual((kinds.count('neighbour'), kinds.count('line'), kinds.count('reference'), kinds.count('keyframe')), (0, 3, 2, 11))
+        labels = [item['label'] for item in kept]
+        self.assertTrue({'F1', 'F3', 'F4', 'F15'} <= set(labels))  # the ends and the face change stay
+        self.assertEqual(consistency_evidence.cap_count(pictures, 1, many), pictures[:1])
+        self.assertIs(consistency_evidence.cap_count(pictures, 30, many), pictures)
+
     def test_the_head_crop_stays_inside_the_frame(self):
         crop = consistency_evidence.head_crop([0, 0, 100, 700], [1280, 720])
         self.assertEqual(crop[:2], [0.0, 0.0])
