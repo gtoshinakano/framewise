@@ -7,8 +7,9 @@
       "env": {
         "FRAMEWISE_URL": "http://chopper.local:8080",
         "COMFY_URL": "http://192.168.0.6:8189",
-        "FW_LOOK_MODEL": "qwen/qwen4-35b-a3b",
-        "FW_AGENT_MODEL": "upstage/solar-mini-4-5"
+        "FW_LOOK_URL": "http://127.0.0.1:8087/v1",
+        "FW_LOOK_KEY_FILE": "~/.config/llama-server/api-key",
+        "FW_LOOK_MODEL": ""
       }
     }
   }

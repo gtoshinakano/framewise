@@ -3,7 +3,8 @@
 Ported from ``multiframe_experiment/pose.py``. Weights (Apache-2.0, https://huggingface.co/yzd-v/DWPose, pinned in
 ``model_manifest.json`` as ``dwpose``): ``yolox_l.onnx`` (person detector) and ``dw-ll_ucoco_384.onnx`` (top-down
 whole-body pose, 133 COCO-WholeBody keypoints, SimCC heads), mounted read-only at ``DWPOSE_DIR`` (``/models/dwpose``).
-The sessions use ``CPUExecutionProvider`` only: this runs inside the keyframe stage while the GPU holds Qwen3.5.
+The sessions default to ``CPUExecutionProvider``: the inference worker has no CUDA and its GPU holds Qwen4. The keyframe stage
+asks the aux worker's RTX instead while it serves (``pose_service.py``), and keeps these CPU sessions as the fallback.
 
 People per keyframe (``keyframe_analysis`` builds the anchors):
 * anchor boxes: the Target frames tab's boxes of that keyframe when its detection run is current, else the first
@@ -241,8 +242,13 @@ class DWPose:
         return [[round(float(x), 1), round(float(y), 1), round(float(s), 3)] for x, y, s in zip(gx, gy, score)]
 
 
-def people_for_frame(model, bgr, anchors):
-    """Anchors first; detector boxes overlapping no anchor are added. Each person gets keypoints."""
+def people_for_frame(model, bgr, anchors, direct=False):
+    """Anchors first; detector boxes overlapping no anchor are added. Each person gets keypoints.
+
+    A model that serves the call itself (``pose_service.RemotePose``: the RTX of the aux worker) answers it; ``direct``
+    runs the model's own sessions, which is what that service does."""
+    if not direct and hasattr(model, 'people_for_frame'):
+        return model.people_for_frame(bgr, anchors)
     rgb = bgr[:, :, ::-1].copy()
     people = [dict(a) for a in anchors]
     detected = model.detect(bgr)

@@ -34,9 +34,15 @@ services:
       YOLO_CONFIG_DIR: /tmp/Ultralytics
       ANIME_REID_MIN_SIMILARITY: ${ANIME_REID_MIN_SIMILARITY:-}
       ANIME_REID_MIN_MARGIN: ${ANIME_REID_MIN_MARGIN:-}
+      # Subtitle strip (subtitle_locate.py): WeVisOne-4B in bf16 on the RTX (~9 GB), loaded for the job and released after it.
+      WEVISONE_MODEL_PATH: /models/wevisone-4b
+      WEVISONE_DEVICE: ${AUX_WEVISONE_DEVICE:-cuda}
       DWPOSE_DIR: /models/dwpose
       DWPOSE_PROVIDER: ${AUX_DWPOSE_PROVIDER:-CUDAExecutionProvider}
       DWPOSE_THREADS: ${DWPOSE_THREADS:-}
+      # The keyframe stage's DWPose (pose_service.py) and the keyframe selection's frame scoring run here, on the RTX.
+      POSE_SERVICE_WORKER: ${POSE_SERVICE_WORKER:-1}
+      KEYFRAME_DEVICE: ${KEYFRAME_DEVICE:-cuda}
     volumes:
       - video_data:/data
       - model_cache:/models/cache
@@ -44,6 +50,10 @@ services:
       - ${ANIME_REID_MODEL_DIR:-./.models/anime-reid}:/models/anime-reid:ro
       - ${CCIP_MODEL_DIR:-./.models/ccip}:/models/ccip:ro
       - ${DWPOSE_MODEL_DIR:-./.models/dwpose}:/models/dwpose:ro
+      - ${WEVISONE_MODEL_DIR:-./.models/wevisone-4b}:/models/wevisone-4b:ro
+    # CPU safety net: the decode and camera fit of the keyframe selection stay on the CPU.
+    cpus: ${AUX_CPUS:-6}
+    cpu_shares: 768
     deploy:
       resources:
         reservations:

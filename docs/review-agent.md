@@ -3,8 +3,11 @@
 The review agent does the checks a person did by eye, one **block** of cuts at a time, until the block is ready to
 become a sequence: character boxes (name the people who matter, remove secondary people and duplicates, split two
 people in one box, fix Target frames), speakers of the transcript lines, the consistency review's questions, and
-queueing the stages between them (prepare cuts, evaluate, Cut summaries). It runs in OMP with a model on OpenRouter
-(default `upstage/solar-mini-4-5`), so the local GPUs stay free for the app's own models.
+queueing the stages between them (prepare cuts, evaluate, Cut summaries). It runs in OMP. Since 2026-12-14 (afternoon) no
+OpenRouter credit is spent by default: the deciding model is the global omp's default model (since 2026-12-14 evening
+the profile has exactly the global omp's providers and models; today `qwen4-chopper`, LuceQwen4 on chopper's Magnitude
+proxy) and `framewise_look`/`framewise_compare` ask the Magnitude proxy on chopper (`:8087`, the model it has loaded). The first live runs below used `upstage/solar-mini-4-5` and
+`qwen/qwen4-35b-a3b` on OpenRouter; both still work (see *Providers*).
 
 Built 2026-12-14. Parts:
 
@@ -12,7 +15,8 @@ Built 2026-12-14. Parts:
 |---|---|---|
 | Blocks, readiness, per-cut packets, sheets, undoable actions | `backend/app/review_agent.py` | API (`video-analyzer`) |
 | HTTP routes | `backend/app/review_agent_api.py` | API |
-| MCP server (17 tools, stdlib, stdio) | `scripts/review-agent/framewise_review_mcp.py` | the OMP host |
+| MCP server (19 tools, stdlib, stdio) | `scripts/review-agent/framewise_review_mcp.py` | the OMP host |
+| Tight boxes from SAM3 masks (stdlib) | `scripts/review-agent/box_refine.py` | the OMP host |
 | ComfyUI checks + workflows | `scripts/review-agent/comfy_tools.py`, `workflows/*.json` | ComfyUI on the RTX 4060 Ti |
 | OMP profile template, instructions | `scripts/review-agent/omp/` (`config.yml`, `mcp.json`, `REVIEWER.md`) | `~/.omp/profiles/framewise-review/` |
 | Install, run one block | `scripts/review-agent/setup-profile.sh`, `run-block.sh` | host |
@@ -20,14 +24,32 @@ Built 2026-12-14. Parts:
 ## Run it
 
 ```sh
-scripts/review-agent/setup-profile.sh                       # once, and after changing omp/config.yml or omp/mcp.json
+scripts/review-agent/setup-profile.sh                       # run-block.sh runs it every time; by hand before interactive use
 scripts/review-agent/run-block.sh <episode id> 12 30        # headless; transcript in scripts/review-agent/runs/
 omp --profile framewise-review --append-system-prompt scripts/review-agent/omp/REVIEWER.md   # interactive
 ```
 
-`run-block.sh` reads `OPENROUTER_API_KEY` from `.env` when the environment has none (the MCP server does the same).
-Environment: `FW_AGENT_MODEL` (default `openrouter/upstage/solar-mini-4-5`), `FW_MAX_TIME` (45m), `FW_THINKING` (off);
-the MCP server's `FRAMEWISE_URL`, `COMFY_URL`, `FW_LOOK_MODEL` (default `qwen/qwen4-35b-a3b`) are set in `omp/mcp.json`.
+Environment: `FW_AGENT_MODEL` (default the global omp's `modelRoles.default`), `FW_MAX_TIME` (45m), `FW_THINKING` (off);
+the MCP server's `FRAMEWISE_URL`, `COMFY_URL` and `FW_LOOK_*` are set in `omp/mcp.json`.
+
+### Providers
+
+| Role | Default | Change it |
+|---|---|---|
+| Deciding model (OMP) | the global omp's default model (`omp config get modelRoles`) | choose it in the global omp (`/model`), or for the agent only `FW_AGENT_MODEL=qwen4-lan/local:qwen4-35b-a3b-mtp run-block.sh …` or a `modelRoles` entry in `omp/config.yml` (an `openrouter/…` model takes `OPENROUTER_API_KEY` from env or `.env`) |
+| Looks and compares (MCP) | Magnitude proxy `FW_LOOK_URL=http://127.0.0.1:8087/v1`, key `FW_LOOK_KEY_FILE=~/.config/llama-server/api-key`, `FW_LOOK_MODEL` empty | remove `FW_LOOK_URL` from `omp/mcp.json` (OpenRouter, `FW_LOOK_MODEL` default `qwen/qwen4-35b-a3b`) |
+| `framewise_listen` (API) | `text_generation_settings.openrouter_audio_model`, default the free `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free` | Text engine dialog; the key is the API container's. Magnitude has no audio input |
+
+An OMP profile has its own directory and does **not** read `~/.omp/agent/models.yml` or the global settings;
+`setup-profile.sh` links `models.yml` into `~/.omp/profiles/framewise-review/agent/` and writes the profile's
+`config.yml` from the global model settings (`omp config list --scope global`: `modelRoles`, `modelPresets`, `modelTags`,
+`enabledModels`, `disabledProviders`, `modelProviderOrder`, `retry.fallbackChains`) with `omp/config.yml` on top, so
+providers, keys and the model choice live in one place (`omp --profile framewise-review models ls` lists what
+`omp models ls` does). Stored logins (`omp login`) stay per profile; the global omp has none. The MCP server records
+`FW_AGENT_MODEL` (exported by `run-block.sh`), else the profile's default role. Looks on Magnitude send no model id on purpose: only one model fits on the
+R9700 and Magnitude swaps on demand (a cold swap took ~2 min), so a look always uses what Framewise's jobs have loaded;
+locally it sends `chat_template_kwargs.enable_thinking: false` (Magnitude refuses `reasoning_effort` beside it). Measured
+warm: 0.3–0.5 s per look. The looks share Magnitude's 4 slots with Framewise's own jobs.
 Every MCP tool call is logged to `scripts/review-agent/runs/calls-*.jsonl` (args, seconds, the answer cut short).
 
 Pick blocks with `GET /api/episodes/{id}/review-agent/blocks?status=true` or the `framewise_blocks` tool. Never run it
@@ -123,12 +145,43 @@ ComfyUI on the RTX 4060 Ti (`http://192.168.0.6:8189`, ComfyUI 0.47.3). Each wor
 | Tool | Workflow | Nodes | Measured 2026-12-14 |
 |---|---|---|---|
 | `framewise_detect_people` | `detect_people.json` | SAM3.1 (text prompt, default "person") + RT-DETR v4 (COCO person) | 1.3 s warm, 9 s with load; found the two people of Aishiteruze cut 9's merged box |
+| `framewise_refine_boxes` | `refine_boxes.json` + one box-prompt `SAM3_Detect` per box (and one point prompt) added by `comfy_tools.segment`, masks back as temp PNGs | SAM3.1 person instances (text "person", one mask each) + SAM3.1 box/point prompt masks | 1.8–2.7 s per frame (2026-12-15, 1–4 boxes) |
 | `framewise_face_check` | `face_check.json` | MediaPipe face landmarker (`both` ranges) on a box crop | 0.8 s |
 | `framewise_vocal_activity` | `vocals.json` | MelBand RoFormer vocals, saved FLAC, level every 50 ms on the host (ffmpeg) | 3–9 s for a 6 s cut |
 
 `comfy_tools.compare` matches app boxes with detections (IoU ≥ 0.45) and reports `two_people_in_one_box` (≥ 2
 detections mostly inside one box), `not_boxed` and `no_detection`. Detectors are a second opinion: they miss drawn
 people in odd poses and find people on posters.
+
+### Tight boxes (`framewise_refine_boxes`, 2026-12-15)
+
+The app's boxes (AniRef on the first frame, the tracker and optical flow on Target frames) are often too big or off the
+person. The tool fits each box to its person's **pixels**: one ComfyUI run per frame gives SAM3's person instances
+(text prompt, a mask each) and, per target box, a box-prompt mask of the box grown by 5 %; `box_refine.py` (stdlib, masks
+decoded by ffmpeg, blobs from row runs) turns masks into boxes and decides:
+
+- **Blobs:** a person split by an occluder (a railing, the subtitle) is several blobs; an instance keeps every blob over
+  1 % of its largest inside its detector box, a box-prompt mask the blobs touching the old box grown by 15 %.
+- **Whose instance:** each instance belongs to the app box it overlaps most (`owners`), so an arm reaching into the
+  neighbour's box never moves the neighbour's box; with a `point`, the instance whose mask holds the point.
+- **Confidence:** `high` when the instance and the box prompt agree (IoU ≥ 0.6, or the prompt's pixels lie ≥ 85 % inside
+  the instance's: the old box was too small; by pixels, so a child in front of an adult is never swallowed); `medium` when
+  one reading found the person (or the prompt also took background: the instance wins); `low` when they found different
+  people (the other is an `alternative`), when the fit is under 8 % of the old box, or when only one reading found the
+  person and the fit stops well short of a frame edge the old box reached (SAM took only the hair of a boy seen from
+  behind, SBY Ep 3 cut 154).
+- **Output:** per box `xyxy` (packet pixels, 2 % padding), `change` (IoU and area against the old box), `already_fits`
+  (IoU ≥ 0.9), `people_inside` (≥ 2 instances inside: split instead), `cut_by_frame_edge`, and an `action` (`resize`/
+  `move_box`, or `add`/`add_box` for a `point` or rough `xyxy`) only for `high`/`medium`, never for a box the person set
+  or for F1 (it mirrors the first frame). `apply: true` sends the actions through `framewise_apply`, so every guard
+  runs. `verify: true` draws the old (yellow) and new (green) box on a crop and asks the look model FITS / TOO_BIG /
+  TOO_SMALL / OFF / TWO_PEOPLE / NO_PERSON (one look per box, in the look budget): anything but FITS withdraws the
+  action, FITS gives a `low` fit its action.
+
+Measured on SBY Ep 3 (16 Target frames, 2026-12-15, no change applied): 23 high, 12 medium, 3 low; the high and medium
+fits checked on overlays were tighter than the old boxes (a squatting boy, a reaching arm now inside its owner's box),
+the three lows were a back view (hair only), a blurred close-up and a box prompt that took the wall. Not yet run by the
+agent in a live block. Tests: `tests/test_box_refine.py` (stdlib, `python3 -m unittest tests.test_box_refine`).
 
 ## Queue steps (MCP `framewise_queue`)
 

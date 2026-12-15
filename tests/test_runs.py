@@ -94,7 +94,7 @@ class RunsTest(unittest.TestCase):
         claimed = {name for lane in lanes for name in job_kinds.pipelines_for(lane)}
         self.assertEqual(claimed, set(job_kinds.KINDS))
         self.assertTrue({'analyze', 'transcribe', 'prepare', 'brief_export', 'subtitles', 'character_detect'} <= claimed)
-        self.assertEqual(job_kinds.pipelines_for('aux'), ('character_detect',))
+        self.assertEqual(job_kinds.pipelines_for('aux'), ('character_detect', 'subtitle_locate'))
         for name, kind in job_kinds.KINDS.items():
             with self.subTest(pipeline=name):
                 self.assertTrue(kind.resources)

@@ -1,12 +1,20 @@
-"""CPU shot keyframes. Indices are visual change indices, not movement percentages."""
+"""Shot keyframes. Indices are visual change indices, not movement percentages.
+
+The frame scoring (``compare``, 97% of the time) runs on the auxiliary GPU when ``KEYFRAME_DEVICE`` names it (the aux
+worker sets ``cuda``): the same arithmetic in torch, so the selected frames are the CPU ones. Anywhere else, or when the
+device fails, it is the numpy version.
+"""
+import bisect
 import hashlib
 import json
+import logging
 import math
+import os
 import queue
 import re
 import subprocess
 import threading
-from collections import deque
+from collections import OrderedDict, deque
 
 import cv2
 import numpy as np
@@ -358,11 +366,64 @@ def carry_runs(conn, cut, key, result, prefer=None):
                      (key, json.dumps(frames_json), json.dumps(candidates), run['id']))
 
 
-def decoded(source, width, height, edge):
-    """Stream grayscale images and FFmpeg presentation timestamps; never drop or duplicate frames."""
+SEEK_MARGIN = 1.0   # seconds decoded before the first wanted frame: the decoder starts at the keyframe before it anyway
+SEEK_MIN = 8.0      # a start this close to the beginning is cheaper to decode from the first frame
+_TIMES = OrderedDict()
+
+
+def frame_times(source):
+    """Presentation times (seconds, sorted) of every video frame of ``source``, from the container's packets (no decoding,
+    about 0.4 s for a 24-minute episode). A frame's position in this list is its ordinal."""
+    stat = os.stat(source)
+    key = (str(source), stat.st_size, stat.st_mtime_ns)
+    if key not in _TIMES:
+        out = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'packet=pts_time', '-of', 'csv=p=0', str(source)],
+                             capture_output=True, text=True, check=True).stdout.split()
+        _TIMES[key] = sorted(float(x) for x in out if x not in ('N/A', ''))
+        while len(_TIMES) > 3:
+            _TIMES.popitem(last=False)
+    return _TIMES[key]
+
+
+def seek_base(source, start):
+    """The time to seek to for a decode that starts near ``start``, or ``None`` when the whole file is the cheaper or the only
+    safe way (the start is early, or the packets give no usable timeline)."""
+    if start is None or start < SEEK_MIN:
+        return None
+    try:
+        times = frame_times(source)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if not times or any(b - a <= 0 for a, b in zip(times, times[1:])):
+        return None  # duplicate presentation times: ordinals could not be told apart
+    return max(0., start - SEEK_MARGIN)
+
+
+def decoded(source, width, height, edge, start=None):
+    """Stream grayscale images and FFmpeg presentation timestamps; never drop or duplicate frames.
+
+    ``start`` (seconds) lets the decode begin shortly before it instead of at the first frame: a job for one cut near the end
+    of an episode no longer decodes everything before it. The ordinals are the frames' positions in the whole file either way
+    (the first decoded frame must be found in the container's own timeline; otherwise the decode starts from the beginning)."""
     scale = min(1, edge / max(width, height))
     w, h = max(2, round(width * scale)), max(2, round(height * scale))
-    cmd = ['ffmpeg', '-hide_banner', '-nostdin', '-nostats', '-loglevel', 'info', '-i', str(source), '-map', '0:v:0', '-an', '-sn', '-dn', '-vf', f'scale={w}:{h},format=gray,showinfo', '-fps_mode', 'passthrough', '-f', 'rawvideo', 'pipe:1']
+    seek = seek_base(source, start)
+    if seek:
+        try:
+            yield from _decoded(source, w, h, seek)
+            return
+        except SeekMismatch as exc:
+            log.warning('Decoding %s from %.1fs did not line up with its frames (%s); decoding from the start', source, seek, exc)
+    yield from _decoded(source, w, h, None)
+
+
+class SeekMismatch(RuntimeError):
+    """Raised before the first frame is yielded, when a seeked decode does not start where the container's frames say."""
+
+
+def _decoded(source, w, h, seek):
+    head = ['-ss', f'{seek:.6f}', '-copyts'] if seek else []
+    cmd = ['ffmpeg', '-hide_banner', '-nostdin', '-nostats', '-loglevel', 'info', *head, '-i', str(source), '-map', '0:v:0', '-an', '-sn', '-dn', '-vf', f'scale={w}:{h},format=gray,showinfo', '-fps_mode', 'passthrough', '-f', 'rawvideo', 'pipe:1']
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
     stamps = queue.Queue()
     tail = deque(maxlen=20)
@@ -378,7 +439,7 @@ def decoded(source, width, height, edge):
         stamps.put(None)
     thread = threading.Thread(target=read_log, daemon=True); thread.start()
     try:
-        n = 0; last = -math.inf
+        n = 0; last = -math.inf; base = 0
         while True:
             data = bytearray()
             while len(data) < w * h:
@@ -391,7 +452,13 @@ def decoded(source, width, height, edge):
             if stamp is None or stamp[0] != n or stamp[1] is None or stamp[1] < last:
                 raise RuntimeError('Missing or non-monotonic decoded presentation timestamp')
             last = stamp[1]
-            yield n, last, np.frombuffer(data, dtype=np.uint8).reshape(h, w)
+            if seek and n == 0:
+                # The ordinal of the first decoded frame is where its own presentation time sits in the container's timeline.
+                times = frame_times(source)
+                base = bisect.bisect_left(times, last - 1e-3)
+                if base >= len(times) or abs(times[base] - last) > 1e-3:
+                    raise SeekMismatch(f'the first frame is at {last:.4f}s and the container has no frame there')
+            yield base + n, last, np.frombuffer(data, dtype=np.uint8).reshape(h, w)
             n += 1
         if proc.wait() != 0: raise RuntimeError(''.join(tail)[-1800:])
         if stamps.get() is not None: raise RuntimeError('Unmatched decoded presentation timestamp')
@@ -400,7 +467,7 @@ def decoded(source, width, height, edge):
         proc.wait(); proc.stdout.close(); thread.join(timeout=2); proc.stderr.close()
 
 
-def compare(a, b, mask, c):
+def compare_cpu(a, b, mask, c):
     diff = cv2.absdiff(a, b).astype(np.float32)
     valid = mask
     global_score = min(1., float(diff[valid].mean()) / c['normalization'])
@@ -411,6 +478,84 @@ def compare(a, b, mask, c):
             if good.any(): regions.append(min(1., float(region[good].mean()) / c['normalization']))
     regional = max(float(np.percentile(regions, 90)), .7 * max(regions))
     return global_score, regional, sum(x >= .15 for x in regions) / len(regions)
+
+
+log = logging.getLogger('framewise.keyframes')
+_GPU = None  # None: not resolved yet; False: numpy; else (torch, device)
+_UPLOADS = OrderedDict()  # id(array) -> (array, tensor): a frame is compared against several others
+_MASKS = OrderedDict()
+
+
+def gpu():
+    """``(torch, device)`` when ``KEYFRAME_DEVICE`` names a usable device (the aux worker's RTX), else ``None``."""
+    global _GPU
+    if _GPU is None:
+        _GPU = False
+        name = os.environ.get('KEYFRAME_DEVICE', 'cpu')
+        if name != 'cpu':
+            try:
+                import torch
+                if name.startswith('cuda') and not torch.cuda.is_available():
+                    raise RuntimeError('CUDA is not available')
+                _GPU = (torch, torch.device(name))
+                log.info('Keyframe scoring runs on %s', name)
+            except Exception as exc:  # noqa: BLE001 - the numpy scoring is always there
+                log.warning('Keyframe scoring stays on the CPU: %s', exc)
+    return _GPU or None
+
+
+def _upload(array, torch, device):
+    hit = _UPLOADS.get(id(array))
+    if hit is not None and hit[0] is array:
+        _UPLOADS.move_to_end(id(array))
+        return hit[1]
+    tensor = torch.from_numpy(np.ascontiguousarray(array)).to(device)
+    _UPLOADS[id(array)] = (array, tensor)
+    while len(_UPLOADS) > 24:
+        _UPLOADS.popitem(last=False)
+    return tensor
+
+
+def _mask_data(mask, grid, torch, device):
+    key = (id(mask), grid)
+    hit = _MASKS.get(key)
+    if hit is not None and hit['mask'] is mask:
+        return hit
+    rows = np.cumsum([0] + [len(x) for x in np.array_split(np.arange(mask.shape[0]), grid)])
+    cols = np.cumsum([0] + [len(x) for x in np.array_split(np.arange(mask.shape[1]), grid)])
+    counts = np.array([[mask[rows[i]:rows[i + 1], cols[j]:cols[j + 1]].sum() for j in range(grid)] for i in range(grid)], dtype=np.float64)
+    data = {'mask': mask, 'valid': torch.from_numpy(mask.astype(np.float64)).to(device), 'total': float(mask.sum()), 'counts': counts,
+            'rows': torch.as_tensor(rows, dtype=torch.long, device=device), 'cols': torch.as_tensor(cols, dtype=torch.long, device=device)}
+    _MASKS[key] = data
+    while len(_MASKS) > 8:
+        _MASKS.popitem(last=False)
+    return data
+
+
+def compare_torch(a, b, mask, c, torch, device):
+    """``compare_cpu`` in torch: the sums are exact integers in float64, so the scores match the numpy ones to rounding."""
+    m = _mask_data(mask, c['grid'], torch, device)
+    diff = (_upload(a, torch, device).to(torch.float64) - _upload(b, torch, device).to(torch.float64)).abs() * m['valid']
+    summed = torch.nn.functional.pad(diff.cumsum(0).cumsum(1), (1, 0, 1, 0))[m['rows']][:, m['cols']]
+    regions_sum = summed[1:, 1:] - summed[:-1, 1:] - summed[1:, :-1] + summed[:-1, :-1]
+    packed = torch.cat([diff.sum().reshape(1), regions_sum.reshape(-1)]).cpu().numpy()
+    global_score = min(1., float(packed[0]) / m['total'] / c['normalization'])
+    counts, sums = m['counts'].reshape(-1), packed[1:]
+    regions = [min(1., float(total / count) / c['normalization']) for total, count in zip(sums, counts) if count > 0]
+    regional = max(float(np.percentile(regions, 90)), .7 * max(regions))
+    return global_score, regional, sum(x >= .15 for x in regions) / len(regions)
+
+
+def compare(a, b, mask, c):
+    global _GPU
+    using = gpu()
+    if using is not None:
+        try:
+            return compare_torch(a, b, mask, c, *using)
+        except Exception as exc:  # noqa: BLE001 - one failure and this process scores on the CPU from here on
+            log.warning('Keyframe scoring on the GPU failed (%s); using the CPU', exc)
+            _GPU = False
+    return compare_cpu(a, b, mask, c)
 
 
 def state_distance(a, b, mask, c):
@@ -634,7 +779,7 @@ def process(job, owner, episode, payload, source):
             # The Target frames run of these boundaries moves onto the new selection with the user's work.
             carry_runs(conn, unit.data['cut'], key, selection)
 
-    for ordinal, timestamp, frame in decoded(source, info['width'], info['height'], settings['longest_edge']):
+    for ordinal, timestamp, frame in decoded(source, info['width'], info['height'], settings['longest_edge'], missing[0].data['cut']['start_time']):
         if ordinal % 128 == 0:
             with db.connect() as conn:
                 worker.require_lease(conn, job['id'], owner)
@@ -658,3 +803,28 @@ def process(job, owner, episode, payload, source):
     if index < len(missing):
         raise RuntimeError('Video ended before all cuts were decoded')
     return 'Complete'
+
+
+def run_job(job_id, owner):
+    """The ``keyframes`` job from claim to done: the aux worker's thread runs it (the RTX scores the frames), and the API's
+    media worker only while no aux worker serves."""
+    from . import db, media, worker
+    job = db.one("SELECT * FROM jobs WHERE id=? AND status='running' AND lease_owner=?", (job_id, owner))
+    if not job:
+        return
+    episode = db.one('SELECT * FROM episodes WHERE id=?', (job['episode_id'],))
+    if not episode:
+        return
+    original = media.episode_dir(episode['project_id'], episode['id']) / f"original{episode['original_ext']}"
+    try:
+        label = process(job, owner, episode, json.loads(job['payload_json']), original)
+        with db.connect() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            worker.require_lease(conn, job_id, owner)
+            conn.execute("UPDATE jobs SET status='done',stage=?,error=NULL,lease_owner=NULL,lease_until=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?", (label, job_id))
+            worker.sync_episode_status(conn, episode['id'])
+    except worker.LeaseLost:
+        return
+    except Exception as exc:  # noqa: BLE001
+        worker.fail_job(job_id, owner, episode['id'], exc)
+        log.exception('Keyframe selection failed for episode %s', episode['id'])

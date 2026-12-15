@@ -1,4 +1,5 @@
-"""The auxiliary-device worker: character detection and point detection on the RTX (CUDA), beside Qwen4.
+"""The auxiliary-device worker: character detection, point detection, DWPose for the keyframe stage and the keyframe
+selection on the RTX (CUDA), beside Qwen4.
 
 Qwen4 owns the R9700 through its standalone server, so the small vision models (AniRef, CCIP, DWPose) run here on their
 own device: a ``character_detect`` job (lane ``aux``, resource ``aux_gpu``) no longer waits for visual analysis or text
@@ -6,6 +7,14 @@ work, and they no longer wait for it. ``job_scopes.conflict`` keeps one ``aux_gp
 audio worker. Compose sets ``CLAIM_AUX_LANE=0`` on the inference worker when this service runs; without it the
 inference worker claims the lane itself, as before. The models stay loaded between jobs (`AUX_KEEP_MODELS=0` turns it
 off). Restart this worker after changing the modules it imports.
+
+Two more things run on the RTX here, on their own threads so they never wait for a detection job (and it never waits
+for them): ``pose_service`` answers the keyframe stage's DWPose requests (the inference worker has no CUDA), and the
+``keyframes`` lane claims the keyframe selection, whose frame scoring runs on this device (``KEYFRAME_DEVICE=cuda``).
+The API's media worker claims ``keyframes`` itself, on the CPU, only while this worker's heartbeat is stale.
+
+Since 2026-12-15 the ``aux`` lane also has ``subtitle_locate`` (WeVisOne finds the subtitle strip, ``subtitle_locate.py``):
+the model is loaded for that job only and released after it. ``aux_state`` publishes this worker's heartbeat and lanes.
 """
 import json
 import logging
@@ -34,12 +43,43 @@ def run(job_id, owner, runtime=None):
                                   RuntimeError('This older character detection job cannot run any more; queue character detection again.'))
 
 
+def keyframe_lane():
+    """Keyframe selection jobs, one at a time, beside the main loop (the decode and the scoring use no model)."""
+    from . import keyframes
+    while True:
+        try:
+            claimed = worker.claim_job(('keyframes',))
+            if not claimed:
+                time.sleep(2)
+                continue
+            job_id, owner = claimed
+            done = threading.Event()
+            beat = threading.Thread(target=worker.heartbeat, args=(job_id, owner, done), daemon=True)
+            beat.start()
+            try:
+                keyframes.run_job(job_id, owner)
+            except (inference_worker.SummaryCancelled, worker.LeaseLost):
+                log.info('Keyframe job %s stopped before its next checkpoint', job_id)
+            finally:
+                done.set()
+                beat.join(timeout=1)
+        except Exception:
+            log.exception('Keyframe lane error')
+            time.sleep(2)
+
+
 def main():
     logging.basicConfig(level=logging.INFO)
     db.init_db()
     inference_worker.start_point_detect()
+    from . import pose_service
+    pose_service.start()
+    threading.Thread(target=keyframe_lane, name='keyframe-lane', daemon=True).start()
     pipelines = job_kinds.pipelines_for('aux')
     log.info('Aux worker claiming %s', ', '.join(pipelines))
+    # Queueing code hands work to this device only while this beats (aux_state.serves); else it stays on the CPU.
+    from . import aux_state
+    aux_state.start((*pipelines, 'keyframes'), device=os.environ.get('WEVISONE_DEVICE'))
     runtime = anime_bulk.BulkRuntime() if KEEP_MODELS else None
     log.info('Aux worker keeps its models loaded between jobs: %s', KEEP_MODELS)
     while True:

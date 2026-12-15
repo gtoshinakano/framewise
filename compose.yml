@@ -21,6 +21,10 @@ services:
       - model_cache:/models
       # Unify: host /models/huggingface shadows the model_cache volume path HF_HOME points at.
       - /models/huggingface:/models/huggingface
+    # CPU safety net (2026-12-15): media work (ffmpeg prepare, hard cuts, previews, missed cuts) never takes every core,
+    # and the desktop wins when cores are contended (default weight 1024).
+    cpus: ${API_CPUS:-8}
+    cpu_shares: 768
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=5)"]
       interval: 30s

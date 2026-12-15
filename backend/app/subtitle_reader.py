@@ -160,6 +160,9 @@ def request_reading(server_url, jpeg, language, timeout=180, attempts=3, thinkin
                            'temperature': 0 if attempt == 0 else .4, 'max_tokens': 400, 'response_format': {'type': 'json_object'},
                            'chat_template_kwargs': thinking_kwargs(thinking)}).encode()
         request = urllib.request.Request(server_url + '/v1/chat/completions', data=body, headers={'Content-Type': 'application/json'}, method='POST')
+        # The standalone Qwen4 service wants its API key (the other vision calls get it through inference_worker.request_json).
+        from .local_text_runtime import authenticate
+        authenticate(request)
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 choice = json.load(response)['choices'][0]

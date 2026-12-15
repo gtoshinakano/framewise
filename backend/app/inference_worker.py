@@ -1182,7 +1182,11 @@ CHARACTER_WORKFLOWS = ('anime_bulk_v1', 'target_frames_v1')
 
 def aux_pipelines():
     """The auxiliary lane (character detection) when this worker runs it; ``CLAIM_AUX_LANE=0`` leaves it to aux_worker.py."""
-    return job_kinds.pipelines_for('aux') if os.environ.get('CLAIM_AUX_LANE', '1') != '0' else ()
+    if os.environ.get('CLAIM_AUX_LANE', '1') != '0':
+        return job_kinds.pipelines_for('aux')
+    # A subtitle strip queued while the aux worker ran must not wait forever once it is gone: claim it here (on the CPU).
+    from . import aux_state
+    return () if aux_state.serves('subtitle_locate') else ('subtitle_locate',)
 
 
 def run_character_detection(job_id, owner, payload, episode_id, runtime=None):

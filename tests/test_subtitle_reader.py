@@ -1,6 +1,7 @@
 """Reading subtitles with a model that is told the one language of the whole video."""
 import base64
 import json
+import os
 import threading
 import time
 import unittest
@@ -140,6 +141,7 @@ class FakeLlamaServer:
 
     def __init__(self, replies, delay=0.):
         self.requests, self.active, self.peak, self.delay = [], 0, 0, delay
+        self.authorization = []
         self.lock = threading.Lock()
         outer = self
 
@@ -151,6 +153,7 @@ class FakeLlamaServer:
                 body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
                 with outer.lock:
                     outer.requests.append(body)
+                    outer.authorization.append(self.headers.get('Authorization'))
                     outer.active += 1
                     outer.peak = max(outer.peak, outer.active)
                 time.sleep(outer.delay)
@@ -185,6 +188,16 @@ class RequestTest(unittest.TestCase):
         self.assertFalse(body['chat_template_kwargs']['enable_thinking'])
         self.assertEqual(body['messages'][0]['content'], reader.system_prompt(language))
         self.assertEqual(base64.b64decode(body['messages'][1]['content'][0]['image_url']['url'].split(',', 1)[1]), b'strip-bytes')
+
+    def test_the_standalone_qwen4_service_gets_its_api_key(self):
+        server = FakeLlamaServer(lambda image: answer('Olá'))
+        self.addCleanup(server.close)
+        language = reader.resolve_language('Portuguese')
+        with patch.dict(os.environ, {'QWEN4_BASE_URL': server.url, 'QWEN4_API_KEY': 'secret', 'QWEN4_API_KEY_FILE': ''}):
+            reader.request_reading(server.url, b'x', language)
+        with patch.dict(os.environ, {'QWEN4_BASE_URL': 'http://elsewhere:1', 'QWEN4_API_KEY': 'secret', 'QWEN4_API_KEY_FILE': ''}):
+            reader.request_reading(server.url, b'x', language)  # never sent to another server
+        self.assertEqual(server.authorization, ['Bearer secret', None])
 
     def test_a_malformed_answer_is_asked_again_and_a_permanent_failure_is_reported(self):
         replies = iter(['{"text": "broken"', answer('Segunda tentativa')])

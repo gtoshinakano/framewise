@@ -733,6 +733,12 @@ KINDS = {kind.pipeline: kind for kind in (
          keys=lambda payload, cut_ids: [f"subtitles:{payload.get('language') or ''}"], lane='inference', handler='subtitle_pipeline.process', resources=frozenset({'gpu'}),
          scope=lambda payload: Scope(frozenset({'original', 'proxy', 'transcript'}), frozenset({'subtitles'})),
          priority_class=lambda payload: 'batch', inputs=_subtitle_inputs, gather=_subtitle_gather, invalidates=_subtitle_invalidates),
+    # Stage 1 of the subtitles, WeVisOne on the auxiliary device (the RTX), queued before them only while an aux worker
+    # serves it (subtitle_locate.py); the subtitle job takes the strip from subtitle_bands.
+    Kind('subtitle_locate', 'Subtitle strip', True, cancel_running=_always, retry=_always,
+         keys=lambda payload, cut_ids: ['subtitle_locate'], lane='aux', handler='subtitle_locate.process', resources=frozenset({'aux_gpu'}),
+         scope=lambda payload: Scope(frozenset({'original', 'proxy', 'transcript'}), frozenset({'subtitle_band'})),
+         priority_class=lambda payload: 'batch', inputs=_subtitle_inputs, gather=_subtitle_gather, invalidates=lambda conn, job: None),
     Kind('transcribe', 'Transcription', True, audio_range=_transcribe_range, cancel_running=_always,
          keys=lambda payload, cut_ids: [_transcribe_key(payload)], lane='audio', resources=frozenset({'aux_gpu', 'audio'}),
          scope=_transcription_scope, priority_class=lambda payload: 'interactive' if payload.get('range') else 'batch',
@@ -749,8 +755,9 @@ KINDS = {kind.pipeline: kind for kind in (
                                      frozenset({'transcript'})),
          priority_class=lambda payload: 'batch', inputs=_voice_resolver_inputs, gather=_voice_resolver_gather, invalidates=_voice_resolver_invalidates),
     # Media work runs on the CPU in the API process: listed, never counted, not cancellable while it runs.
+    # The aux worker runs it with the frame scoring on the RTX (KEYFRAME_DEVICE); the API's media worker claims it only while no aux worker serves.
     Kind('keyframes', 'Keyframe selection', False, cuts=_keyframe_cuts, cancel_running=_always, retry=_always, keys=lambda payload, cut_ids: ['keyframes'],
-         resources=frozenset({'cpu_media'}), scope=_selection_scope,
+         resources=frozenset({'cpu_media'}), handler='keyframes.run_job', scope=_selection_scope,
          priority_class=lambda payload: 'interactive' if len(_keyframe_cuts(payload)) == 1 else 'batch',
          inputs=_selection_inputs, gather=_selection_gather, invalidates=_selection_invalidates),
     # Hard cuts the episode-wide detection missed (missed_cuts.py, autopilot M2): CPU scene scores and picture checks;

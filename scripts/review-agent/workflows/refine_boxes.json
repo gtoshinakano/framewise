@@ -1,0 +1,10 @@
+{
+  "_about": "Framewise review agent: person masks for tight boxes. SAM3.1 person instances (text prompt, one mask each) on the RTX ComfyUI; comfy_tools.segment adds one box-prompt SAM3_Detect per target box (box_N) and an optional point prompt (points). Masks come back as temp PNGs.",
+  "img": {"class_type": "LoadImage", "inputs": {"image": "{{image}}"}},
+  "sam": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "sam3.1_multiplex_fp16.safetensors"}},
+  "text": {"class_type": "CLIPTextEncode", "inputs": {"text": "{{prompt}}", "clip": ["sam", 1]}},
+  "detect": {"class_type": "SAM3_Detect", "inputs": {"model": ["sam", 0], "image": ["img", 0], "threshold": "{{threshold}}", "refine_iterations": 2, "individual_masks": true, "conditioning": ["text", 0]}},
+  "detect_boxes": {"class_type": "PreviewAny", "inputs": {"source": ["detect", 1]}},
+  "detect_image": {"class_type": "MaskToImage", "inputs": {"mask": ["detect", 0]}},
+  "detect_masks": {"class_type": "PreviewImage", "inputs": {"images": ["detect_image", 0]}}
+}

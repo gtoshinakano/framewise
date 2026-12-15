@@ -9,19 +9,20 @@ from app import anime_bulk, aux_worker, inference_worker, job_kinds, keyframe_po
 
 
 class AuxWorkerTest(unittest.TestCase):
-    def test_aux_lane_is_character_detection_on_the_aux_device(self):
-        self.assertEqual(job_kinds.pipelines_for('aux'), ('character_detect',))
-        self.assertEqual(job_kinds.KINDS['character_detect'].resources, frozenset({'aux_gpu'}))
+    def test_aux_lane_is_character_detection_and_the_subtitle_strip_on_the_aux_device(self):
+        self.assertEqual(job_kinds.pipelines_for('aux'), ('character_detect', 'subtitle_locate'))
+        for name in job_kinds.pipelines_for('aux'):
+            self.assertEqual(job_kinds.KINDS[name].resources, frozenset({'aux_gpu'}))
         for name in job_kinds.pipelines_for('audio'):
             self.assertIn('aux_gpu', job_kinds.KINDS[name].resources)
             self.assertNotIn('gpu', job_kinds.KINDS[name].resources)
 
     def test_inference_worker_leaves_the_lane_to_the_aux_worker_when_told(self):
-        with patch.dict(os.environ, {'CLAIM_AUX_LANE': '0'}):
+        with patch.dict(os.environ, {'CLAIM_AUX_LANE': '0'}), patch('app.aux_state.serves', return_value=True):
             self.assertEqual(inference_worker.aux_pipelines(), ())
         with patch.dict(os.environ, {}):
             os.environ.pop('CLAIM_AUX_LANE', None)
-            self.assertEqual(inference_worker.aux_pipelines(), ('character_detect',))
+            self.assertEqual(inference_worker.aux_pipelines(), ('character_detect', 'subtitle_locate'))
 
     def test_dispatch_runs_bulk_workflows_and_fails_the_older_matcher(self):
         def job(workflow):

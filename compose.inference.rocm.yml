@@ -25,6 +25,7 @@ services:
       DATA_DIR: /data
       TMPDIR: /data/tmp
       WEVISONE_MODEL_PATH: /models/wevisone-4b
+      # Only the fallback while no aux worker runs: the subtitle strip is located on the RTX (subtitle_locate.py).
       WEVISONE_DEVICE: cpu
       ANIREF_MODEL_PATH: /models/aniref/AniRef40000-s-epoch40.pt
       ANIME_REID_MODEL_PATH: /models/anime-reid/dino_v3.onnx
@@ -66,8 +67,11 @@ services:
       QWEN4_API_KEY: ${QWEN4_API_KEY:?Set the standalone Qwen4 API key}
       QWEN4_SLOTS: ${QWEN4_SLOTS:-1}
       QWEN4_CONTEXT_SIZE: ${QWEN4_CONTEXT_SIZE:-32768}
-      # Keep the standalone model resident. Auxiliary models run on the CPU.
+      # Keep the standalone model resident. Auxiliary models run on the RTX (aux worker); the CPU is only their fallback.
       HIP_VISIBLE_DEVICES: "-1"
+      # CPU safety net: a fallback model (WeVisOne, DWPose, AniRef while the aux worker is down) uses at most this many threads.
+      OMP_NUM_THREADS: ${INFERENCE_CPU_THREADS:-4}
+      MKL_NUM_THREADS: ${INFERENCE_CPU_THREADS:-4}
       ANIREF_DEVICE: cpu
       CCIP_PROVIDER: CPUExecutionProvider
       TEXT_JOB_CONCURRENCY: ${TEXT_JOB_CONCURRENCY:-2}
@@ -93,6 +97,9 @@ services:
       - ${SENSENOVA_MODEL_DIR:-./.models/sensenova-loop-9b}:/models/sensenova-loop-9b:ro
       - ${LFM3_OMNI_MODEL_DIR:-./.models/lfm3-omni-2b}:/models/lfm3-omni-2b:ro
       - ${DWPOSE_MODEL_DIR:-./.models/dwpose}:/models/dwpose:ro
+    # CPU safety net (2026-12-15): never every core of the desktop (a CPU WeVisOne once took ~11 of 12 and froze it).
+    cpus: ${INFERENCE_CPUS:-6}
+    cpu_shares: 512
     devices:
       - /dev/kfd:/dev/kfd
       - /dev/dri:/dev/dri

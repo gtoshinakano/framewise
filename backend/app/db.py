@@ -579,6 +579,11 @@ def init_db():
         chat_gateway_schema.init_schema(db)
         from . import point_detect
         point_detect.init_schema(db)
+        from . import pose_service
+        pose_service.init_schema(db)
+        from . import aux_state, subtitle_locate
+        aux_state.init_schema(db)
+        subtitle_locate.init_schema(db)
         if "reviewer" not in {row["name"] for row in db.execute("PRAGMA table_info(agent_escalations)")}:
             # Who answers an escalation next: 'claude' (the second reviewer, HARNESS.md tier 2) or 'human' (the inbox).
             db.execute("ALTER TABLE agent_escalations ADD COLUMN reviewer TEXT NOT NULL DEFAULT 'human'")

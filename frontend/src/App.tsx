@@ -538,7 +538,7 @@ function Editor({ id, route }: { id: string; route: EditorRoute }) {
   const timelineBox = useRef<HTMLDivElement>(null)
   const clampHeight = (value: number) => Math.round(Math.max(MIN_TIMELINE, Math.min(window.innerHeight * 0.6, value)))
   const workspaceStyle = { '--cuts-w': cutsCollapsed ? '0px' : `${DEFAULT_CUTS_WIDTH}px`, ...(timelineHeight ? { '--timeline-h': `${timelineHeight}px` } : {}) } as CSSProperties
-  const audioBusy = jobs.some(job => ['transcribe', 'voice_sample', 'subtitles', 'speaker_attribution'].includes(job.pipeline) && active(job))
+  const audioBusy = jobs.some(job => ['transcribe', 'voice_sample', 'subtitles', 'subtitle_locate', 'speaker_attribution'].includes(job.pipeline) && active(job))
   return <EpisodeEventsContext.Provider value={id}><ShortcutsPanel /><div className="editor-shell bg-[#0d1016]">
     <EditorHeader projectId={episode?.project_id} projectTitle={project?.title} episodeTitle={episode?.title} status={episode?.status || 'queued'} stage={episode?.stage}
       hasCuts={!!episode?.cuts.length} mediaBlocked={mediaRequest ? 'Queuing…' : ''} characterBlock={characterBlock} onCharacterStep={step => void queueCharacterStep(step)}

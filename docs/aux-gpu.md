@@ -5,9 +5,24 @@ Chopper has two GPUs. The **R9700** runs Qwen4 alone through its standalone serv
 | worker | image (`Dockerfile.cuda` stage) | models on the RTX |
 |---|---|---|
 | `audio-worker` (`compose.audio.cuda.yml`) | `framewise-audio-cuda:local` (`audio`) | Qwen3-ASR with forced alignment, pyannote Community-1, voice embeddings (transcription, voice samples, voice resolver) |
-| `aux-worker` (`compose.aux.cuda.yml`, `app/aux_worker.py`) | `framewise-aux-cuda:local` (`aux`) | AniRef boxes, CCIP recognition, DWPose on Target frames (all `character_detect` jobs), point detection on double-click |
+| `aux-worker` (`compose.aux.cuda.yml`, `app/aux_worker.py`) | `framewise-aux-cuda:local` (`aux`) | AniRef boxes, CCIP recognition, DWPose on Target frames (all `character_detect` jobs), point detection on double-click, keyframe DWPose and frame scoring, WeVisOne finding the subtitle strip (`subtitle_locate`) |
 
-The keyframe stage's DWPose still runs on the inference worker's CPU (about 3 s per cut). Subtitle locating (WeVisOne) also stays on the inference worker.
+Only Qwen4 image analysis and text inference stay off this device (on the R9700). What still runs on the CPUs is model-free: ffmpeg decode and encode (prepare, hard cuts, previews, missed cuts, the subtitle strip scan), the ORB camera fit and the keyframe rules.
+
+## Subtitle strip on the RTX (2026-12-15)
+
+Stage 1 of the `subtitles` job used to run WeVisOne-4B in float32 on the inference worker's CPU: about 11 of the 12 threads and 19 GB of RAM for a few minutes, which froze the desktop. Now:
+
+- A subtitle request also queues a `subtitle_locate` job (lane `aux`, resource `aux_gpu`, `app/subtitle_locate.py`), **only while an aux worker serves it** (`aux_state.serves`, the aux worker's heartbeat in `aux_worker_state`), and the `subtitles` job depends on it.
+- The aux worker loads WeVisOne in bf16 on CUDA (`WEVISONE_DEVICE=cuda`, about 9 GB of VRAM), probes the 16 frames, saves the strip in `subtitle_bands` (input fingerprint and the video files' identity) and **releases the model** after the job, so it never sits beside the audio models. `aux_gpu` keeps it apart from audio and character detection; ComfyUI on the same card is not coordinated.
+- The `subtitles` job takes the strip for its exact inputs, else the newest strip of the same video files (the transcript only picks the probe frames), and only scans and reads (Qwen4). Its run records `timings.located_on`.
+- Graceful fallbacks: with no live aux worker no locate job is queued and the subtitle job locates in place on the CPU as before; a locate job left queued when the aux worker stops is claimed by the inference worker (`inference_worker.aux_pipelines`); a subtitle job queued without the step (before this change, or while the aux worker was down) hands it off when it starts and an aux worker serves (`Run.hand_off`: queues the locate job, waits for it, continues its run), and locates in place only once it has already waited for one. A failed locate cancels the subtitle job that waited for it (the Subtitle panel shows why).
+- Verified live 2026-12-15 (Episode `26a4cfc0…`): the subtitle job that had frozen chopper handed off, WeVisOne found the strip on the RTX in 24.6 s (top 0.765, bottom 0.989, outlined), VRAM was back at 863 MiB afterwards, and reading went on with Qwen4 at ~92% CPU idle. No earlier CPU strip existed to compare.
+- Turn it off: `AUX_WEVISONE_DEVICE=cpu` still runs the step in the aux worker, on its CPU.
+
+## CPU safety net (2026-12-15)
+
+Every Framewise container has a CPU ceiling and a lower scheduling weight than the desktop, so a CPU fallback can never take every core again: `video-analyzer` `cpus: ${API_CPUS:-8}`, `inference-worker` `${INFERENCE_CPUS:-6}` with `OMP_NUM_THREADS`/`MKL_NUM_THREADS` `${INFERENCE_CPU_THREADS:-4}`, `aux-worker` `${AUX_CPUS:-6}`, `audio-worker` `${AUDIO_CPUS:-6}` (chopper has 12 threads). `cpu_shares` is 512 for the inference worker and 768 for the others (the default is 1024).
 
 ## Scheduling
 
@@ -34,6 +49,21 @@ The aux worker keeps one `BulkRuntime` for its whole life: AniRef, CCIP, DWPose 
 onnxruntime-gpu 1.23.2 is the CUDA 12 / cuDNN 9 build. It loads the CUDA and cuDNN libraries installed by the CUDA 12.8 PyTorch wheels (`anime_models.preload_cuda`). DWPose provenance records the provider it really used.
 
 Rebuild after changing an aux or audio module: `docker compose build aux-worker audio-worker && docker compose up -d aux-worker audio-worker`. These images do not need `/dev/kfd` and never touch the R9700.
+
+## Keyframes on the RTX (2026-12-15)
+
+Three pieces of the keyframe work run on this device instead of the CPUs:
+
+| What | Where | How |
+|---|---|---|
+| DWPose of the keyframe analysis | `pose_service.py` thread of the aux worker | The inference worker (ROCm image, CPU onnxruntime) writes a `pose_requests` row and a lossless PNG in `/data/tmp`; the aux worker answers with the people. `RemotePose` falls back to the CPU model when the heartbeat is stale, the service runs on the CPU, or one request fails. About 0.15 s per frame including the PNG round trip against 0.53 s on the CPU; keypoints with a score over 0.3 agree to under 1 px. |
+| Frame scoring of the keyframe selection | `keyframes.compare_torch` (`KEYFRAME_DEVICE=cuda`) | Same arithmetic as numpy, float64 sums of integers; 1,500 frames 31.7 s on the CPU, 8.9 s with the one-off torch start-up; the selected frames, reasons, events and score were identical on 6 of 6 real cuts. |
+| Decode start | `keyframes.decoded(..., start)` | Seeks near the first wanted cut. Before, one job for a cut at minute 20 decoded 36,000 frames first (about 18 s, the same for every job of an episode). Verified frame by frame (ordinal, time, pixels) against a full decode. |
+
+`keyframes` jobs are claimed by the aux worker's `keyframe-lane` thread; the API's media worker keeps them only while the
+aux worker's heartbeat is stale. Not moved: the ffmpeg decode itself (no `video` capability in the container, so no NVDEC;
+480p decodes at about 2,400 frames/s on the CPU), the ORB camera fit and the rules. Turn the pieces off with
+`POSE_SERVICE_WORKER=0` or `KEYFRAME_DEVICE=cpu` on the aux worker.
 
 ## Checked on the RTX (2026-12-07)
 

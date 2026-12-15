@@ -25,10 +25,14 @@ export default function SubtitlePanel({ episodeId, ready, savedLanguage, run, jo
   const [lines, setLines] = useState<SubtitleLine[]>([])
   const [loading, setLoading] = useState(false)
   const [page, setPage] = useState(0)
-  const active = jobs.find(job => job.pipeline === 'subtitles' && ['queued', 'running'].includes(job.status))
+  // Stage 1 (finding the strip) runs as its own job on the auxiliary GPU; show its progress while it runs.
+  const locating = jobs.find(job => job.pipeline === 'subtitle_locate' && job.status === 'running')
+  const active = locating || jobs.find(job => job.pipeline === 'subtitles' && ['queued', 'running'].includes(job.status))
   const transcribing = jobs.some(job => job.pipeline === 'transcribe' && ['queued', 'running'].includes(job.status))
   const latest = jobs.find(job => job.pipeline === 'subtitles')
-  const failure = latest && latest.status === 'failed' ? latest.error : null
+  const locate = jobs.find(job => job.pipeline === 'subtitle_locate')
+  // A failed strip cancels the subtitle job that waited for it: show why.
+  const failure = latest?.status === 'failed' ? latest.error : latest?.status === 'cancelled' && locate?.status === 'failed' ? locate.error : null
   useEffect(() => { if (savedLanguage) setLanguage(current => current || savedLanguage) }, [savedLanguage])
   useEffect(() => {
     if (!open) return

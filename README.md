@@ -134,6 +134,39 @@ A sequence turns a range of analysed cuts (at most 3 minutes) into the direction
 
 The text model only decides and writes prose. The app computes the timeline, the candidate boundaries, the reference labels, the timecodes and the spoken words, and checks every prompt against the H3 format before it can be downloaded. A shot is marked stale when its plan entry, the bible or the analysis of its cuts changed after it was written.
 
+## Review agent (OMP)
+
+An OMP agent does the person's eye checks on one block of cuts (at most 180 s, never inside a sequence): it names and fixes character boxes and Target frames, gives open lines a speaker, answers the consistency questions and queues the steps between them, until the block is ready to become a sequence. Every change is an undoable decision of tier `reviewer`. Details, guards and live-run notes: [docs/review-agent.md](docs/review-agent.md).
+
+**What must be running**
+
+| What | Where | Check |
+|---|---|---|
+| Framewise (`video-analyzer`) | chopper, `http://chopper.local:8080` | `curl http://chopper.local:8080/api/health` |
+| Inference worker and the Magnitude Qwen4 proxy (`magnitude.service`, `qwen4-proxy.service`); the agent's picture looks use it too | chopper, `127.0.0.1:8087` | `curl -H "Authorization: Bearer $(cat ~/.config/llama-server/api-key)" http://127.0.0.1:8087/v1/models` |
+| Aux and audio workers (character detection, Target frames, transcription) | chopper, RTX 4060 Ti | `docker compose ps aux-worker audio-worker` |
+| ComfyUI (people, face and vocal checks) | chopper, `comfyui-cuda.service`, `http://192.168.0.6:8189` | `curl -s http://192.168.0.6:8189/system_stats` |
+| The agent's model: the global omp's default model (`omp config get modelRoles`; today `qwen4-chopper`, the Magnitude proxy above), from the providers in `~/.omp/agent/models.yml` | wherever that provider points (`qwen4-lan` is the LAN PC, `http://192.168.0.7:8080/v1`) | `omp models` lists it |
+| `omp` on the PATH | the host that runs the agent (chopper) | `omp --version` |
+
+`OPENROUTER_API_KEY` (in `.env`) is needed only for an `openrouter/…` agent model, and in the API container for `framewise_listen` (re-listening to audio, a free model by default).
+
+**Start it**
+
+```sh
+scripts/review-agent/setup-profile.sh       # run-block.sh runs it before every run; by hand before an interactive session
+omp --profile framewise-review models ls    # the same list as `omp models ls`
+
+# find the blocks of an episode, then review one block headless (transcript in scripts/review-agent/runs/)
+curl 'http://chopper.local:8080/api/episodes/<episode id>/review-agent/blocks?status=true'
+scripts/review-agent/run-block.sh <episode id> <from cut> <to cut>
+
+# or interactively
+omp --profile framewise-review --append-system-prompt scripts/review-agent/omp/REVIEWER.md
+```
+
+The profile has its own OMP directory (sessions, history) but the global omp's providers and models: `setup-profile.sh` links `~/.omp/agent/models.yml` in and copies the global model settings (`modelRoles`, presets, tags, enabled/disabled models and providers, provider order, fallback chains) into the profile's `config.yml`, so a model chosen in the global omp is the agent's next run's model. `run-block.sh` options: `FW_AGENT_MODEL` (default the global default model; any `provider/model` the global omp lists, e.g. `qwen4-lan/local:qwen4-35b-a3b-mtp` or `openrouter/upstage/solar-mini-4-5`), `FW_MAX_TIME` (default `45m`), `FW_THINKING` (default `off`). Undo a whole run with `POST /api/agent-runs/{id}/undo`, one change with `POST /api/agent-decisions/{id}/undo`.
+
 ## Development
 
 For Docker development with frontend hot reload and automatic API reload, run `COMPOSE_FILE=compose.yml:compose.inference.rocm.yml:compose.dev.yml docker compose up -d` (omit the inference override if you do not use it). Open `http://<APP_BIND_IP>:8080` for Vite hot reload (or use `APP_PORT` if set). Set `APP_BIND_IP` to a LAN-accessible address in `.env` to access Vite from another device. Restart the inference worker after backend changes with `docker compose restart inference-worker`.

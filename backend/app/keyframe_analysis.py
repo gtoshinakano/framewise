@@ -34,7 +34,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 
-from . import db, frame_cache, keyframe_camera, keyframe_pose, keyframe_prompts, keyframe_rules, keyframe_schema, keyframes, visual_models, worker
+from . import db, frame_cache, keyframe_camera, keyframe_pose, keyframe_prompts, keyframe_rules, keyframe_schema, keyframes, pose_service, visual_models, worker
 
 log = logging.getLogger('framewise.keyframe_analysis')
 
@@ -272,7 +272,7 @@ def assemble(frames, windows, merged, roster, dwpose_states, method, run_id, key
             'summary': ' '.join(item['summary'] for item in summaries if item['summary']), 'merge': notes}
 
 
-# -- pose on the CPU -------------------------------------------------------------------------------------------------
+# -- pose (the aux RTX when it serves, else the CPU) -------------------------------------------------------------------------------------------------
 
 def load_pose():
     """(DWPose sessions or None, provenance): None when the weights or onnxruntime are missing; the stage then runs the vision model alone."""
@@ -284,7 +284,8 @@ def load_pose():
         return None, {**provenance, 'missing': info['detail']}
     try:
         threads = int(os.environ.get('DWPOSE_THREADS') or 0) or None
-        sessions = keyframe_pose.DWPose(model.path('detector').parent, threads=threads)
+        # On the aux worker's RTX while it serves (pose_service.py), else the CPU sessions of this worker.
+        sessions = pose_service.open_pose(lambda: keyframe_pose.DWPose(model.path('detector').parent, threads=threads))
         import onnxruntime
         provenance['onnxruntime'] = onnxruntime.__version__
         if isinstance(getattr(sessions, 'provider', None), str):

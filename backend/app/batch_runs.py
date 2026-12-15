@@ -586,7 +586,7 @@ STEPS = {step.name: step for step in (
     Step('hardcuts', 'Detect hard cuts', plan_hardcuts, start_hardcuts, ('hardcuts',), stats_hardcuts),
     Step('missed_cuts', 'Check for missed hard cuts', plan_missed_cuts, start_missed_cuts, ('missed_cuts',), stats_missed_cuts),
     Step('transcribe', 'Transcribe and attribute speakers', plan_transcribe, start_transcribe, ('transcribe', 'speaker_attribution'), stats_transcribe),
-    Step('subtitles', 'Read burned-in subtitles', plan_subtitles, start_subtitles, ('subtitles',), stats_subtitles),
+    Step('subtitles', 'Read burned-in subtitles', plan_subtitles, start_subtitles, ('subtitle_locate', 'subtitles'), stats_subtitles),
     Step('line_splits', 'Split lines at hard cuts', plan_line_splits, start_line_splits, ('line_splits',), stats_line_splits),
     Step('voices', 'Give voices to characters', plan_voices, start_voices, ('voice_resolver', 'speaker_attribution'), stats_voices),
     Step('boxes', 'Box and recognize characters', plan_boxes, start_boxes, ('character_detect',), stats_boxes),

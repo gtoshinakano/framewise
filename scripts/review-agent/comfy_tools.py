@@ -4,6 +4,8 @@ The ComfyUI stack on the RTX 4060 Ti (``COMFY_URL``, default http://192.168.0.6:
 to check what it is told, never to decide alone:
 
 * ``detect_people``: SAM3.1 with a text prompt (default "person") and RT-DETR v4 (COCO person) on one frame;
+* ``segment``: SAM3.1 person masks plus one box-prompt (and optional point-prompt) mask per target, for tight boxes
+  (``box_refine.py`` turns the masks into boxes);
 * ``faces``: MediaPipe face landmarker on a crop (is a face visible at all, how many);
 * ``vocal_activity``: MelBand RoFormer separates the voices from music and effects, then the vocal level is measured
   every 50 ms (where somebody speaks).
@@ -182,6 +184,79 @@ def compare(app_boxes, detected, *, match_iou=0.45):
                if d not in used and not any(inside(item['xyxy'], box['xyxy']) >= 0.8 for box in app_boxes)]
     unseen = [box['name'] for b, box in enumerate(app_boxes) if b not in taken_boxes and not any(m['box'] == box['name'] for m in merged)]
     return {'matched': matched, 'two_people_in_one_box': merged, 'not_boxed': missing, 'no_detection': unseen}
+
+
+def _mask(png):
+    """A PNG mask (MaskToImage, 0/255) as a ``box_refine.Mask``; ffmpeg decodes it, so no imaging library is needed."""
+    import box_refine
+    width, height = _png_size(png)
+    raw = subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-i', 'pipe:0', '-f', 'rawvideo', '-pix_fmt', 'gray', 'pipe:1'],
+                         input=png, capture_output=True, check=True, timeout=60).stdout
+    return box_refine.Mask(raw, width, height)
+
+
+def _png_size(png):
+    if png[:8] != b'\x89PNG\r\n\x1a\n':
+        raise ComfyError('ComfyUI sent a mask that is not a PNG')
+    return struct.unpack('>II', png[16:24])
+
+
+def segment(jpeg, boxes, *, prompt='person', threshold=0.3, positive=None, negative=None):
+    """SAM3 masks of one frame, in the picture's own pixels, for tight boxes (``box_refine``).
+
+    ``boxes``: ``[[x1, y1, x2, y2]]`` to segment one each with SAM's box prompt; ``positive``/``negative``: points
+    ``[[x, y]]`` for one point-prompt mask. Returns ``{size, instances: [{xyxy, score, mask}], boxes: [Mask|None],
+    point: Mask|None, seconds}``; ``instances`` are the person detector's (text ``prompt``), one mask per person."""
+    width, height = image_size(jpeg)
+    name = upload(jpeg, f'fwrev_{os.getpid()}_refine.jpg')
+    graph = workflow('refine_boxes', image=name, prompt=str(prompt or 'person')[:200], threshold=float(threshold))
+    for index, box in enumerate(boxes):
+        x1, y1 = max(0, int(box[0])), max(0, int(box[1]))
+        x2, y2 = min(width, int(math.ceil(box[2]))), min(height, int(math.ceil(box[3])))
+        graph[f'box_{index}_area'] = {'class_type': 'PrimitiveBoundingBox', 'inputs': {'x': x1, 'y': y1, 'width': max(1, x2 - x1), 'height': max(1, y2 - y1)}}
+        graph[f'box_{index}'] = {'class_type': 'SAM3_Detect', 'inputs': {'model': ['sam', 0], 'image': ['img', 0], 'threshold': float(threshold),
+                                                                         'refine_iterations': 2, 'individual_masks': True, 'bboxes': [f'box_{index}_area', 0]}}
+        graph[f'box_{index}_image'] = {'class_type': 'MaskToImage', 'inputs': {'mask': [f'box_{index}', 0]}}
+        graph[f'box_{index}_masks'] = {'class_type': 'PreviewImage', 'inputs': {'images': [f'box_{index}_image', 0]}}
+    if positive:
+        graph['points_positive'] = {'class_type': 'PrimitiveString', 'inputs': {'value': json.dumps([{'x': int(x), 'y': int(y)} for x, y in positive])}}
+        inputs = {'model': ['sam', 0], 'image': ['img', 0], 'threshold': float(threshold), 'refine_iterations': 2, 'individual_masks': True,
+                  'positive_coords': ['points_positive', 0]}
+        if negative:
+            graph['points_negative'] = {'class_type': 'PrimitiveString', 'inputs': {'value': json.dumps([{'x': int(x), 'y': int(y)} for x, y in negative])}}
+            inputs['negative_coords'] = ['points_negative', 0]
+        graph['points'] = {'class_type': 'SAM3_Detect', 'inputs': inputs}
+        graph['points_image'] = {'class_type': 'MaskToImage', 'inputs': {'mask': ['points', 0]}}
+        graph['points_masks'] = {'class_type': 'PreviewImage', 'inputs': {'images': ['points_image', 0]}}
+    outputs, seconds = run(graph)
+
+    def masks(node):
+        return [_mask(_view(entry)) for entry in (outputs.get(node) or {}).get('images') or []]
+    found = [item for item in _text(outputs, 'detect_boxes') if isinstance(item, dict)]
+    instance_masks = masks('detect_masks')
+    instances = [{'xyxy': _xyxy(item), 'score': round(float(item.get('score') or 0), 3), 'mask': mask}
+                 for item, mask in zip(found, instance_masks)]  # the node keeps masks and boxes in one order
+    per_box = []
+    for index in range(len(boxes)):
+        got = masks(f'box_{index}_masks')
+        per_box.append(got[0] if got else None)
+    point = masks('points_masks') if positive else []
+    return {'size': [width, height], 'instances': instances, 'boxes': per_box, 'point': point[0] if point else None, 'seconds': seconds}
+
+
+def overlay(jpeg, boxes, crop=None, scale_to=640):
+    """The picture with outlined boxes (``[(xyxy, colour)]``, ffmpeg colour names), cropped to ``crop`` and scaled so its
+    width is ``scale_to``: what a vision model checks a refined box on."""
+    width, height = image_size(jpeg)
+    filters = [f"drawbox=x={int(b[0])}:y={int(b[1])}:w={max(1, int(b[2] - b[0]))}:h={max(1, int(b[3] - b[1]))}:color={colour}:t={max(1, width // 400)}"
+               for b, colour in boxes]
+    if crop:
+        x1, y1 = max(0, int(crop[0])), max(0, int(crop[1]))
+        x2, y2 = min(width, int(crop[2])), min(height, int(crop[3]))
+        filters.append(f'crop={max(2, x2 - x1)}:{max(2, y2 - y1)}:{x1}:{y1}')
+    filters.append(f'scale={scale_to}:-2')
+    return subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-i', 'pipe:0', '-vf', ','.join(filters), '-frames:v', '1',
+                           '-f', 'image2pipe', '-c:v', 'mjpeg', '-q:v', '3', 'pipe:1'], input=jpeg, capture_output=True, check=True, timeout=60).stdout
 
 
 def faces(jpeg, *, min_confidence=0.4):

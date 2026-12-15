@@ -35,6 +35,9 @@ services:
       - model_cache:/models/cache
       # Unify: host /models/huggingface shadows the model_cache volume path HF_HOME points at.
       - /models/huggingface:/models/cache/huggingface
+    # CPU safety net: audio decoding and the CPU parts of the pipeline never take every core.
+    cpus: ${AUDIO_CPUS:-6}
+    cpu_shares: 768
     deploy:
       resources:
         reservations:

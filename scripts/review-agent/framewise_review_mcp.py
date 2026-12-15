@@ -3,10 +3,11 @@
 
 Tools wrap three things:
 * the Framewise API (``FRAMEWISE_URL``): blocks, block status, per-cut packets and sheets, undoable actions, queueing;
-* ComfyUI on the RTX (``COMFY_URL``, ``comfy_tools.py``): people detection, face check, vocal activity;
-* a vision model on OpenRouter (``FW_LOOK_MODEL``, default qwen/qwen4-35b-a3b) for ``framewise_look``, because the
-  deciding model may be text-only (upstage/solar-mini-4-5 is): it asks a question about a sheet or a frame and reads
-  the answer.
+* ComfyUI on the RTX (``COMFY_URL``, ``comfy_tools.py``): people detection, tight boxes from SAM3 masks
+  (``box_refine.py``), face check, vocal activity;
+* a vision model for ``framewise_look``/``framewise_compare`` (``FW_LOOK_URL``: the Magnitude Qwen4 proxy on chopper in
+  omp/mcp.json, OpenRouter when unset; ``FW_LOOK_MODEL``), because the deciding model may be text-only: it asks a
+  question about a sheet or a frame and reads the answer.
 
 Run by OMP from the ``framewise-review`` profile (scripts/review-agent/setup-profile.sh). To add a tool: write a function
 ``tool_<name>(args)`` returning a dict, and add its entry to ``TOOLS`` (name, description, JSON schema).
@@ -38,9 +39,54 @@ def _env_from_repo(name):
 
 _env_from_repo('OPENROUTER_API_KEY')
 FRAMEWISE = os.environ.get('FRAMEWISE_URL', 'http://chopper.local:8080').rstrip('/')
-LOOK_MODEL = os.environ.get('FW_LOOK_MODEL', 'qwen/qwen4-35b-a3b')
-AGENT_MODEL = os.environ.get('FW_AGENT_MODEL', 'upstage/solar-mini-4-5')
 OPENROUTER = 'https://openrouter.ai/api/v1/chat/completions'
+# Where framewise_look/compare send pictures: OpenRouter by default, or any llama-server-compatible /v1 endpoint
+# (the Magnitude proxy on chopper, :8087). Local: FW_LOOK_KEY_FILE (or FW_LOOK_API_KEY) and thinking off; an empty
+# FW_LOOK_MODEL sends no model id, so the proxy answers with the model it has loaded and never swaps.
+LOOK_URL = os.environ.get('FW_LOOK_URL', '').strip().rstrip('/') or OPENROUTER
+if not LOOK_URL.endswith('/chat/completions'):
+    LOOK_URL += '/chat/completions'
+LOOK_REMOTE = LOOK_URL.startswith('https://openrouter.ai/')
+LOOK_MODEL = os.environ.get('FW_LOOK_MODEL', 'qwen/qwen4-35b-a3b' if LOOK_REMOTE else '').strip()
+
+
+def _profile_default_model():
+    """The profile's default role (setup-profile.sh copies it from the global omp), for provenance when OMP was started
+    without run-block.sh and so without FW_AGENT_MODEL. Without the provider and a trailing thinking level."""
+    path = os.path.expanduser('~/.omp/profiles/framewise-review/agent/config.yml')
+    try:
+        with open(path, encoding='utf-8') as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    in_roles = False
+    for line in lines:
+        if line.startswith('modelRoles:'):
+            in_roles = True
+        elif in_roles and line.startswith('  default:'):
+            model = line.split(':', 1)[1].strip().strip('\'"')
+            model = model.split('/', 1)[-1]
+            head, _, level = model.rpartition(':')
+            return head if head and level in ('off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'auto') else model
+        elif in_roles and line and not line.startswith(' '):
+            break
+    return None
+
+
+AGENT_MODEL = os.environ.get('FW_AGENT_MODEL', '').strip() or _profile_default_model()
+LOOK_LABEL = LOOK_MODEL or f"the loaded model at {LOOK_URL.rsplit('/v1/', 1)[0]}"
+
+
+def _look_key():
+    if LOOK_REMOTE:
+        return os.environ.get('OPENROUTER_API_KEY')
+    path = os.path.expanduser(os.environ.get('FW_LOOK_KEY_FILE', '').strip())
+    if path:
+        try:
+            return open(path, encoding='utf-8').read().strip()
+        except OSError as exc:
+            raise ToolError(f'Cannot read FW_LOOK_KEY_FILE ({exc}), so nothing can look at pictures')
+    return os.environ.get('FW_LOOK_API_KEY', '').strip() or None
 PROTOCOL = '2025-06-18'
 STATE = {'episode': None, 'from_cut': None, 'to_cut': None, 'run_id': None, 'cuts': {}, 'look_cost': 0.0, 'looks': 0,
          'looks_at': {}, 'refusals': {}, 'heard': set(), 'finish_refused': 0, 'compared': {}}
@@ -129,8 +175,8 @@ def link(episode, cut, place='analysis'):
 # --- vision -----------------------------------------------------------------------------------------------------------------
 
 def look(images, question, context=''):
-    key = os.environ.get('OPENROUTER_API_KEY')
-    if not key:
+    key = _look_key()
+    if LOOK_REMOTE and not key:
         raise ToolError('OPENROUTER_API_KEY is not set for the MCP server, so nothing can look at pictures')
     content = [{'type': 'text', 'text': (context + '\n\n' if context else '') + question}]
     for image in images:
@@ -138,9 +184,17 @@ def look(images, question, context=''):
     system = ('You are the eyes of a reviewer who cannot see. Answer only what the picture shows, briefly and concretely: count people, '
               'say screen-left/right, hair, clothes, face visible or not, who looks at whom. Say "cannot tell" when the picture does not show it. '
               'Never guess a name you cannot confirm from the reference crops or the description you were given.')
-    body = {'model': LOOK_MODEL, 'messages': [{'role': 'system', 'content': system}, {'role': 'user', 'content': content}],
-            'max_tokens': 700, 'temperature': 0.2, 'reasoning': {'effort': 'low'}, 'usage': {'include': True}}
-    request = urllib.request.Request(OPENROUTER, data=json.dumps(body).encode(), headers={'Authorization': f'Bearer {key}', 'Content-Type': 'application/json'})
+    body = {'messages': [{'role': 'system', 'content': system}, {'role': 'user', 'content': content}], 'max_tokens': 700, 'temperature': 0.2}
+    if LOOK_MODEL:
+        body['model'] = LOOK_MODEL
+    if LOOK_REMOTE:
+        body.update(reasoning={'effort': 'low'}, usage={'include': True})
+    else:  # llama-server/Magnitude: no reasoning, or it can spend max_tokens thinking and answer nothing
+        body['chat_template_kwargs'] = {'enable_thinking': False}
+    headers = {'Content-Type': 'application/json'}
+    if key:
+        headers['Authorization'] = f'Bearer {key}'
+    request = urllib.request.Request(LOOK_URL, data=json.dumps(body).encode(), headers=headers)
     last = None
     for attempt in range(3):
         try:
@@ -158,7 +212,7 @@ def look(images, question, context=''):
         except (urllib.error.URLError, OSError, ValueError) as exc:
             last = str(exc)
         time.sleep(1.5 * (attempt + 1))
-    raise ToolError(f'The vision model ({LOOK_MODEL}) failed: {last}')
+    raise ToolError(f'The vision model ({LOOK_LABEL}) failed: {last}')
 
 
 def _box_crop(box, size, pad=0.15):
@@ -213,8 +267,10 @@ PHASE_GUIDE = {
                 '(stale_target_frames). Call framewise_queue with step "prepare_cuts" once (it also detects out-of-date ones again), then framewise_wait.'),
     'characters': ('For each listed cut: framewise_cut(surface="characters"), framewise_detect_people(frame="first") and, when a name or a box is in '
                    'doubt, framewise_look(surface="characters"). Name every box of a person who matters, remove boxes of background/secondary '
-                   'people and duplicates, split two people in one box (remove + add with the detector boxes). Then framewise_cut(surface="targets"): '
-                   'look at flagged frames, fix boxes/colours, name colours, mark frames reviewed. Apply with framewise_apply.'),
+                   'people and duplicates, split two people in one box (remove + add with the detector boxes), then framewise_refine_boxes(cut) '
+                   'to fit the boxes to the people (apply its actions). Then framewise_cut(surface="targets"): look at flagged frames, fix '
+                   'boxes/colours (framewise_refine_boxes with frame="F3" fits a frame\'s boxes), name colours, mark frames reviewed. '
+                   'Apply with framewise_apply.'),
     'voices': ('For each listed cut: framewise_cut(surface="voices"). Give each open line a speaker from voice_scores, picture_shows_speaking, '
                'boxed people, subtitle name tags and framewise_look(surface="voices"); use framewise_vocal_activity or framewise_listen when unsure. '
                'A minor person without a record is "unregistered"; if nothing can tell, use "leave". Apply with framewise_apply(surface="voices").'),
@@ -345,7 +401,7 @@ def tool_look(args):
         cast = {item['name']: item.get('details', '') for item in tool_cast({'episode': args.get('episode'), 'detail_chars': 400})['characters']}
         context += '\nCharacter descriptions: ' + ' | '.join(f'{name}: {cast.get(name, "?")}' for name in names)
     answer, cost = look(images, question, context)
-    return {'answer': answer, 'model': LOOK_MODEL, 'cost_usd': round(cost, 6)}
+    return {'answer': answer, 'model': LOOK_LABEL, 'cost_usd': round(cost, 6)}
 
 
 def tool_detect_people(args):
@@ -362,6 +418,181 @@ def tool_detect_people(args):
     return {'frame': frame, 'image_size': size, 'app_boxes': boxes, 'detected': {'sam3': found['sam'], 'rtdetr': found['rtdetr']},
             'comparison': report, 'seconds': found['seconds'],
             'note': 'Detectors miss drawn people in odd poses and see people in posters; use them as a second opinion. Coordinates are in the packet image_size.'}
+
+
+def _points(value, name):
+    """``[x, y]`` or ``[[x, y], …]`` in packet pixels → a list of pairs."""
+    if value in (None, '', []):
+        return []
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            raise ToolError(f'{name} must be [x, y] or [[x, y], …] in packet pixels') from None
+    if isinstance(value, (list, tuple)) and len(value) == 2 and all(isinstance(v, (int, float)) for v in value):
+        value = [value]
+    try:
+        return [(float(p[0]), float(p[1])) for p in value]
+    except (TypeError, ValueError, IndexError):
+        raise ToolError(f'{name} must be [x, y] or [[x, y], …] in packet pixels') from None
+
+
+def _refine_targets(args, boxes):
+    """What to refine: every box (default), one box, or a new person from a rough ``xyxy`` and/or a ``point``."""
+    point = _points(args.get('point'), 'point')
+    if args.get('xyxy') or point:
+        rough = [float(v) for v in args['xyxy']] if args.get('xyxy') else None
+        if rough is not None and (len(rough) != 4 or rough[2] <= rough[0] or rough[3] <= rough[1]):
+            raise ToolError('xyxy must be [x1, y1, x2, y2] with x2 > x1 and y2 > y1 (packet pixels)')
+        return [{'name': None, 'xyxy': rough, 'point': point[0] if point else None}]
+    wanted = str(args.get('box') or 'all').strip()
+    if wanted.lower() == 'all':
+        if not boxes:
+            raise ToolError('This frame has no boxes; give xyxy (a rough box) or point (on the person) to draw a new one')
+        return [{'name': box['name'], 'xyxy': box['xyxy'], 'point': None} for box in boxes]
+    box = next((item for item in boxes if item['name'].lower() in (wanted.lower(), f'colour {wanted}'.lower())), None)
+    if not box:
+        raise ToolError(f'"{wanted}" is not a box on this frame; boxes: {", ".join(item["name"] for item in boxes) or "none"}')
+    return [{'name': box['name'], 'xyxy': box['xyxy'], 'point': None}]
+
+
+def _refine_action(frame, first, target, xyxy, why):
+    if first:
+        return ({'do': 'resize', 'box': target['name'], 'xyxy': xyxy, 'why': why} if target['name'] else
+                {'do': 'add', 'xyxy': xyxy, 'why': why})
+    if target['name']:
+        return {'do': 'move_box', 'frame': frame, 'colour': int(target['name'].split()[-1]), 'xyxy': xyxy, 'why': why}
+    return {'do': 'add_box', 'frame': frame, 'xyxy': xyxy, 'why': why}
+
+
+def tool_refine_boxes(args):
+    """Tight boxes from SAM3 person masks: each target box against the person detector's masks and a box-prompt mask of
+    the same area (``box_refine.decide``). Returns per box the fitted ``xyxy`` with a ready ``action`` for
+    framewise_apply; ``apply: true`` sends the high and medium ones through framewise_apply (every guard still runs)."""
+    import box_refine
+    cut = cut_id(args)
+    frame = str(args.get('frame') or 'first')
+    first = frame.lower() == 'first'
+    image, boxes, size, packet = _frame_and_boxes(cut, frame)
+    frame = 'first' if first else frame.upper()
+    targets = _refine_targets(args, boxes)
+    picture = comfy_tools.image_size(image)
+    scale = size[0] / picture[0]  # packet pixels per picture pixel
+
+    def to_picture(box):
+        return [value / scale for value in box]
+    prompts = [box_refine.grow(to_picture(t['xyxy']), 0.05, picture) for t in targets if t['xyxy'] is not None]
+    negative = [to_picture(p) for p in _points(args.get('negative_points'), 'negative_points')]
+    point = next((to_picture(t['point']) for t in targets if t['point'] is not None), None)
+    found = comfy_tools.segment(image, prompts, prompt=args.get('prompt') or 'person', threshold=float(args.get('threshold') or 0.3),
+                                positive=[point] if point else None, negative=negative or None)
+    instances = []
+    for item in found['instances']:
+        # The person's blobs inside the detector's own box: occluders (a railing, a subtitle) split one person into parts.
+        main = box_refine.main_box(item['mask'], within=box_refine.grow(item['xyxy'], 0.05, picture))
+        if main:
+            instances.append({'xyxy': main['xyxy'], 'area': main['area'], 'score': item['score'], 'mask': item['mask']})
+    app_boxes = [to_picture(box['xyxy']) for box in boxes]
+    owner_of = box_refine.owners(instances, app_boxes)
+    pad = max(0.0, min(0.2, float(args.get('pad') if args.get('pad') is not None else 0.02)))
+    if first:
+        person_set = {box['box']: box.get('set_by_person') for box in packet.get('boxes') or []}
+    else:
+        entry = next((item for item in packet.get('frames') or [] if item['frame'].upper() == frame), {})
+        person_set = {}
+    mirror = not first and entry.get('mirror_of_first_frame')
+    why = str(args.get('why') or 'fitted to the person\'s SAM3 mask')[:300]
+    results, prompt_index = [], 0
+    for target in targets:
+        old = to_picture(target['xyxy']) if target['xyxy'] is not None else None
+        mask = None
+        if old is not None:
+            mask = found['boxes'][prompt_index]
+            prompt_index += 1
+        if target['point'] is not None and found['point'] is not None:
+            mask = found['point']  # a point says which person more surely than a rough box
+        region = box_refine.grow(old, 0.15, picture) if old is not None and target['point'] is None else None
+        prompt = box_refine.main_box(mask, within=region) if mask is not None else None
+        if prompt:
+            prompt['mask'] = mask
+        index = next((i for i, box in enumerate(boxes) if box['name'] == target['name']), None)
+        choice = box_refine.decide(old, instances, prompt, owner_of=owner_of, index=index,
+                                   point=to_picture(target['point']) if target['point'] is not None else None, size=picture)
+        item = {'box': target['name'] or 'new', 'old': target['xyxy'], 'confidence': choice['confidence'], 'source': choice['source']}
+        if choice['xyxy'] is None:
+            results.append({**item, 'xyxy': None, 'warnings': choice['warnings']})
+            continue
+        xyxy = box_refine.finish(choice['xyxy'], pad=pad, size=picture, scale=scale)
+        item['xyxy'] = xyxy
+        warnings = list(choice['warnings'])
+        edges = box_refine.at_edges(choice['xyxy'], picture)
+        if edges:
+            item['cut_by_frame_edge'] = edges
+        if old is not None:
+            item['change'] = {'iou_with_old': round(box_refine.iou(xyxy, target['xyxy']), 2),
+                              'area_vs_old': round(box_refine.area(xyxy) / max(1e-6, box_refine.area(target['xyxy'])), 2)}
+        if choice['alternatives']:
+            item['alternatives'] = [{'xyxy': box_refine.finish(alt['xyxy'], pad=pad, size=picture, scale=scale), 'from': alt['from']}
+                                    for alt in choice['alternatives']]
+        if choice['people_inside']:
+            item['people_inside'] = [box_refine.finish(box, pad=pad, size=picture, scale=scale) for box in choice['people_inside']]
+        if old is not None and item['change']['iou_with_old'] >= box_refine.TIGHT_IOU:
+            item['already_fits'] = True
+        elif person_set.get(target['name']):
+            warnings.append('Set by the person: the app keeps it as they left it.')
+        elif mirror:
+            warnings.append('F1 mirrors the first frame: fit the first-frame box instead (frame="first").')
+        elif choice['people_inside']:
+            pass  # a split, not a resize: the agent adds one box per person and removes this one
+        else:
+            item['_action'] = _refine_action(frame, first, target, xyxy, why)
+            if choice['confidence'] in ('high', 'medium'):
+                item['action'] = item['_action']
+            else:
+                warnings.append('Low confidence: no action. verify=true lets the vision model check it (a FITS answer gives the action), '
+                                'or use an alternative, or leave the box.')
+        if warnings:
+            item['warnings'] = warnings
+        results.append(item)
+
+    if args.get('verify'):
+        for item in results:
+            if not item.get('_action'):
+                continue  # nothing it could change (fits already, set by the person, a split, nothing found): no look spent
+            where = (cut, frame, f"refine {item['box']}")
+            if STATE['looks_at'].get(where, 0) >= LOOKS_PER_FRAME or STATE['looks'] >= LOOKS_PER_BLOCK:
+                item['verified'] = 'skipped: look budget used'
+                continue
+            STATE['looks_at'][where] = STATE['looks_at'].get(where, 0) + 1
+            new = to_picture(item['xyxy'])
+            drawn = [(new, 'lime')] + ([(to_picture(item['old']), 'yellow')] if item.get('old') else [])
+            area_of_interest = box_refine.grow(box_refine.union_box([box for box, _ in drawn]), 0.35, picture)
+            sheet = comfy_tools.overlay(image, drawn, crop=area_of_interest)
+            answer, _cost = look([sheet], 'The green box is a proposed box for one person' + (' (the yellow box is the old one)' if item.get('old') else '') +
+                                 '. Does the green box fit exactly one whole visible person, edge to edge, without cutting off the head, hair, '
+                                 'hands or feet and without much empty space? Answer FITS, TOO_BIG, TOO_SMALL, OFF (misplaced), TWO_PEOPLE or '
+                                 'NO_PERSON, then one short sentence.')
+            verdict = next((word for word in ('FITS', 'TOO_BIG', 'TOO_SMALL', 'OFF', 'TWO_PEOPLE', 'NO_PERSON') if answer.strip().upper().startswith(word)), 'UNCLEAR')
+            item['verified'] = {'verdict': verdict, 'answer': answer}
+            if verdict == 'FITS' and item.get('_action') and not item.get('action'):
+                item['action'] = item['_action']
+                item['confidence'] = 'verified'
+            elif verdict != 'FITS' and item.pop('action', None):
+                item.setdefault('warnings', []).append(f'The look answered {verdict}: the action was withdrawn. Decide from the alternatives or leave the box.')
+
+    for item in results:
+        item.pop('_action', None)
+    report = {'frame': frame, 'image_size': size, 'boxes': results, 'seconds': found['seconds'],
+              'note': ('xyxy are packet pixels, fitted to SAM3 masks (padding %.0f%%). Send each "action" with framewise_apply as it is; '
+                       'people_inside means a box holds two people: split it (add one box per person, remove the old one) in one request.') % (pad * 100)}
+    if args.get('apply'):
+        actions = [item['action'] for item in results if item.get('action')]
+        if actions:
+            report['applied'] = tool_apply({'cut': args.get('cut'), 'episode': args.get('episode'), 'outside_block': args.get('outside_block'),
+                                            'surface': 'characters' if first else 'targets', 'actions': actions})
+        else:
+            report['applied'] = {'note': 'Nothing to apply: no box had a high or medium confidence fit that differs from the old one.'}
+    return report
 
 
 def tool_face_check(args):
@@ -746,7 +977,7 @@ def tool_finish_block(args):
         return {'refused': 'Not finished: the app can still do ' + ', '.join(f'{phase} on cuts {cuts}' for phase, cuts in queueable.items()) +
                 '. Queue it (framewise_queue), wait (framewise_wait), answer what it brings, then finish.', 'do_now': state.get('do_now')}
     summary = {'text': str(args.get('summary') or '')[:2000], 'ready_for_sequence': state['ready_for_sequence'], 'phases_left': state['phases'],
-               'looks': STATE['looks'], 'look_cost_usd': round(STATE['look_cost'], 4), 'agent_model': AGENT_MODEL, 'look_model': LOOK_MODEL}
+               'looks': STATE['looks'], 'look_cost_usd': round(STATE['look_cost'], 4), 'agent_model': AGENT_MODEL, 'look_model': LOOK_LABEL}
     api('POST', f"/api/agent-runs/{STATE['run_id']}/finish", {'summary': summary})
     decisions = {}
     for item in api('GET', f"/api/agent-runs/{STATE['run_id']}").get('decisions') or []:
@@ -785,6 +1016,19 @@ TOOLS = [
      '(matched, two people in one box, people not boxed, boxes no detector sees). Boxes are in packet pixels, ready for add/move actions.',
      {**CUT, 'frame': {'type': 'string', 'description': 'first or F2, F3…'}, 'prompt': {'type': 'string', 'description': 'SAM3 text prompt, default person'},
       'threshold': {'type': 'number'}}, ['cut']),
+    ('framewise_refine_boxes', tool_refine_boxes, 'Fit boxes tightly to the person (SAM3 masks on the RTX): the app\'s boxes are often too big '
+     'or off the person. For each box of a frame (box="all", default) or one box (B2, or a colour number on a Target frame) it returns the fitted '
+     'xyxy, a confidence (high: the person detector and a box prompt agree; medium: one of them; low: they disagree), people_inside when the '
+     'box holds two people, and a ready "action" (resize / move_box, or add / add_box for a new person) to send with framewise_apply. For a '
+     'person with no box give point=[x, y] on them (best) and/or a rough xyxy. apply=true applies the high and medium fits at once; '
+     'verify=true has the vision model check each fit first (costs a look).',
+     {**CUT, 'frame': {'type': 'string', 'description': 'first (default) or a Target frame F2, F3…'},
+      'box': {'type': 'string', 'description': 'all (default), B1…, or a colour number on a Target frame'},
+      'xyxy': {'type': 'array', 'items': {'type': 'number'}, 'description': 'a rough box for a person who has none (packet pixels)'},
+      'point': {'type': 'array', 'items': {'type': 'number'}, 'description': '[x, y] on a person who has no box (packet pixels)'},
+      'negative_points': {'type': 'array', 'items': {'type': 'array', 'items': {'type': 'number'}}, 'description': 'with point: [[x, y]] on what is NOT that person'},
+      'pad': {'type': 'number', 'description': 'margin as a share of the box size, default 0.02'},
+      'verify': {'type': 'boolean'}, 'apply': {'type': 'boolean'}, 'why': {'type': 'string'}}, ['cut']),
     ('framewise_face_check', tool_face_check, 'ComfyUI check (MediaPipe): is a face visible in one box (back view, tiny, hidden)?',
      {**CUT, 'box': {'type': 'string', 'description': 'B1… on the first frame, or a colour number on a Target frame'}, 'frame': {'type': 'string'}}, ['cut', 'box']),
     ('framewise_vocal_activity', tool_vocal_activity, 'ComfyUI check (MelBand RoFormer): where a voice is really heard in the cut (music removed), per line and speech no line covers.',

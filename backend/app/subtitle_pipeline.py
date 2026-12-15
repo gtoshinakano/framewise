@@ -62,6 +62,44 @@ def invalidate(conn, job):
     current run's lines when they start."""
 
 
+def wevisone_device():
+    return os.environ.get('WEVISONE_DEVICE', 'auto')
+
+
+def locate_band(original, duration, spans, cancel_check, progress):
+    """WeVisOne looks for the subtitle strip on ``PROBE_COUNT`` frames, preferably while people speak; the model is loaded
+    for this call and released afterwards (on the aux GPU, it must not keep its ~9 GB beside the audio models)."""
+    from . import inference_worker, single_cut_pipeline
+    times = subtitle_scan.choose_probe_times(duration, spans, PROBE_COUNT)
+    if not times:
+        raise RuntimeError('The episode has no usable duration; prepare it again')
+    from PIL import Image
+    from wevisone_vl.visualization import parse_predictions
+    model = inference_worker.get_model()
+    probes, shares = [], []
+    try:
+        for index, moment in enumerate(times):
+            cancel_check()
+            progress(f'Locating the subtitle strip {index + 1}/{len(times)}', force=index == 0)
+            jpeg = subtitle_reader.extract_frame(original, moment)
+            with Image.open(io.BytesIO(jpeg)) as image:
+                image = image.convert('RGB')
+                detection = model.predict(image, task='detection', query=DETECTOR_QUERY, max_new_tokens=512, temperature=0.0, decode_matting=False)
+                regions = parse_predictions(detection.response, image.width, image.height)
+                boxes = [entry['coords'] for values in regions.values() for entry in values if entry.get('type') == 'box']
+                probes.append({'time': moment, 'width': image.width, 'height': image.height, 'boxes': boxes})
+                shares.append(subtitle_scan.outline_share_of(image, boxes) if boxes else None)
+    finally:
+        model = None
+        single_cut_pipeline.release_gpu_models()
+    band = subtitle_scan.band_from_probes(probes)
+    band['probe_boxes'] = [len(probe['boxes']) for probe in probes]
+    # Burned-in subtitles are usually outlined. When the detector's own frames show that, the scan can
+    # ignore the thin bright structure of still backgrounds, which otherwise looks like text.
+    band['outlined'], band['outline_share'] = subtitle_scan.outlined_style(shares)
+    return band
+
+
 def read_parallel():
     try:
         return max(1, min(8, int(os.environ.get('SUBTITLE_READ_PARALLEL', '4'))))
@@ -139,37 +177,42 @@ class Run:
     def speech(self):
         return speech_spans(self.snapshot.data['speech'])
 
+    def hand_off(self):
+        """A job queued without the locate step (before it existed, or while the aux worker was down) waits for one on the
+        RTX when an aux worker serves now, instead of loading WeVisOne on the CPU. True when the job went back to waiting."""
+        from . import subtitle_locate
+        waits = self.payload.get('depends_on') or []
+        with db.connect() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            if waits and conn.execute(f"SELECT 1 FROM jobs WHERE pipeline='subtitle_locate' AND id IN ({','.join('?' for _ in waits)}) LIMIT 1",
+                                      waits).fetchone():
+                return False  # it already waited for one: locate here rather than loop
+            if subtitle_locate.saved_band(conn, self.episode['id'], self.snapshot.stamp, self.snapshot.data['media']):
+                return False
+            locate_id = subtitle_locate.queue(conn, self.episode['id'])
+            if not locate_id:
+                return False
+            job = conn.execute('SELECT * FROM jobs WHERE id=?', (self.job['id'],)).fetchone()
+            worker.defer_for_dependencies(conn, dict(job), self.owner, [locate_id], 'Waiting for the subtitle strip (aux GPU)')
+            if self.id:  # the next attempt continues this run
+                conn.execute("UPDATE subtitle_runs SET status='interrupted',error='Waiting for the subtitle strip' WHERE id=? AND status='running'", (self.id,))
+        return True
+
     def locate(self):
-        from . import inference_worker, single_cut_pipeline
-        started = time.monotonic()
-        times = subtitle_scan.choose_probe_times(self.episode['duration'], self.speech(), PROBE_COUNT)
-        if not times:
-            raise RuntimeError('The episode has no usable duration; prepare it again')
-        from PIL import Image
-        from wevisone_vl.visualization import parse_predictions
-        model = inference_worker.get_model()
-        probes, shares = [], []
-        try:
-            for index, moment in enumerate(times):
-                self.cancel_check()
-                self.progress(f'Locating the subtitle strip {index + 1}/{len(times)}', force=index == 0)
-                jpeg = subtitle_reader.extract_frame(self.original, moment)
-                with Image.open(io.BytesIO(jpeg)) as image:
-                    image = image.convert('RGB')
-                    detection = model.predict(image, task='detection', query=DETECTOR_QUERY, max_new_tokens=512, temperature=0.0, decode_matting=False)
-                    regions = parse_predictions(detection.response, image.width, image.height)
-                    boxes = [entry['coords'] for values in regions.values() for entry in values if entry.get('type') == 'box']
-                    probes.append({'time': moment, 'width': image.width, 'height': image.height, 'boxes': boxes})
-                    shares.append(subtitle_scan.outline_share_of(image, boxes) if boxes else None)
-        finally:
-            model = None
-            single_cut_pipeline.release_gpu_models()
-        self.band = subtitle_scan.band_from_probes(probes)
-        self.band['probe_boxes'] = [len(probe['boxes']) for probe in probes]
-        # Burned-in subtitles are usually outlined. When the detector's own frames show that, the scan can
-        # ignore the thin bright structure of still backgrounds, which otherwise looks like text.
-        self.band['outlined'], self.band['outline_share'] = subtitle_scan.outlined_style(shares)
-        self.timings['locate_seconds'] = round(time.monotonic() - started, 1)
+        """The strip: the one ``subtitle_locate`` found on the auxiliary GPU for these inputs, else located here (the
+        CPU fallback while no aux worker serves, and for jobs queued before the locate step existed)."""
+        from . import subtitle_locate
+        with db.connect() as conn:
+            found = subtitle_locate.saved_band(conn, self.episode['id'], self.snapshot.stamp, self.snapshot.data['media'])
+        if found:
+            self.band = found['band']
+            self.timings['locate_seconds'] = found['seconds']
+            self.timings['located_on'] = found['device']
+        else:
+            started = time.monotonic()
+            self.band = locate_band(self.original, self.episode['duration'], self.speech(), self.cancel_check, self.progress)
+            self.timings['locate_seconds'] = round(time.monotonic() - started, 1)
+            self.timings['located_on'] = wevisone_device()
         self.update(band_json=json.dumps(self.band))
 
     # -- stage 2: scan -----------------------------------------------------------------------------
@@ -284,6 +327,9 @@ def process(job_id, owner):
         validate(episode, run.original)
         run.open()
         if not run.band:
+            if run.hand_off():
+                log.info('Subtitle extraction %s waits for its strip from the aux GPU', job_id)
+                return
             run.locate()
         events = run.scan()
         run.read(events)

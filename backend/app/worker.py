@@ -168,6 +168,11 @@ def enqueue_in(conn, episode_id, pipeline, extra=None, *, retry_of=None):
             AND status IN ('queued','running') AND json_extract(payload_json,'$.cut_id') IS NULL ORDER BY rowid""", (episode_id,)))
     if pipeline == 'subtitles':
         deps.extend(pending_jobs(conn, episode_id, ('transcribe',)))
+        # Locate the strip on the RTX first while an aux worker serves it; otherwise the subtitle job locates in place.
+        from . import subtitle_locate
+        locate_id = subtitle_locate.queue(conn, episode_id, deps)
+        if locate_id:
+            deps.append(locate_id)
     if pipeline == 'keyframes':
         targets = None if payload.get('all_cuts') else [ref['id'] for ref in job_kinds.KINDS[pipeline].cuts(payload)]
         # Never the subtitles: they are optional and nothing waits for them (HARNESS.md D37)
@@ -212,7 +217,7 @@ def claim_job(pipelines=None, remote_only=(), local_provider_only=False, remote_
     Remote lanes do not acquire the local GPU. Every lane checks the kind's data footprint.
     """
     if pipelines is None:
-        pipelines = (*job_kinds.pipelines_for('media'), *job_kinds.pipelines_for('export'))
+        pipelines = (*media_pipelines(), *job_kinds.pipelines_for('export'))
     if not pipelines:
         return None
     now = time.time()
@@ -461,10 +466,20 @@ def heartbeat(job_id: str, owner: str, done: threading.Event):
             log.exception('Could not release job lease: %s', job_id)
 
 
+def media_pipelines():
+    """What the API's media worker claims: the keyframe selection only while no aux worker serves (it scores on the RTX)."""
+    pipelines = job_kinds.pipelines_for('media')
+    if 'keyframes' in pipelines:
+        from . import pose_service
+        if pose_service.alive():
+            return tuple(name for name in pipelines if name != 'keyframes')
+    return pipelines
+
+
 def work_loop(pipelines=None):
     while not stop_event.is_set():
         try:
-            claimed = claim_job(job_kinds.pipelines_for('media') if pipelines is None else pipelines)
+            claimed = claim_job(media_pipelines() if pipelines is None else pipelines)
             if claimed:
                 job_id, owner = claimed
                 done = threading.Event()
@@ -516,15 +531,6 @@ def process(job_id: str, owner: str):
         if job['pipeline'] == 'brief_export':
             from .brief import process_export
             process_export(job, owner, episode)
-            return
-        if job['pipeline'] == 'keyframes':
-            from . import keyframes
-            label = keyframes.process(job, owner, episode, payload, original)
-            with db.connect() as conn:
-                conn.execute('BEGIN IMMEDIATE')
-                require_lease(conn, job_id, owner)
-                conn.execute("UPDATE jobs SET status='done',stage=?,error=NULL,lease_owner=NULL,lease_until=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?", (label, job_id))
-                sync_episode_status(conn, episode_id)
             return
         from . import media_jobs
         if job['pipeline'] == 'prepare':
