@@ -88,8 +88,11 @@ def _look_key():
             raise ToolError(f'Cannot read FW_LOOK_KEY_FILE ({exc}), so nothing can look at pictures')
     return os.environ.get('FW_LOOK_API_KEY', '').strip() or None
 PROTOCOL = '2025-06-18'
-STATE = {'episode': None, 'from_cut': None, 'to_cut': None, 'run_id': None, 'cuts': {}, 'look_cost': 0.0, 'looks': 0,
-         'looks_at': {}, 'refusals': {}, 'heard': set(), 'finish_refused': 0, 'compared': {}}
+# mode: None (nothing chosen), 'session' (framewise_focus: the person's episode, any cut, what they ask) or 'block'
+# (framewise_start_block: one block in the fixed phase order, run-block.sh).
+STATE = {'mode': None, 'episode': None, 'episode_name': None, 'from_cut': None, 'to_cut': None, 'run_id': None, 'cuts': {},
+         'look_cost': 0.0, 'looks': 0, 'looks_at': {}, 'refusals': {}, 'heard': set(), 'finish_refused': 0, 'compared': {},
+         'protected_seen': set(), 'last_queued': None}
 # Budgets that keep a stuck session from circling (live run 4: 466 looks at five frames, F1 marked reviewed 15 times).
 LOOKS_PER_FRAME = int(os.environ.get('FW_LOOKS_PER_FRAME', '4'))
 LOOKS_PER_BLOCK = int(os.environ.get('FW_LOOKS_PER_BLOCK', '120'))
@@ -126,18 +129,70 @@ def api(method, path, body=None, params=None, raw=False, timeout=120):
 def episode_id(args):
     value = args.get('episode') or STATE['episode']
     if not value:
-        raise ToolError('Name the episode (its id from framewise_episodes), or start a block first')
+        raise ToolError('No episode yet: call framewise_focus(project, episode) first (or name the episode id)')
     if len(str(value)) < 30:  # a title fragment such as "Episode 3"
-        matches = [item for item in episodes() if str(value).lower() in item['name'].lower()]
+        matches = find_episodes(value, args.get('project'))
         if len(matches) != 1:
-            raise ToolError(f'"{value}" matches {len(matches)} episodes; use the id from framewise_episodes')
+            raise ToolError(f'"{value}" matches {len(matches)} episodes ({", ".join(m["name"] for m in matches[:8])}); '
+                            'name the project too, or use the id from framewise_episodes')
         return matches[0]['id']
     return value
 
 
 def episodes():
-    return [{'id': item['id'], 'name': f"{project.get('title')} / {item.get('title')}", 'status': item.get('status')}
+    return [{'id': item['id'], 'name': f"{project.get('title')} / {item.get('title')}", 'project': project.get('title') or '',
+             'title': item.get('title') or '', 'status': item.get('status')}
             for project in api('GET', '/api/projects') for item in project.get('episodes') or []]
+
+
+def _words(text):
+    import re
+    return re.findall(r'[a-z0-9]+', str(text or '').lower())
+
+
+def _project_matches(query, title):
+    """A project named in full, in part ("buta"), or by its initials ("SBY" for "Seishun Buta Yarou")."""
+    words, wanted = _words(title), _words(query)
+    if not wanted:
+        return True
+    joined = ' '.join(words)
+    if ' '.join(wanted) in joined or all(any(word.startswith(part) for word in words) for part in wanted):
+        return True
+    initials = ''.join(word[0] for word in words)
+    return len(wanted) == 1 and len(wanted[0]) >= 2 and wanted[0] == initials
+
+
+def _episode_matches(query, title):
+    """An episode named by its number ("3", "Episode 3", "ep3") or by words of its title."""
+    import re
+    numbers = re.findall(r'\d+', str(query))
+    if numbers:
+        return numbers[-1].lstrip('0') in [number.lstrip('0') for number in re.findall(r'\d+', str(title))]
+    wanted = _words(query)
+    return all(part in _words(title) for part in wanted if part not in ('episode', 'ep'))
+
+
+def find_episodes(episode, project=None):
+    """Episodes whose title matches ``episode`` (and whose project matches ``project``). Without a project, ``episode`` may
+    hold both ("Episode 3 of Seishun Buta Yarou", "SBY 3")."""
+    found = episodes()
+    if project:
+        return [item for item in found if _project_matches(project, item['project']) and _episode_matches(episode, item['title'])]
+    text = str(episode)
+    for splitter in (' of ', ' from ', ' in ', ' - ', ' / '):
+        if splitter in text.lower():
+            head, tail = text[:text.lower().index(splitter)], text[text.lower().index(splitter) + len(splitter):]
+            for ep, proj in ((head, tail), (tail, head)):
+                matches = [item for item in found if _project_matches(proj, item['project']) and _episode_matches(ep, item['title'])]
+                if matches:
+                    return matches
+    matches = [item for item in found if _episode_matches(text, item['title'])]
+    if len({item['project'] for item in matches}) > 1:  # "SBY 3": the words around the number name the project
+        import re
+        rest = re.sub(r'\b(episode|ep)?\s*\d+\b', ' ', text, flags=re.I).strip()
+        narrowed = [item for item in matches if rest and _project_matches(rest, item['project'])]
+        return narrowed or matches
+    return matches
 
 
 def cut_map(episode):
@@ -163,7 +218,8 @@ def cut_id(args):
         found = cut_map(episode).get(int(text))
     if not found:
         raise ToolError(f'Cut {text} is not an active cut of this episode')
-    if STATE['from_cut'] and not (STATE['from_cut'] <= int(text) <= STATE['to_cut']) and not args.get('outside_block'):
+    if (STATE['mode'] == 'block' and STATE['from_cut'] and not (STATE['from_cut'] <= int(text) <= STATE['to_cut'])
+            and not args.get('outside_block')):
         raise ToolError(f"Cut {text} is outside the block {STATE['from_cut']}-{STATE['to_cut']}; pass outside_block=true to read it anyway")
     return found
 
@@ -253,7 +309,10 @@ def _frame_and_boxes(cut, frame):
 # --- tools ------------------------------------------------------------------------------------------------------------------
 
 def tool_episodes(args):
-    return {'episodes': episodes()}
+    query = str(args.get('query') or '').strip()
+    found = find_episodes(query, args.get('project')) if query else (
+        [item for item in episodes() if _project_matches(args['project'], item['project'])] if args.get('project') else episodes())
+    return {'episodes': [{key: item[key] for key in ('id', 'name', 'status')} for item in found]}
 
 
 def tool_blocks(args):
@@ -307,7 +366,7 @@ def tool_start_block(args):
     if to_cut < from_cut:
         raise ToolError('to_cut must not come before from_cut')
     run = api('POST', f'/api/episodes/{episode}/review-agent/runs', {'from_cut': from_cut, 'to_cut': to_cut, 'agent': 'omp-reviewer', 'model': AGENT_MODEL})
-    STATE.update(episode=episode, from_cut=from_cut, to_cut=to_cut, run_id=run['id'])
+    STATE.update(mode='block', episode=episode, from_cut=from_cut, to_cut=to_cut, run_id=run['id'], protected_seen=set(), last_queued=None)
     STATE['cuts'].pop(episode, None)
     STATE.update(looks=0, look_cost=0.0, looks_at={}, refusals={}, heard=set(), finish_refused=0, compared={})
     return {'run_id': run['id'], 'block': f'{from_cut}-{to_cut}', 'status': _status(episode, from_cut, to_cut)}
@@ -343,6 +402,8 @@ def tool_cut(args):
 
 
 def _budget_note():
+    if STATE['mode'] != 'block':
+        return {'note': 'Go on with what the person asked; when it is done, report and stop.'}
     state = _status(STATE['episode'], STATE['from_cut'], STATE['to_cut']) if STATE['episode'] else {}
     return {'do_now': state.get('do_now'), 'phases': state.get('phases')}
 
@@ -799,6 +860,8 @@ def _split_check(cut, surface, actions):
 
 def tool_apply(args):
     cut = cut_id(args)
+    if not STATE['run_id']:  # every change belongs to an undoable run
+        _open_session(episode_id(args))
     surface = args.get('surface')
     actions = args.get('actions')
     if isinstance(actions, str):
@@ -928,6 +991,9 @@ def _queued_nothing(result):
 
 
 def tool_queue_checked(args):
+    if STATE['mode'] != 'block':
+        raise ToolError('framewise_queue is the block workflow\'s step. Working for the person, use framewise_run(step, cuts or where): it '
+                        'queues only the cuts that need it and never replaces the person\'s own work without asking.')
     result = tool_queue(args)
     if _queued_nothing(result):
         state = _status(episode_id(args), int(args.get('from_cut') or STATE['from_cut']), int(args.get('to_cut') or STATE['to_cut']))
@@ -939,9 +1005,20 @@ def tool_queue_checked(args):
 
 def tool_wait(args):
     episode = episode_id(args)
-    from_cut, to_cut = int(args.get('from_cut') or STATE['from_cut'] or 0), int(args.get('to_cut') or STATE['to_cut'] or 0)
     limit = min(1800, max(10, int(args.get('timeout_seconds') or 600)))
     started = time.time()
+    if STATE['mode'] != 'block' or args.get('cuts'):
+        cuts = _cut_list(args.get('cuts')) or STATE['last_queued']
+        params = {'cuts': cuts} if cuts else None
+        while True:
+            state = api('GET', f'/api/episodes/{episode}/review-agent/activity', params=params)
+            if not state['jobs'] or time.time() - started > limit:
+                state.update(waited_seconds=round(time.time() - started), cuts=cuts or 'all')
+                if state['jobs']:
+                    state['note'] = 'Still running: call framewise_wait again, or tell the person it is still working and stop.'
+                return state
+            time.sleep(15)
+    from_cut, to_cut = int(args.get('from_cut') or STATE['from_cut'] or 0), int(args.get('to_cut') or STATE['to_cut'] or 0)
     while True:
         state = api('GET', f'/api/episodes/{episode}/review-agent/readiness', params={'from_cut': from_cut, 'to_cut': to_cut})
         if not state['waiting_jobs']:
@@ -962,8 +1039,8 @@ def tool_undo(args):
 
 def tool_finish_block(args):
     episode = episode_id(args)
-    if not STATE['run_id']:
-        raise ToolError('No block was started')
+    if STATE['mode'] != 'block' or not STATE['run_id']:
+        raise ToolError('No block was started. Working for the person there is nothing to finish: report what you did and the links.')
     state = _status(episode, STATE['from_cut'], STATE['to_cut'])
     yours = {phase: cuts for phase, cuts in state['phases'].items() if phase in ('characters', 'voices', 'answers')}
     if yours and STATE['finish_refused'] < 2:
@@ -990,19 +1067,221 @@ def tool_finish_block(args):
             'links': [{'cut': number, 'url': link(episode, mapping[number])} for number in left if number in mapping][:40]}
 
 
+# --- working for the person: one episode, any cut, what they ask ------------------------------------------------------------
+
+def _cut_list(value):
+    """Cut numbers as the API takes them ("1-43, 50"), from a list or a string; None for every cut."""
+    if value in (None, '', [], 'all'):
+        return None
+    if isinstance(value, (list, tuple)):
+        return ', '.join(str(item) for item in value)
+    return str(value)
+
+
+def _numbers(value):
+    """The same, as a list of ints (for the MCP's own checks)."""
+    import re
+    text = _cut_list(value)
+    if text is None:
+        return []
+    found = set()
+    for part in re.split(r'[,\s]+', text.strip()):
+        match = re.fullmatch(r'(\d+)\s*(?:-|–|\.\.|to)\s*(\d+)', part)
+        if match:
+            first, last = sorted((int(match.group(1)), int(match.group(2))))
+            found.update(range(first, last + 1))
+        elif part.isdigit():
+            found.add(int(part))
+        elif part:
+            raise ToolError(f'"{part}" is not a cut number or a range like 1-43')
+    return sorted(found)
+
+
+def _close_run(reason):
+    if STATE['run_id']:
+        try:
+            api('POST', f"/api/agent-runs/{STATE['run_id']}/finish", {'summary': {'text': reason, 'looks': STATE['looks'],
+                                                                              'agent_model': AGENT_MODEL, 'look_model': LOOK_LABEL}})
+        except ToolError:
+            pass
+
+
+def _open_session(episode, name=None):
+    """One undoable agent run per episode the person works on; every change the agent applies is grouped under it."""
+    if STATE['mode'] == 'session' and STATE['episode'] == episode and STATE['run_id']:
+        return STATE['run_id']
+    _close_run('the person switched to another episode' if STATE['run_id'] else '')
+    run = api('POST', f'/api/episodes/{episode}/review-agent/runs', {'agent': 'omp-reviewer', 'model': AGENT_MODEL})
+    STATE['cuts'].pop(episode, None)
+    STATE.update(mode='session', episode=episode, episode_name=name, from_cut=None, to_cut=None, run_id=run['id'], looks=0, look_cost=0.0,
+                 looks_at={}, refusals={}, heard=set(), finish_refused=0, compared={}, protected_seen=set(), last_queued=None)
+    return run['id']
+
+
+def tool_focus(args):
+    """Find the episode the person names and make it the one every later call works on."""
+    text, project = str(args.get('episode') or '').strip(), str(args.get('project') or '').strip()
+    if not text and not project:
+        if STATE['episode']:
+            return {'focus': STATE['episode_name'] or STATE['episode'], 'episode_id': STATE['episode'], 'mode': STATE['mode']}
+        raise ToolError('Name the episode (and its project) the person wants to work on')
+    import re
+    if re.fullmatch(r'[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}', text.lower()):  # an episode id
+        matches = [item for item in episodes() if item['id'] == text.lower()]
+    elif text:
+        matches = find_episodes(text, project or None)
+    else:
+        matches = [item for item in episodes() if _project_matches(project, item['project'])]
+    if len(matches) != 1:
+        return {'found': [{'id': item['id'], 'name': item['name']} for item in matches[:30]],
+                'note': ('No episode matches: ' if not matches else 'More than one episode matches: ') +
+                        'ask the person which one they mean (list the names), then call framewise_focus again with it.'}
+    chosen = matches[0]
+    _open_session(chosen['id'], chosen['name'])
+    overview = api('GET', f"/api/episodes/{chosen['id']}/review-agent/cuts", params={'rows': 'false'})
+    sequences = [{'cuts': f"{block['from_cut']}-{block['to_cut']}", 'title': block.get('sequence')}
+                 for block in api('GET', f"/api/episodes/{chosen['id']}/review-agent/blocks").get('blocks') or [] if block.get('sequence')]
+    activity = api('GET', f"/api/episodes/{chosen['id']}/review-agent/activity")
+    cast = api('GET', f"/api/episodes/{chosen['id']}/review-agent/cast")['characters']
+    return {'focus': chosen['name'], 'episode_id': chosen['id'], 'open_in_app': f"{FRAMEWISE}/#/episode/{chosen['id']}",
+            'cuts': overview['cuts_checked'], 'cuts_with': overview['counts'], 'sequences': sequences,
+            'running': activity['jobs'], 'episode_jobs': activity['episode_jobs'], 'failed': activity['failed'],
+            'cast': [f"{item['name']} ({item['boxed_in_episode']} boxes, {item['lines_in_episode']} lines)" for item in cast[:12] if not item['unregistered']],
+            'note': ('Every later call works on this episode until the person names another (framewise_focus again). Cut numbers are the '
+                     "editor's. cuts_with counts cuts per filter (framewise_cuts(where=...) lists them). Cuts in sequences are left alone.")}
+
+
+def _compact(row):
+    keep = {key: value for key, value in row.items() if key not in ('cut_id', 'start', 'edited_results') and value not in (None, [], {})}
+    return keep
+
+
+def tool_cuts(args):
+    episode = episode_id(args)
+    params = {'cuts': _cut_list(args.get('cuts')), 'where': args.get('where') or None, 'rows': 'true'}
+    data = api('GET', f'/api/episodes/{episode}/review-agent/cuts', params=params)
+    rows = data.get('cuts') or []
+    answer = {'episode': STATE['episode_name'] or episode, 'cuts_checked': data['cuts_checked'], 'where': data['where'],
+              'matched': data['matched'], 'count': data['count']}
+    if not args.get('where'):
+        answer['cuts_with'] = data['counts']
+    show = args.get('show') or 'auto'
+    if show == 'rows' or (show == 'auto' and len(rows) <= 15):
+        answer['rows'] = [_compact(row) for row in rows[:60]]
+        if len(rows) > 60:
+            answer['rows_note'] = f'First 60 of {len(rows)} rows; ask for fewer cuts to see the rest.'
+    if args.get('links'):
+        answer['links'] = [{'cut': row['cut'], 'url': link(episode, row['cut_id'], args.get('place') or 'analysis')} for row in rows[:60]]
+    return answer
+
+
+def tool_filters(args):
+    return api('GET', f'/api/episodes/{episode_id(args)}/review-agent/filters')
+
+
+def tool_pending(args):
+    episode = episode_id(args)
+    report = api('GET', f'/api/episodes/{episode}/review-agent/pending',
+                 params={'goal': args.get('goal') or 'summary', 'cuts': _cut_list(args.get('cuts'))})
+    per_cut = report.pop('per_cut')
+    if args.get('per_cut') or len(per_cut) <= 20:
+        report['per_cut'] = per_cut[:80]
+    if args.get('links'):
+        ids = cut_map(episode)
+        report['links'] = [{'cut': item['cut'], 'next': item['next'], 'url': link(episode, ids[item['cut']])}
+                           for item in per_cut[:80] if item['cut'] in ids]
+    report['how_to_read'] = ('next_step: per cut, the first open step (what to do now), grouped. all_open: every open step. by: app = '
+                             'queue it (framewise_run), person = the person or you on their behalf (names, Target frames review, '
+                             'speakers, answers), running = a job will settle it, failed = its last job failed.')
+    return report
+
+
+def tool_run(args):
+    """Queue one step on chosen cuts (framewise_run): only where it is missing or stale, never over the person's work."""
+    episode = episode_id(args)
+    step = str(args.get('step') or '').strip()
+    overwrite = _numbers(args.get('overwrite_cuts'))
+    if overwrite:
+        if STATE['mode'] == 'block':
+            return {'refused': 'No person is here to agree in a block run: never replace their work. Leave those cuts and name them in the summary.'}
+        unseen = [number for number in overwrite if (step, number) not in STATE['protected_seen']]
+        if unseen:
+            return {'refused': f'Cuts {", ".join(map(str, unseen))} were never reported as protected for "{step}" in this session. Run the step '
+                               'without overwrite_cuts first: the app lists what each cut would lose; show that to the person and ask.'}
+        if not str(args.get('person_agreed') or '').strip():
+            return {'refused': 'overwrite_cuts replaces work the person did by hand. Ask them first (name each cut and what would be replaced) '
+                               'and put their answer in person_agreed.'}
+    body = {'step': step, 'cuts': _cut_list(args.get('cuts')), 'where': args.get('where') or None, 'redo': bool(args.get('redo')),
+            'overwrite_cuts': _cut_list(overwrite), 'with_open_questions': bool(args.get('with_open_questions')),
+            'dry_run': bool(args.get('dry_run'))}
+    result = api('POST', f'/api/episodes/{episode}/review-agent/queue', body)
+    for item in result.get('protected') or []:
+        STATE['protected_seen'].add((step, item['cut']))
+    if result.get('queued'):
+        STATE['last_queued'] = result['queued']
+    queue = result.pop('queue', [])
+    result['jobs_queued'] = len(result.pop('job_ids', None) or [])  # the ids mean nothing to the agent; the queue drawer shows them
+    if len(queue) <= 40:
+        result['per_cut'] = [{'cut': item['cut'], 'why': item['why'], **({'replaces_person_work': item['replaces_person_work']}
+                                                                       if item.get('replaces_person_work') else {})} for item in queue]
+    if result.get('protected'):
+        result['ask_the_person'] = ('These cuts hold work the person did by hand that this step would replace (would_replace). They were '
+                                    'left out. Tell the person which cuts and what, and ask whether to replace it. Only after a yes, send '
+                                    'the same call with overwrite_cuts=[those cuts] and person_agreed=their words.')
+    if result.get('queued'):
+        result['next'] = (f"Queued on cuts {result['queued']}. framewise_wait(cuts=\"{result['queued']}\") follows the jobs; or tell the "
+                          'person they are queued if they did not ask you to wait.')
+    elif not result.get('dry_run') and not result.get('protected'):
+        result['next'] = 'Nothing was queued: every cut was skipped for the reason given. Tell the person; do not try another step to force it.'
+    return result
+
+
 def tool_comfy_health(args):
     return comfy_tools.health()
 
 
 CUT = {'cut': {'type': ['integer', 'string'], 'description': 'Cut number in the episode (or its id)'}}
 SURFACE = {'type': 'string', 'enum': ['characters', 'targets', 'voices', 'review']}
+CUTS = {'type': ['string', 'array'], 'items': {'type': 'integer'},
+        'description': 'Cut numbers or ranges: [3, 4] or "1-43, 50". Omit for every cut of the episode.'}
 TOOLS = [
-    ('framewise_episodes', tool_episodes, 'List Framewise episodes (id and name).', {}),
-    ('framewise_blocks', tool_blocks, 'Split an episode into blocks of cuts (future sequences, at most 180 s) with what each still needs.',
+    ('framewise_focus', tool_focus, 'Make one episode the one you work on from now on: finds it by project and episode (names, parts of names, '
+     'initials like "SBY", an episode number), opens an undoable session for your changes, and returns an overview: cuts, how many cuts '
+     'have each open item, sequences, running and failed jobs, the cast. Call it first whenever the person names an episode. Without '
+     'arguments it says which episode is in focus.',
+     {'episode': {'type': 'string', 'description': 'e.g. "Episode 3", "3", or "Episode 3 of Seishun Buta Yarou"'},
+      'project': {'type': 'string', 'description': 'the project (story) name, part of it, or its initials'}}),
+    ('framewise_cuts', tool_cuts, 'Check cuts across the episode: which cuts match a filter (where="unnamed_boxes", "keyframes_missing|target_frames_stale", '
+     '"summary_missing,!questions_open"; framewise_filters lists them all) and, for up to 15 cuts (or show="rows"), each cut\'s state: '
+     'boxes, keyframes, Target frames, results (missing/current/stale), open questions and speakers, running and failed jobs, what the '
+     'person edited by hand (by_person), and "open": the steps still open on the way to its Cut summary.',
+     {'cuts': CUTS, 'where': {'type': 'string'}, 'show': {'type': 'string', 'enum': ['auto', 'numbers', 'rows']},
+      'links': {'type': 'boolean', 'description': 'one app link per matched cut'},
+      'place': {'type': 'string', 'enum': ['analysis', 'characters', 'targets'], 'description': 'where the links open'}}),
+    ('framewise_filters', tool_filters, 'The filter names framewise_cuts and framewise_run accept (with meanings), the steps framewise_run queues and the goals of framewise_pending.', {}),
+    ('framewise_pending', tool_pending, 'What is still open on the way to a goal (default the Cut summary) for these cuts: the cuts already done, '
+     'the cuts grouped by their next step and by every open step, with who does each (app, person, running, failed). Use it for "what '
+     'is still missing / pending for ... of cuts X to Y".',
+     {'cuts': CUTS, 'goal': {'type': 'string', 'description': 'summary (default), consistency, beats, keyframe_analysis, first_frame, target_frames, ...'},
+      'per_cut': {'type': 'boolean', 'description': 'also each cut\'s own list (always when 20 cuts or fewer)'}, 'links': {'type': 'boolean'}}),
+    ('framewise_run', tool_run, 'Queue one app step on chosen cuts: boxes, recognize (the editor\'s "Detect characters": names first-frame boxes '
+     'again, keeps every name the person or an agent set), keyframes, target_frames (detect / detect again; keeps the person\'s boxes, names and '
+     'reviewed frames), first_frame, keyframe_analysis, visual, beats, consistency, summary. Give cuts and/or where. It queues only cuts '
+     'where the step is missing or stale (redo=true: also current ones), skips sequences, switched-off cuts and cuts already running, '
+     'with a reason each, and NEVER writes over a result the person edited by hand: those cuts come back under "protected" until you '
+     'asked the person and send overwrite_cuts with person_agreed. dry_run=true only plans.',
+     {'step': {'type': 'string'}, 'cuts': CUTS, 'where': {'type': 'string'}, 'redo': {'type': 'boolean'},
+      'overwrite_cuts': {'type': ['string', 'array'], 'items': {'type': 'integer'}}, 'person_agreed': {'type': 'string'},
+      'with_open_questions': {'type': 'boolean', 'description': 'summary: also where review questions are still open'},
+      'dry_run': {'type': 'boolean'}}, ['step']),
+    ('framewise_episodes', tool_episodes, 'List Framewise episodes (id and name), optionally only those matching query/project.',
+     {'query': {'type': 'string'}, 'project': {'type': 'string'}}),
+    ('framewise_blocks', tool_blocks, 'Block mode: split an episode into blocks of cuts (future sequences, at most 180 s) with what each still needs.',
      {'episode': {'type': 'string'}, 'max_seconds': {'type': 'number'}, 'status': {'type': 'boolean'}}),
-    ('framewise_start_block', tool_start_block, 'Start working one block: opens an agent run (all changes are undoable) and returns its status and what to do now.',
+    ('framewise_start_block', tool_start_block, 'Block mode only (run-block.sh, or when the person asks you to make a block ready for a sequence): '
+     'opens a block run (all changes are undoable) and returns its status and what to do now.',
      {'episode': {'type': 'string'}, 'from_cut': {'type': 'integer'}, 'to_cut': {'type': 'integer'}}, ['from_cut', 'to_cut']),
-    ('framewise_block_status', tool_block_status, 'What the current block still needs, per phase and cut, and do_now: the phase to work now with how.', {}),
+    ('framewise_block_status', tool_block_status, 'Block mode: what the current block still needs, per phase and cut, and do_now: the phase to work now with how.', {}),
     ('framewise_cast', tool_cast, 'The characters of the episode\'s project: exact names and short descriptions.', {'episode': {'type': 'string'}}),
     ('framewise_cut', tool_cut, 'One cut\'s compact packet for a surface: characters (first-frame boxes B1…), targets (Target frames F1…, colours), '
      'voices (lines L1… with voice scores and who the picture shows speaking), review (consistency questions with options).',
@@ -1045,15 +1324,17 @@ TOOLS = [
      'recolour{frame,colour,to} move_box{frame,colour,xyxy} add_box{frame,xyxy,colour?} promote|reject|split{candidate,colour?} merge{colour,into}. '
      'voices: speaker{lines:[L1..],character} leave{lines}. review: {question,option}. Every action takes "why". Refusals come back with a reason.',
      {**CUT, 'surface': SURFACE, 'actions': {'type': 'array', 'items': {'type': 'object'}}, 'dry_run': {'type': 'boolean'}}, ['cut', 'surface', 'actions']),
-    ('framewise_queue', tool_queue_checked, 'Queue app work for the block: prepare_cuts (boxes, recognition, Target frames, cast rules), evaluate (visual, beats, consistency), '
+    ('framewise_queue', tool_queue_checked, 'Block mode only (use framewise_run otherwise). Queue app work for the block: prepare_cuts (boxes, recognition, Target frames, cast rules), evaluate (visual, beats, consistency), '
      'summaries (Cut summaries), detect_again (Target frames of cut/cuts again after a first-frame edit), or one of boxes, characters, recognize, '
      'target_frames, cast_rules, visual, beats, consistency.',
      {'step': {'type': 'string'}, 'from_cut': {'type': 'integer'}, 'to_cut': {'type': 'integer'},
       'cut': {'type': 'integer', 'description': 'detect_again: one cut'}, 'cuts': {'type': 'array', 'items': {'type': 'integer'}}}, ['step']),
-    ('framewise_wait', tool_wait, 'Wait until no job works on the block (checks every 15 s, up to timeout_seconds, default 600).', {'timeout_seconds': {'type': 'integer'}}),
-    ('framewise_undo', tool_undo, 'Undo one decision (decision_id) or the whole block run (whole_run=true). Refused when the person changed it since.',
+    ('framewise_wait', tool_wait, 'Wait until no job works on these cuts (default: the cuts framewise_run queued last; in block mode the block). '
+     'Checks every 15 s, up to timeout_seconds (default 600). Returns what still runs and what failed.',
+     {'cuts': CUTS, 'timeout_seconds': {'type': 'integer'}}),
+    ('framewise_undo', tool_undo, 'Undo one decision (decision_id) or everything this session or block run applied (whole_run=true). Refused when the person changed it since.',
      {'decision_id': {'type': 'string'}, 'whole_run': {'type': 'boolean'}}),
-    ('framewise_finish_block', tool_finish_block, 'Close the block run with a summary; returns what is left and one link per cut still needing work.',
+    ('framewise_finish_block', tool_finish_block, 'Block mode: close the block run with a summary; returns what is left and one link per cut still needing work.',
      {'summary': {'type': 'string'}}, ['summary']),
     ('framewise_comfy_health', tool_comfy_health, 'Is ComfyUI up, and how much VRAM is free on the RTX.', {}),
 ]
@@ -1062,8 +1343,11 @@ def tool_list():
     for entry in TOOLS:
         name, _function, description, properties = entry[:4]
         required = entry[4] if len(entry) > 4 else []
-        extra = {'episode': {'type': 'string', 'description': 'Episode id (default: the started block\'s)'},
-                 'outside_block': {'type': 'boolean'}} if 'cut' in properties else {}
+        extra = {}
+        if name not in ('framewise_focus', 'framewise_episodes', 'framewise_comfy_health') and 'episode' not in properties:
+            extra['episode'] = {'type': 'string', 'description': 'Episode id (default: the one in focus)'}
+        if 'cut' in properties:
+            extra['outside_block'] = {'type': 'boolean', 'description': 'block mode: read a cut outside the block'}
         tools.append({'name': name, 'description': description,
                       'inputSchema': {'type': 'object', 'properties': {**properties, **extra}, 'required': required}})
     return tools
@@ -1126,7 +1410,10 @@ def main():
                 respond(message_id, {'protocolVersion': (message.get('params') or {}).get('protocolVersion') or PROTOCOL,
                                      'capabilities': {'tools': {'listChanged': False}},
                                      'serverInfo': {'name': 'framewise-review', 'version': '1.0.0'},
-                                     'instructions': 'Framewise review agent tools. Start with framewise_blocks, then framewise_start_block and follow do_now.'})
+                                     'instructions': ('Framewise review agent tools. When the person names an episode, call framewise_focus first; '
+                                                      'then framewise_cuts / framewise_pending to check, framewise_run to queue a step on chosen '
+                                                      'cuts, framewise_cut + framewise_apply for one cut\'s boxes, Target frames, speakers and '
+                                                      'answers. Block mode (framewise_start_block) only when asked to make a block ready.')})
             elif method == 'tools/list':
                 respond(message_id, {'tools': tool_list()})
             elif method == 'tools/call':

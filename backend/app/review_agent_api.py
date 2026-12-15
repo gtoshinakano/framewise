@@ -7,7 +7,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import agent_log, db, review_agent, review_decisions
+from . import agent_log, db, review_agent, review_agent_cuts, review_decisions, worker
 
 router = APIRouter()
 
@@ -16,10 +16,28 @@ Surface = Literal['characters', 'targets', 'voices', 'review']
 
 class ReviewRunStart(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    from_cut: int = Field(ge=1, description='First cut number of the block (inclusive).')
-    to_cut: int = Field(ge=1, description='Last cut number of the block (inclusive).')
+    from_cut: int | None = Field(default=None, ge=1, description='First cut number of the block (inclusive); omit for a session over the whole episode.')
+    to_cut: int | None = Field(default=None, ge=1, description='Last cut number of the block (inclusive); omit for a session over the whole episode.')
     agent: str = Field(default='omp-reviewer', max_length=80)
     model: str | None = Field(default=None, max_length=200, description='The model that decides (provenance only).')
+
+
+class ReviewQueueRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    step: str = Field(description=f"One of {', '.join(review_agent_cuts.STEP_HELP)}.")
+    cuts: list[int] | str | None = Field(default=None, description='Cut numbers or ranges ("1-43, 50"); omitted: every cut of the episode.')
+    where: str | None = Field(default=None, max_length=400, description='Only cuts passing these filters ("a,b" both, "a|b" either, "!a" not).')
+    redo: bool = Field(default=False, description='Also write again where the result is current.')
+    overwrite_cuts: list[int] | str | None = Field(default=None, description="Cuts where the person agreed to replace their hand-edited result.")
+    with_open_questions: bool = Field(default=False, description='summary: also on cuts whose review questions are still open.')
+    dry_run: bool = Field(default=False, description='Plan only: what would be queued and why the rest is skipped.')
+
+
+def _numbers(value):
+    try:
+        return review_agent_cuts.parse_cuts(value)
+    except review_agent_cuts.Refused as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 class ReviewActions(BaseModel):
@@ -86,15 +104,78 @@ def get_references(episode_id: str, character: str, exclude_cut: str | None = No
     return _read(work)
 
 
-@router.post('/api/episodes/{episode_id}/review-agent/runs', summary='Start a review agent run over a block (groups its decisions for undo)')
+@router.post('/api/episodes/{episode_id}/review-agent/runs', summary='Start a review agent run over a block or a whole-episode session (groups its decisions for undo)')
 def start_run(episode_id: str, body: ReviewRunStart):
+    if (body.from_cut is None) != (body.to_cut is None):
+        raise HTTPException(422, 'Give both from_cut and to_cut for a block, or neither for a session over the episode')
+    if body.from_cut is not None and body.to_cut < body.from_cut:
+        raise HTTPException(422, 'to_cut must not come before from_cut')
+    purpose = f'review block {body.from_cut}-{body.to_cut}' if body.from_cut is not None else 'review session (cuts the person asks about)'
     with db.connect() as conn:
         conn.execute('BEGIN IMMEDIATE')
         if not agent_log.episode_exists(conn, episode_id):
             raise HTTPException(404, 'Episode not found')
-        run_id = agent_log.start_run(conn, episode_id, agent=body.agent, purpose=f'review block {body.from_cut}-{body.to_cut}',
+        run_id = agent_log.start_run(conn, episode_id, agent=body.agent, purpose=purpose,
                                      policy={'tier': review_agent.TIER, 'from_cut': body.from_cut, 'to_cut': body.to_cut, 'model': body.model})
     return {'id': run_id, 'episode_id': episode_id, 'from_cut': body.from_cut, 'to_cut': body.to_cut}
+
+
+@router.get('/api/episodes/{episode_id}/review-agent/cuts', summary='Every cut (or the ones named) with what is done, missing, stale, open, running, failed and edited by hand')
+def get_cuts(episode_id: str, cuts: str | None = None, where: str | None = None, rows: bool = True):
+    numbers = _numbers(cuts)
+
+    def work(conn):
+        found = review_agent_cuts.table(conn, episode_id, numbers)
+        test = review_agent_cuts.matcher(where)
+        matched = [row for row in found['cuts'] if test(row)]
+        answer = {'episode': found['episode'], 'cuts_checked': len(found['cuts']), 'where': where, 'matched': review_agent_cuts.ranges(row['cut'] for row in matched),
+                  'count': len(matched), 'counts': review_agent_cuts.counts(found['cuts']), 'episode_jobs': found['episode_jobs']}
+        if rows:
+            for row in matched:  # the steps still open on the way to the Cut summary, in order
+                if not row.get('analysis_off'):
+                    row['open'] = [f"{item['step']}:{item['state']}/{item['by']}" for item in review_agent_cuts.pending(row)]
+            answer['cuts'] = matched
+        return answer
+    return _read(work)
+
+
+@router.get('/api/episodes/{episode_id}/review-agent/filters', summary='The filter names get_cuts and the queue accept, with their meaning')
+def get_filters(episode_id: str):
+    return {'filters': {name: meaning for name, (meaning, _test) in review_agent_cuts.FILTERS.items()},
+            'steps': review_agent_cuts.STEP_HELP, 'goals': {step: label for step, label, _by in review_agent_cuts.CHAIN},
+            'syntax': '"a,b": both; "a|b": either; "!a": not'}
+
+
+@router.get('/api/episodes/{episode_id}/review-agent/pending', summary='Per cut, every step still open on the way to a goal (default the Cut summary)')
+def get_pending(episode_id: str, goal: str = 'summary', cuts: str | None = None):
+    numbers = _numbers(cuts)
+    return _read(lambda conn: review_agent_cuts.pending_report(review_agent_cuts.table(conn, episode_id, numbers)['cuts'], goal))
+
+
+@router.get('/api/episodes/{episode_id}/review-agent/activity', summary='Queued and running work and failures on these cuts (light, for waiting)')
+def get_activity(episode_id: str, cuts: str | None = None):
+    numbers = _numbers(cuts)
+    return _read(lambda conn: (review_agent.episode_row(conn, episode_id), review_agent_cuts.activity(conn, episode_id, numbers))[1])
+
+
+@router.post('/api/episodes/{episode_id}/review-agent/queue', summary="Queue one step for chosen cuts: only where it is missing or stale, never over the person's hand edits unless named")
+def post_queue(episode_id: str, body: ReviewQueueRequest):
+    numbers, overwrite = _numbers(body.cuts), _numbers(body.overwrite_cuts) or []
+    with db.connect() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        try:
+            review_agent.episode_row(conn, episode_id)
+            result = review_agent_cuts.queue(conn, episode_id, body.step, numbers, where=body.where, redo=body.redo, overwrite=overwrite,
+                                             with_open_questions=body.with_open_questions, dry_run=body.dry_run)
+        except KeyError as exc:
+            raise HTTPException(404, f'{exc.args[0] if exc.args else "item"} not found') from exc
+        except review_agent.Refused as exc:
+            raise HTTPException(409, str(exc)) from exc
+        if body.dry_run:
+            conn.rollback()
+    if result.get('job_ids'):
+        worker.wake_event.set()
+    return result
 
 
 @router.get('/api/cuts/{cut_id}/review-agent/picture', response_class=Response,

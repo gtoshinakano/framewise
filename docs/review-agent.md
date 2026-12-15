@@ -1,9 +1,16 @@
 # Review agent (OMP, OpenRouter, ComfyUI)
 
-The review agent does the checks a person did by eye, one **block** of cuts at a time, until the block is ready to
-become a sequence: character boxes (name the people who matter, remove secondary people and duplicates, split two
-people in one box, fix Target frames), speakers of the transcript lines, the consistency review's questions, and
-queueing the stages between them (prepare cuts, evaluate, Cut summaries). It runs in OMP. Since 2026-12-14 (afternoon) no
+The review agent does the checks a person did by eye: character boxes (name the people who matter, remove secondary
+people and duplicates, split two people in one box, fix Target frames), speakers of the transcript lines, the
+consistency review's questions, and queueing the app's steps. It works in two ways:
+
+- **For the person** (default, `chat.sh`, since 2026-12-15): the person names an episode and asks things in their own
+  words; the agent checks any cuts of the episode, queues one step on exactly the cuts that need it, does the manual work
+  on the cuts it is asked about, and never replaces the person's own work without asking. See *Working with the person*.
+- **Block mode** (`run-block.sh`): one **block** of cuts at a time, in a fixed phase order, until the block is ready to
+  become a sequence.
+
+It runs in OMP. Since 2026-12-14 (afternoon) no
 OpenRouter credit is spent by default: the deciding model is the global omp's default model (since 2026-12-14 evening
 the profile has exactly the global omp's providers and models; today `qwen4-chopper`, LuceQwen4 on chopper's Magnitude
 proxy) and `framewise_look`/`framewise_compare` ask the Magnitude proxy on chopper (`:8087`, the model it has loaded). The first live runs below used `upstage/solar-mini-4-5` and
@@ -14,20 +21,23 @@ Built 2026-12-14. Parts:
 | Part | Where | Runs in |
 |---|---|---|
 | Blocks, readiness, per-cut packets, sheets, undoable actions | `backend/app/review_agent.py` | API (`video-analyzer`) |
+| Episode-wide cut table, filters, pending-for-a-goal, step queueing for chosen cuts | `backend/app/review_agent_cuts.py` | API |
 | HTTP routes | `backend/app/review_agent_api.py` | API |
-| MCP server (19 tools, stdlib, stdio) | `scripts/review-agent/framewise_review_mcp.py` | the OMP host |
+| MCP server (24 tools, stdlib, stdio) | `scripts/review-agent/framewise_review_mcp.py` | the OMP host |
 | Tight boxes from SAM3 masks (stdlib) | `scripts/review-agent/box_refine.py` | the OMP host |
 | ComfyUI checks + workflows | `scripts/review-agent/comfy_tools.py`, `workflows/*.json` | ComfyUI on the RTX 4060 Ti |
 | OMP profile template, instructions | `scripts/review-agent/omp/` (`config.yml`, `mcp.json`, `REVIEWER.md`) | `~/.omp/profiles/framewise-review/` |
-| Install, run one block | `scripts/review-agent/setup-profile.sh`, `run-block.sh` | host |
+| Install, talk to it, run one block | `scripts/review-agent/setup-profile.sh`, `chat.sh`, `run-block.sh` | host |
 
 ## Run it
 
 ```sh
-scripts/review-agent/setup-profile.sh                       # run-block.sh runs it every time; by hand before interactive use
-scripts/review-agent/run-block.sh <episode id> 12 30        # headless; transcript in scripts/review-agent/runs/
-omp --profile framewise-review --append-system-prompt scripts/review-agent/omp/REVIEWER.md   # interactive
+scripts/review-agent/chat.sh                                # interactive: "work on Episode 3 of Seishun Buta Yarou", then ask
+scripts/review-agent/chat.sh "Work on SBY episode 3"        # the same, with a first message
+scripts/review-agent/run-block.sh <episode id> 12 30        # block mode, headless; transcript in scripts/review-agent/runs/
 ```
+
+Both run `setup-profile.sh` first (it refreshes the profile from the global omp).
 
 Environment: `FW_AGENT_MODEL` (default the global omp's `modelRoles.default`), `FW_MAX_TIME` (45m), `FW_THINKING` (off);
 the MCP server's `FRAMEWISE_URL`, `COMFY_URL` and `FW_LOOK_*` are set in `omp/mcp.json`.
@@ -63,6 +73,62 @@ box when asked) with the question to `FW_LOOK_MODEL` and returns its words (meas
 $0.0001 per look on `qwen/qwen4-35b-a3b`, which counted the two people of a merged box correctly where
 `google/gemma-4-26b-a4b-it` got the hair colours wrong). A model that can see could get the sheets directly later
 (the routes already serve them).
+
+## Working with the person (2026-12-15)
+
+Block mode made the agent walk a fixed phase order over consecutive cuts; asked anything else it had to bend the block
+workflow to reach it (queue whole ranges, re-run steps that were done), and in doing so it once wrote over work the
+person had done by hand. Working for the person replaces that with an episode in focus and tools over any cuts:
+
+| Person says | Agent calls |
+|---|---|
+| "From now on work on Episode 3 of Seishun Buta Yarou" | `framewise_focus(episode, project)` (names, parts, initials such as "SBY", numbers; it asks when several match): an undoable session run for the episode and an overview (cuts, `cuts_with` per filter, sequences, running and failed jobs, cast) |
+| "Check all first frames; trigger character detection where boxes are unknown" | `framewise_cuts(where="unnamed_boxes")`, then `framewise_run(step="recognize", where="unnamed_boxes")` |
+| "Cuts without keyframes, or stale: trigger target frames and character detection" | `framewise_cuts(where="keyframes_missing\|keyframe_analysis_missing\|keyframe_analysis_stale")` (it says which filter found which cuts), then `framewise_run("recognize", cuts)` and `framewise_run("target_frames", cuts)` in that order (a Target-frames job waits for the cut's queued recognition) |
+| "What is still pending for the Cut summary of cuts 1 to 43" | `framewise_pending(cuts="1-43")`: done cuts, the rest grouped by next step and by every open step, with who does each (`app`, `person`, `running`, `failed`) |
+
+**The cut table** (`review_agent_cuts.table`, `GET /api/episodes/{id}/review-agent/cuts?cuts=&where=&rows=`): one row per
+active cut with `boxes` (`state` done/incomplete/missing/stale, `count`, `unnamed`, `auto`, `agent`, `person`), `keyframes`
+(selection `current`/`stale` (other boundaries)/`missing`, `hand_picked`), `target_frames` (`current`/`stale` + `reason`/`missing`,
+`review` flagged frames, `unnamed` colours, `person_boxes`), `results` per step (`first_frame`, `keyframe_analysis` (or `video`
+for a cut analysed before keyframes), `beats` (stale when older than the keyframe analysis), `consistency`, `summary`: `missing`,
+`current`, `stale`), `questions.open`, `voices_open`, `contradictions`, `jobs` (step → queued/running), `failed`, `held`
+(cut_readiness reasons), `sequence`, `analysis_off`, `by_person` (hand-edited results, labels and boxes the person set,
+hand-picked keyframes, saved answers) and `open` (the steps still open on the way to the Cut summary). About 3 s for 369
+cuts on the live data. **Filters** (`FILTERS`, `GET .../review-agent/filters`): `unnamed_boxes`, `auto_labels`,
+`boxes_missing`, `no_boxes`, `keyframes_missing`, `keyframes_stale`, `target_frames_missing|stale|review`,
+`first_frame_missing|stale`, `keyframe_analysis_missing|stale`, `beats_missing|stale`, `consistency_missing|stale`,
+`questions_open`, `summary_missing|stale|done`, `voices_open`, `picture_contradictions`, `stale`, and the cut facts
+`analysis_off`, `in_sequence`, `no_characters`, `person_edited`, `running`, `failed`; `"a,b"` both, `"a|b"` either, `"!a"`
+not. A cut whose analysis is switched off never matches a work filter.
+
+**Pending** (`pending`, `pending_report`, `GET .../review-agent/pending?goal=summary&cuts=`): the chain boxes → names →
+keyframe selection → Target frames → Target frames review → speakers → first frame → keyframe analysis → beats →
+consistency → answers → Cut summary, cut at the goal; each open step with `by` (`app`, `person`, `running` when a queued job
+will settle it, `failed` with the error).
+
+**Queueing** (`queue`, `POST .../review-agent/queue {step, cuts, where, redo, overwrite_cuts, with_open_questions,
+dry_run}`): steps `boxes` (only cuts whose detection never finished: never again over finished boxes), `recognize` (the
+per-cut *Detect characters*: `anime_bulk.enqueue(recognize, rerun)`, manual and agent labels stay), `keyframes`
+(`keyframes.ensure_selection`), `target_frames` (`queue_targets` per cut: the person's boxes are anchors, reviewed frames stay
+reviewed), `first_frame`, `keyframe_analysis`, `visual` (one `insert_visual_job` for the chosen cuts), `beats`,
+`consistency`, `summary` (`main.run_text_batch` with exactly those cuts). A cut is queued only when the step is missing or
+stale there (`redo` also current), never in a sequence, with analysis off, while a job of that step is queued or running,
+or before its input exists (beats without keyframe analysis, a review without first frame and motion, a summary without a
+review); a summary waits for open review questions unless `with_open_questions`. **A result the person edited by hand
+(origin other than `model`) is never written again**: the cut is listed in `protected` with `would_replace` until the
+request names it in `overwrite_cuts`. The MCP's `framewise_run` adds the person's side: it refuses an `overwrite_cuts` cut it
+has not first seen listed as protected in this session, refuses without `person_agreed` (their words), and refuses every
+overwrite in block mode (no person to ask). Live data: 26 Cut summaries are hand edits today. 409 while cuts are still being
+detected (numbers can change). `GET .../review-agent/activity?cuts=` is the light poll `framewise_wait` uses.
+
+**Session run**: `POST .../review-agent/runs` without `from_cut`/`to_cut` opens a session run (purpose "review session");
+`framewise_focus` opens one per episode and finishes the previous one on a switch; every `framewise_apply` lands in it, so
+`framewise_undo(whole_run=true)` reverses the session. Block tools refuse in a session (`framewise_queue` points at
+`framewise_run`, `framewise_finish_block` has nothing to finish) and the block's cut-range limit does not apply.
+
+Tests: `tests/test_review_agent_cuts.py` (backend), `tests/test_review_agent_mcp.py` (stdlib: episode matching, session
+guards; `python3 -m unittest tests.test_review_agent_mcp`). Not yet run by the agent in a live chat.
 
 ## Blocks and phases
 
@@ -287,5 +353,9 @@ pair of labels the person had set on cut 65 (B1 is Rio, B2 is Sakuta from behind
 - A new ComfyUI check: a workflow JSON in `workflows/` and a function in `comfy_tools.py`.
 - A new action: a branch in the surface's `_…_action` in `review_agent.py` that logs one decision with an undo.
 - A new phase or need: `NEED_PHASE`/`STALE_PHASE` and `PHASE_GUIDE` (MCP server) for its instructions.
+- A new filter: an entry in `review_agent_cuts.FILTERS` (a work filter is false on cuts with analysis off unless it is in
+  `CUT_FACTS`). A new step for `framewise_run`: `STEP_HELP`, `WRITES` (the results it writes again, for protection),
+  `COVERED_BY`, a branch in `_needs`, `_ready` and `_queue`.
 
-Tests: `tests/test_review_agent.py`. API changes: reload `video-analyzer`. Script changes need no reload.
+Tests: `tests/test_review_agent.py`, `tests/test_review_agent_cuts.py`, `tests/test_review_agent_mcp.py`. API changes:
+reload `video-analyzer`. Script changes need no reload.

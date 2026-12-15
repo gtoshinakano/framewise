@@ -2,7 +2,8 @@
 # Install (or refresh) the OMP profile "framewise-review" from scripts/review-agent/omp/.
 # The profile lives in ~/.omp/profiles/framewise-review/agent/; sessions and history stay separate from the default
 # profile, but its providers and models are the global omp's:
-#   * ~/.omp/agent/models.yml (every custom provider, model and key) is linked in, because a profile does not read it;
+#   * ~/.omp/agent/models.yml (every custom provider, model and key) and ~/.omp/agent/.env (keys named by variable)
+#     are linked in, because a profile does not read them;
 #   * the global model settings (default and other roles, presets, tags, enabled/disabled, provider order, fallback
 #     chains) are copied into the profile's config.yml, with omp/config.yml on top (it sets no model by default).
 # run-block.sh calls this before every run, so a model chosen in the global omp is the agent's next run's model.
@@ -50,6 +51,13 @@ if [ -f "$MODELS" ]; then
   echo "models: $DEST/models.yml -> $MODELS"
 else
   echo "warning: $MODELS not found; the profile only knows OMP's built-in providers" >&2
+fi
+# Provider keys that models.yml names by variable (e.g. NVIDIA_API_KEY) live in the global ~/.omp/agent/.env, which a
+# profile does not read either; without it the variable name itself goes out as the bearer token (401 "Invalid JWT").
+ENVFILE="${OMP_ENV_FILE:-$HOME/.omp/agent/.env}"
+if [ -f "$ENVFILE" ]; then
+  ln -sfn "$ENVFILE" "$DEST/.env"
+  echo "env: $DEST/.env -> $ENVFILE"
 fi
 echo "framewise-review profile installed in $DEST"
 echo "MCP server: $REPO/scripts/review-agent/framewise_review_mcp.py"
