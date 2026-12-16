@@ -218,7 +218,7 @@ function plan(state, wanted, framesWanted, mode, allowUnmatched) {
   if (!chosen) return actions
   if (!chosen.character_name) { actions.push({ kind: 'person', why: `the first screen's person (colour ${chosen.slot + 1}) has no name: a person names them, then this runs with --character` }); return actions }
   actions.push({ kind: 'character', slot: chosen.slot, name: chosen.character_name })
-  const limit = state.max_boxes ?? 3
+  const limit = state.max_boxes ?? 8
   for (const frame of state.list) {
     if (frame.index === 1) continue            // the mirrored opening frame is edited in the other tab
     if (frame.boxes.some(box => box.slot === chosen.slot)) continue

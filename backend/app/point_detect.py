@@ -84,17 +84,21 @@ def clamp(box, size):
 
 
 def detect(image, point, existing, detector):
-    """``{box, score, pass}`` for the person under ``point`` in a PIL image, or None."""
+    """``{box, score, pass}`` for the person under ``point`` in a PIL image, or None.
+
+    The box is chosen among AniRef's own boxes (a click near a limb still lands inside), then tightened like every
+    automatic detection (``anime_models.tighten``) against the whole frame, so a crop's edge is not a frame edge."""
+    from .anime_models import tighten
     size = list(image.size)
-    found = detector.detect([image], confidence=CONFIDENCE, scores=True)[0]
+    found = detector.detect([image], confidence=CONFIDENCE, scores=True, tight=False)[0]
     chosen = pick(found, point, existing, 'full')
     if not chosen:
         crop = crop_around(point, size)
-        found = detector.detect([image.crop(tuple(crop))], confidence=CONFIDENCE, scores=True)[0]
+        found = detector.detect([image.crop(tuple(crop))], confidence=CONFIDENCE, scores=True, tight=False)[0]
         chosen = pick([(uncrop(box, crop), score) for box, score in found], point, existing, 'crop')
     if not chosen:
         return None
-    box = clamp(chosen['box'], size)
+    box = clamp(tighten(chosen['box'], size), size)
     if box[2] - box[0] < 4 or box[3] - box[1] < 4:
         return None
     return {**chosen, 'box': box}

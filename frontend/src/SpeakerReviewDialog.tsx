@@ -1,0 +1,319 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { ArrowLeft, ArrowRight, Check, Pause, Play, RotateCcw, UserX, X } from 'lucide-react'
+import { api, mediaUrl, type Cut, type TranscriptSegment, type Waveform } from './api'
+import { CharacterGrid } from './CharacterGrid'
+import { useCharacterPictures } from './CharacterSelect'
+import { CutWaveform } from './CutWaveform'
+import { IconButton, Switch } from './EditorUi'
+import { usePref } from './layoutPrefs'
+import { contiguousRange, speakerColor, speakerConfidence, stamp, type Span } from './lineEditView'
+import { chosenCharacter, useCharacters } from './runCache'
+import {
+  buildQueue, byParent, currentLines, cutAt, gridOrder, lineCounts, nextWaiting, openOfVoice, remapQueue, resolveLine,
+  startIndex, suggestedCharacters, tileForCode, wantsLook, windowAround, withSaved,
+} from './speakerQueueView'
+import { useToast } from './Toasts'
+import { TranscriptLines } from './TranscriptLines'
+import { NEW_CARD, nextCardTitle } from './unregisteredView'
+import { bodyOf, loadPeaks, useLineEdits, useLinePlayer, useWaveformPeaks } from './useLineEdits'
+import { useEvent } from './useEvent'
+
+type Props = {
+  episodeId: string
+  projectId: string
+  transcript: TranscriptSegment[]
+  /** Active cuts in timeline order. */
+  cuts: Cut[]
+  waveform: Waveform | null
+  hasAudio: boolean
+  preparing: boolean
+  /** The line to start at; else the first waiting line after `time`. */
+  start: string | null
+  time: number
+  onClose: () => void
+  /** The line on screen, for the address. */
+  onLine: (lineId: string | null) => void
+  onChanged: () => void
+  onOpenCut: (cut: Cut) => void
+}
+
+const PAD = 0.25
+const frameUrl = (cut: Cut, time: number) => `/api/cuts/${cut.id}/boundary-preview-frame?time=${time.toFixed(3)}`
+const typing = (target: EventTarget | null) => { const element = target as HTMLElement | null; return !!element && (element.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(element.tagName)) }
+
+/**
+ * Speaker review: one transcript line at a time. Arriving plays the line; a key (or a click on a face) names the speaker and
+ * moves on to the next line that still waits. The lines around it can be retimed, split, merged and edited like in the cut
+ * dialog (useLineEdits.ts). Saves show at once: the dialog follows each new revision itself and does not wait for the
+ * transcript to reload.
+ */
+export function SpeakerReviewDialog({ episodeId, projectId, transcript, cuts, waveform, hasAudio, preparing, start, time, onClose, onLine, onChanged, onOpenCut }: Props) {
+  const toast = useToast()
+  const characters = useCharacters(projectId)
+  const pictures = useCharacterPictures(projectId)
+  const names = useMemo(() => new Map(characters.map(item => [item.id, item.title])), [characters])
+  const [medium, setMedium] = usePref('speakerReview.medium', false)
+  const [autoplay, setAutoplay] = usePref('speakerReview.autoplay', true)
+
+  // Saves made here, until the reloaded transcript has them (speakerQueueView.resolveLine).
+  // `sources`: the ids each saved revision replaced, to tell when the transcript has moved past it.
+  type Local = { swap: Map<string, TranscriptSegment | null>; saved: Map<string, TranscriptSegment>; sources: Map<string, string[]> }
+  const [local, setLocal] = useState<Local>(() => ({ swap: new Map(), saved: new Map(), sources: new Map() }))
+  const current = useMemo(() => currentLines(transcript), [transcript])
+  const lines = useMemo(() => withSaved(current, local.swap, local.saved), [current, local])
+  const byId = useMemo(() => new Map(current.map(line => [line.id, line])), [current])
+  const children = useMemo(() => byParent(current), [current])
+  const resolve = useCallback((id: string) => resolveLine(id, byId, children, local.swap, local.saved), [byId, children, local])
+
+  // The queue is taken once (and again when "check" lines are switched on or off), so settled lines stay reachable.
+  const [queue, setQueue] = useState<string[]>([])
+  const [index, setIndex] = useState(0)
+  const built = useRef<boolean | null>(null)
+  useEffect(() => {
+    if (!transcript.length || built.current === medium) return
+    const here = built.current === null ? start : queue[index] ? resolve(queue[index])?.id ?? null : null
+    built.current = medium
+    const next = buildQueue(lines, medium, here)
+    setQueue(next)
+    setIndex(startIndex(next, new Map(lines.map(item => [item.id, item])), here, time))
+  }, [transcript.length > 0, medium])
+
+  const line = queue[index] ? resolve(queue[index]) : null
+  useEffect(() => { onLine(line?.id ?? null) }, [line?.id])
+  const at = line ? lines.findIndex(item => item.id === line.id) : -1
+  const view = useMemo<Span>(() => at >= 0 ? windowAround(lines, at) : { start: 0, end: 1 }, [lines, at])
+  const shown = useMemo(() => lines.filter(item => item.start_time < view.end && item.end_time > view.start), [lines, view])
+  const bounds = useMemo(() => ({ start_time: view.start, end_time: view.end }), [view])
+  const cut = line ? cutAt(cuts, (line.start_time + line.end_time) / 2) : null
+  const waiting = useMemo(() => queue.reduce((count, id) => { const item = resolve(id); return count + (item && wantsLook(item, medium) ? 1 : 0) }, 0), [queue, resolve, medium])
+
+  const latest = useRef({ queue, index, resolve }); latest.current = { queue, index, resolve }
+  const replace = useCallback((old: TranscriptSegment[], next: TranscriptSegment[]) => {
+    setLocal(state => {
+      const swap = new Map(state.swap), saved = new Map(state.saved), sources = new Map(state.sources)
+      old.forEach((item, position) => swap.set(item.id, next[position] ?? next[0] ?? null))
+      for (const item of next) { saved.set(item.id, item); sources.set(item.id, old.map(source => source.id)) }
+      return { swap, saved, sources }
+    })
+    // The queue keeps time order, and the line on screen stays on screen (or its first replacement does).
+    const list = latest.current.queue, at = latest.current.index, here = list[at]
+    const timeOf = (id: string) => next.find(item => item.id === id)?.start_time ?? latest.current.resolve(id)?.start_time
+    const updated = remapQueue(list, old.map(item => item.id), next.map(item => item.id), timeOf)
+    if (updated === list) return
+    const replacedHere = old.some(item => item.id === here)
+    const position = replacedHere ? updated.findIndex(id => next.some(item => item.id === id)) : updated.indexOf(here)
+    setQueue(updated)
+    setIndex(position >= 0 ? position : Math.max(0, Math.min(at, updated.length - 1)))
+  }, [])
+  // What the reloaded transcript has caught up with is dropped: a saved revision once it is current, or once the lines it
+  // replaced are gone without it (changed again elsewhere); a swap once its old line is gone.
+  useEffect(() => {
+    setLocal(state => {
+      if (!state.saved.size && !state.swap.size) return state
+      const keep = ([id]: [string, unknown]) => !byId.has(id) && (state.sources.get(id) ?? []).some(source => byId.has(source))
+      const saved = new Map([...state.saved].filter(entry => keep(entry) || (!byId.has(entry[0]) && !(state.sources.get(entry[0]) ?? []).length)))
+      const swap = new Map([...state.swap].filter(([id]) => byId.has(id)))
+      if (saved.size === state.saved.size && swap.size === state.swap.size) return state
+      return { swap, saved, sources: new Map([...state.sources].filter(([id]) => saved.has(id))) }
+    })
+  }, [byId])
+
+  const edits = useLineEdits({ episodeId, lines: shown, view, bounds, names, onChanged, onReplaced: replace })
+  const { draft, setDraft, setSelected, live } = edits
+
+  // Playback.
+  const audioAvailable = hasAudio && !preparing
+  const player = useLinePlayer()
+  const { bars, fine } = useWaveformPeaks(episodeId, view, audioAvailable, waveform)
+  const playLine = useCallback(() => { if (line) player.playFrom(Math.max(0, line.start_time - PAD), line.end_time + PAD) }, [line, player.playFrom])
+  // The playhead: where playback stopped or the waveform was clicked; before any of that, the line's start.
+  const playhead = player.time > 0 ? player.time : line?.start_time ?? view.start
+  const playFromPlayhead = useCallback(() => {
+    const from = playhead >= view.start && playhead < view.end - 0.05 ? playhead : line?.start_time ?? view.start
+    player.playFrom(from, view.end)
+  }, [playhead, view, line, player.playFrom])
+  const arrived = useRef<string | null>(null)
+  useEffect(() => {
+    // Keyed by the line, not its position: a line added before it shifts the position without arriving anywhere.
+    const key = queue[index] ?? ''
+    if (!line || arrived.current === key) return
+    arrived.current = key
+    setDraft(null); setSelected([line.id])
+    if (autoplay && audioAvailable) playLine(); else { player.stop(); player.seek(line.start_time, null) }
+  }, [index, queue[index], !!line])
+  // The next waiting line's waveform and frame are fetched ahead, so moving on shows them at once.
+  useEffect(() => {
+    const following = nextWaiting(queue.length, index, position => { const item = resolve(queue[position]); return !!item && wantsLook(item, medium) })
+    const item = following === null ? null : resolve(queue[following])
+    if (!item) return
+    const position = lines.findIndex(entry => entry.id === item.id)
+    if (position >= 0 && audioAvailable) void loadPeaks(episodeId, windowAround(lines, position))
+    const target = cutAt(cuts, (item.start_time + item.end_time) / 2)
+    if (target) new Image().src = frameUrl(target, (item.start_time + item.end_time) / 2)
+  }, [index, queue])
+
+  const pending = useRef(new Set<string>())
+  const go = (position: number | null) => { if (position !== null && position >= 0 && position < queue.length) setIndex(position) }
+  const next = () => go(nextWaiting(queue.length, index, position => { const item = resolve(queue[position]); return !!item && wantsLook(item, medium) && !pending.current.has(item.id) }))
+
+  // Saving a speaker moves on at once; the request finishes in the background.
+  const [busy, setBusy] = useState(false)
+  async function putSpeaker(target: TranscriptSegment, characterId: string | null, leftUnknown = false) {
+    pending.current.add(target.id)
+    try {
+      const result = await api<TranscriptSegment>(`/transcript-segments/${encodeURIComponent(target.id)}`, { method: 'PUT', body: JSON.stringify({ ...bodyOf(target), character_context_id: characterId, left_unknown: leftUnknown }) })
+      replace([target], [result]); onChanged()
+      return true
+    } catch (err) {
+      const position = queue.findIndex(id => resolve(id)?.id === target.id)
+      toast({ tone: 'error', message: `Line at ${stamp(target.start_time)} was not saved: ${(err as Error).message}`, action: position >= 0 ? { label: 'Go back', run: () => setIndex(position) } : undefined })
+      return false
+    } finally { pending.current.delete(target.id) }
+  }
+  function assign(characterId: string, wholeVoice: boolean) {
+    if (!line || draft) return
+    if (wholeVoice) { void assignVoice(characterId); return }
+    const target = line
+    next()
+    void putSpeaker(target, characterId).then(ok => {
+      if (!ok) return
+      const position = queue.findIndex(id => resolve(id)?.id === target.id)
+      toast({ tone: 'success', duration: 2500, message: `${names.get(characterId) ?? 'Speaker'} · ${target.text.slice(0, 60)}`, action: position >= 0 ? { label: 'Go back', run: () => setIndex(position) } : undefined })
+    })
+  }
+  async function assignVoice(characterId: string) {
+    if (!line) return
+    const label = line.speaker_label || ''
+    const count = openOfVoice(lines, label)
+    const name = names.get(characterId) ?? 'this character'
+    if (!count) { assign(characterId, false); return }
+    if (!window.confirm(`Give all ${count} open line${count === 1 ? '' : 's'} of ${label || 'the unlabelled voice'} in this episode to ${name}?`)) return
+    setBusy(true)
+    try {
+      const { updated } = await api<{ updated: number }>(`/episodes/${encodeURIComponent(episodeId)}/transcript/assign-voice`, { method: 'POST', body: JSON.stringify({ speaker_label: label, character_context_id: characterId }) })
+      toast({ tone: 'success', message: `${updated} line${updated === 1 ? '' : 's'} of ${label || 'the unlabelled voice'} given to ${name}.` })
+      onChanged()
+      // Those lines no longer wait: move on past them (their new revisions arrive with the reload).
+      const voice = new Set(queue.filter(id => { const item = resolve(id); return item && (item.speaker_label || '') === label }))
+      go(nextWaiting(queue.length, index, position => !voice.has(queue[position]) && !!resolve(queue[position]) && wantsLook(resolve(queue[position])!, medium)))
+    } catch (err) { toast({ tone: 'error', message: (err as Error).message }) }
+    finally { setBusy(false) }
+  }
+  async function confirmGuess() {
+    if (!line?.character_context_id || draft) return
+    const target = line
+    next()
+    try { await api(`/episodes/${encodeURIComponent(episodeId)}/transcript/confirm-speakers`, { method: 'POST', body: JSON.stringify({ segment_ids: [target.id] }) }); onChanged() }
+    catch (err) { toast({ tone: 'error', message: (err as Error).message }) }
+  }
+  function leave() {
+    if (!line || draft) return
+    const target = line
+    next()
+    void putSpeaker(target, target.character_context_id, true)
+  }
+  async function newCard() {
+    if (!line || draft) return
+    setBusy(true)
+    try { const id = await chosenCharacter(projectId, NEW_CARD); if (id) assign(id, false) }
+    catch (err) { toast({ tone: 'error', message: (err as Error).message }) }
+    finally { setBusy(false) }
+  }
+
+  // Stable handlers, so the grid does not render again with every frame of playback.
+  const pick = useEvent((id: string, wholeVoice: boolean) => assign(id, wholeVoice))
+  const makeCard = useEvent(() => { void newCard() })
+  const suggested = useMemo(() => line ? suggestedCharacters(line, characters) : [], [line, characters])
+  const counts = useMemo(() => lineCounts(lines), [lines])
+  const tiles = useMemo(() => gridOrder(characters, suggested, counts), [characters, suggested, counts])
+
+  // Keyboard. Ignored while typing, with Ctrl/Alt/Cmd held, on repeat, and while another dialog sits on top.
+  const keys = useRef({ tiles, assign, confirmGuess, leave, newCard, playLine, playFromPlayhead, next, go, index, edit: edits.edit, line, draft, onClose, player, setDraft })
+  keys.current = { tiles, assign, confirmGuess, leave, newCard, playLine, playFromPlayhead, next, go, index, edit: edits.edit, line, draft, onClose, player, setDraft }
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      const k = keys.current
+      if (event.defaultPrevented || event.repeat || event.ctrlKey || event.metaKey || event.altKey || event.isComposing || typing(event.target)) return
+      if (document.querySelectorAll('[aria-modal="true"]').length > 1) return
+      const key = event.key
+      const act = (run: () => void) => { event.preventDefault(); run() }
+      if (key === 'Escape') return act(() => k.draft ? k.setDraft(null) : k.onClose())
+      if (k.draft) return
+      if (key === ' ') return act(() => k.player.playing ? k.player.pause() : event.shiftKey ? k.playFromPlayhead() : k.playLine())
+      if (key === 'ArrowLeft' || key === '[') return act(() => k.go(k.index - 1))
+      if (key === 'ArrowRight' || key === ']') return act(() => k.go(k.index + 1))
+      if (key === 'Enter') return act(() => void k.confirmGuess())
+      const lower = key.toLowerCase()
+      if (!event.shiftKey && lower === 'r') return act(k.playLine)
+      if (!event.shiftKey && lower === 'l') return act(k.leave)
+      if (!event.shiftKey && lower === 'u') return act(() => void k.newCard())
+      if (!event.shiftKey && lower === 'e') return act(() => { if (k.line) k.edit(k.line) })
+      const tile = tileForCode(event.code)
+      if (tile >= 0 && k.tiles[tile]) act(() => k.assign(k.tiles[tile].id, event.shiftKey))
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
+
+  const order = useMemo(() => shown.map(item => item.id), [shown])
+  const sure = line ? speakerConfidence(line, names) : null
+  const speaker = line ? (line.character_context_id && names.get(line.character_context_id)) || line.speaker_label || 'Unknown speaker' : ''
+  const middle = line ? (line.start_time + line.end_time) / 2 : 0
+  const message = preparing ? 'Preparing audio and waveform…' : !hasAudio ? 'This episode has no audio track.' : fine && !fine.length && !bars.length ? 'Waveform unavailable. Run Prepare to rebuild it.' : undefined
+  const disabled = busy || !!draft || !line
+  const done = queue.length > 0 && waiting === 0
+
+  return <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onMouseDown={event => { if (event.target === event.currentTarget) onClose() }}>
+    <div role="dialog" aria-modal="true" aria-label="Identify speakers" data-shortcut-view="speakers" className="flex h-[94vh] w-[96vw] max-w-[1500px] flex-col overflow-hidden rounded-2xl border hairline bg-[#131720] shadow-2xl">
+      <header className="flex flex-wrap items-center gap-3 border-b hairline px-5 py-3">
+        <div className="min-w-0 flex-1"><p className="text-[11px] font-semibold uppercase tracking-[.14em] text-[#a58ae8]">Identify speakers</p>
+          <h2 className="truncate text-base font-semibold tabular-nums">{queue.length ? `Line ${index + 1} of ${queue.length}` : 'No lines wait for a speaker'} <span className="muted text-xs font-normal">· {waiting} still waiting{done ? ' · all done' : ''}</span></h2></div>
+        <Switch checked={medium} onChange={setMedium} label="Include “check” lines" hint="Also walk through medium-confidence guesses nobody confirmed" />
+        <Switch checked={autoplay} onChange={setAutoplay} label="Autoplay" hint="Play each line on arrival" />
+        <button type="button" className="btn btn-quiet px-2.5 py-2" disabled={index <= 0} onClick={() => go(index - 1)} aria-keyshortcuts="ArrowLeft" title="Previous line (← or [ )"><ArrowLeft size={14} /> Previous</button>
+        <button type="button" className="btn btn-quiet px-2.5 py-2" disabled={index >= queue.length - 1} onClick={() => go(index + 1)} aria-keyshortcuts="ArrowRight" title="Next line (→ or ] )">Next <ArrowRight size={14} /></button>
+        <button onClick={onClose} className="rounded-md p-1.5 text-[#aeb5c1] hover:bg-[#272e3a] hover:text-white" aria-label="Close" title="Close (Esc)"><X size={18} /></button>
+      </header>
+      {audioAvailable && <audio ref={player.audio} preload="auto" src={mediaUrl(episodeId, 'audio')} className="hidden" />}
+      {!line ? <div className="muted grid flex-1 place-items-center p-10 text-center text-sm">{!transcript.length ? 'Loading the transcript…' : queue.length ? 'This line was deleted or replaced. Use Previous or Next.' : 'Every line has a speaker. Switch on “Include check lines” to go through the unsure guesses too.'}</div>
+        : <div className="scrollbar grid min-h-0 flex-1 grid-cols-1 gap-3 overflow-y-auto p-4 lg:grid-cols-[minmax(18rem,26rem)_1fr]">
+          <section className="flex min-w-0 flex-col gap-2">
+            <div className="aspect-video overflow-hidden rounded-xl border border-[#303540] bg-black">{cut ? <img key={`${cut.id}:${middle.toFixed(3)}`} src={frameUrl(cut, middle)} alt={`The picture at ${stamp(middle)}`} className="h-full w-full object-contain" /> : <div className="muted grid h-full place-items-center text-xs">No cut here</div>}</div>
+            <div className="rounded-xl border hairline bg-[#1b202a] p-3" style={{ borderLeft: `3px solid ${speakerColor(speaker)}` }}>
+              <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                <span className="font-bold uppercase tracking-wide" style={{ color: speakerColor(speaker) }}>{speaker}</span>
+                {line.character_context_id && line.speaker_label && <span className="muted">voice {line.speaker_label}</span>}
+                {sure && <span className={`rounded border px-1 ${sure.blocking ? 'border-[#8a6a2a] bg-[#3a2c12] text-[#f5c678]' : 'border-[#4a4a3a] text-[#c9bd8a]'}`} title={sure.detail}>{sure.label}</span>}
+                {line.speaker_source === 'left_unknown' && <span className="muted">left as it is</span>}
+                <span className="flex-1" />
+                {cut && <button type="button" className="text-[#bca7ff] underline-offset-2 hover:underline" onClick={() => onOpenCut(cut)} title="Open this cut's analysis">Cut {cut.cut_index + 1}</button>}
+                <span className="muted tabular-nums">{stamp(line.start_time)}–{stamp(line.end_time)}</span>
+              </div>
+              <p className="mt-1.5 break-words text-[15px] leading-6">{line.text}</p>
+              <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                <IconButton icon={player.playing ? Pause : Play} label={player.playing ? 'Pause' : 'Play the line'} shortcut="Space" size="sm" tone="primary" disabled={!audioAvailable} onClick={() => player.playing ? player.pause() : playLine()} />
+                <IconButton icon={RotateCcw} label="Replay the line" shortcut="R" size="sm" disabled={!audioAvailable} onClick={playLine} />
+                <IconButton icon={Play} text="Playhead" label="Play from the playhead to the end of the waveform (click the waveform to move it)" shortcut="Shift+Space" size="sm" disabled={!audioAvailable} onClick={() => player.playing ? player.pause() : playFromPlayhead()} />
+                <span className="muted text-[10px] tabular-nums" title="Playhead (episode time)">{stamp(playhead)}</span>
+                <span className="flex-1" />
+                {line.character_context_id && <IconButton icon={Check} text="Confirm" label={`Confirm ${speaker} as the speaker`} shortcut="Enter" size="sm" disabled={disabled} onClick={() => void confirmGuess()} />}
+                <IconButton icon={UserX} text="Leave" label="Keep the speaker as it is and never ask about this line again" shortcut="L" size="sm" disabled={disabled} onClick={leave} />
+              </div>
+            </div>
+            <p className="muted text-[10px] leading-4">Keys: <b>1–9, 0</b> and the letters on the faces pick the speaker (Shift: the whole voice) · <b>Space</b> play/pause the line · <b>Shift+Space</b> play from the playhead · <b>R</b> replay · <b>Enter</b> confirm the guess · <b>L</b> leave · <b>U</b> new Unregistered card · <b>E</b> edit the text · <b>← →</b> previous/next · <b>Esc</b> close</p>
+          </section>
+          <section className="flex min-h-[18rem] min-w-0 flex-col gap-2">
+            <CutWaveform view={view} cut={cut ? { start: cut.start_time, end: cut.end_time } : view} bars={bars} bands={edits.bands} playhead={playhead} handles={edits.handles} message={message}
+              onSeek={to => player.seek(to, view.end)} onSelectBand={(id, additive) => { if (id !== '__draft') setSelected(additive && live.length ? contiguousRange(order, live[0], id) : [id]) }} />
+            <TranscriptLines cut={cut ?? bounds} lines={shown} characters={characters} names={names} selected={live} onSelect={setSelected} draft={draft} onDraft={setDraft} busy={busy || edits.working} time={player.time}
+              onEdit={edits.edit} onSave={() => void edits.save()} onCancel={() => setDraft(null)} onDelete={() => void edits.remove()} onSplit={caret => void edits.split(caret)} canSplit={edits.canSplit} onMerge={edits.merge} onAdd={() => edits.add(playhead)}
+              onAssign={(target, id, leftUnknown) => void putSpeaker(target, id, leftUnknown)} onConfirm={targets => void api(`/episodes/${encodeURIComponent(episodeId)}/transcript/confirm-speakers`, { method: 'POST', body: JSON.stringify({ segment_ids: targets.map(item => item.id) }) }).then(onChanged, err => toast({ tone: 'error', message: (err as Error).message }))}
+              hint={edits.mixedSpeakers ? 'These lines have different speakers: pick who speaks the merged line.' : 'The line and its neighbours. Drag the edges on the waveform to retime the selected line; double-click a line to edit or split it; drag across lines to merge.'} />
+          </section>
+          <section className="lg:col-span-2" aria-label="Characters">
+            <CharacterGrid tiles={tiles} pictures={pictures} current={line.character_context_id} disabled={disabled} onPick={pick} newCardTitle={nextCardTitle(characters)} onNewCard={makeCard} />
+          </section>
+        </div>}
+    </div>
+  </div>
+}

@@ -50,6 +50,8 @@ import { useEvent } from './useEvent'
 import { shareEpisode } from './episodeShare'
 import { formatTimecode } from './timecode'
 import { defaultTab, editorPath, parseEditorRoute, routeFromLocation, type DialogTab, type EditorRoute, type RunSection } from './cutRoute'
+import { SpeakerReviewDialog } from './SpeakerReviewDialog'
+import { SPEAKER_REVIEW_EVENT } from './speakerQueueView'
 
 function formatTime(seconds?: number | null) {
   if (seconds == null || !Number.isFinite(seconds)) return '—'
@@ -244,6 +246,10 @@ function Editor({ id, route }: { id: string; route: EditorRoute }) {
   const [loadError, setLoadError] = useState('')
   const [analysisOpen, setAnalysisOpen] = useState(false)
   const closeAnalysis = useCallback(() => setAnalysisOpen(false), [])
+  // The speaker review (SpeakerReviewDialog.tsx): where it started and the line it shows now, for the address.
+  const [speakerReview, setSpeakerReview] = useState<{ start: string | null; time: number; key: number } | null>(null)
+  const [speakerLine, setSpeakerLine] = useState<string | null>(null)
+  const closeSpeakerReview = useCallback(() => setSpeakerReview(null), [])
   // Where the Analysis dialog is (tab and, on Run, the section). The dialog reads it when it opens and reports changes.
   const [dialogPlace, setDialogPlace] = useState<{ tab: DialogTab; section: RunSection }>({ tab: route.tab, section: route.section })
   const [dialogKey, setDialogKey] = useState(0)
@@ -342,6 +348,8 @@ function Editor({ id, route }: { id: string; route: EditorRoute }) {
     return next.done
   }, [loadParts])
   const refresh = useCallback(() => load(EVERYTHING), [load])
+  // The speaker review shows its own saves at once; only the transcript (not the episode) needs reading again.
+  const reloadTranscript = useCallback(() => { void load({ episode: false, transcript: true }) }, [load])
   // The event counters read before the editor's first load: the event stream's first message is compared with them, so
   // opening an episode does not load everything a second time when nothing changed in between.
   const baseline = useRef<{ id: string; revision: Revisions } | null>(null)
@@ -433,9 +441,26 @@ function Editor({ id, route }: { id: string; route: EditorRoute }) {
   }, [!!episode, route.cutId, route.analysis, route.tab, route.section])
   useEffect(() => {
     if (!episode || !routeApplied) return
-    const path = editorPath({ episodeId: id, cutId: selectedId, analysis: analysisOpen && !!selectedId, tab: dialogPlace.tab, section: dialogPlace.section })
+    const path = editorPath({ episodeId: id, cutId: selectedId, analysis: analysisOpen && !!selectedId, tab: dialogPlace.tab, section: dialogPlace.section, speakers: speakerReview ? { lineId: speakerLine } : null })
     if (path !== editorPath(route)) replaceRoute(path)
-  }, [!!episode, routeApplied, selectedId, analysisOpen, dialogPlace])
+  }, [!!episode, routeApplied, selectedId, analysisOpen, dialogPlace, speakerReview, speakerLine])
+  // The speaker review opens from the Audio tab and the cut dialog's line list (speakerQueueView.requestSpeakerReview) or a link.
+  const openSpeakerReview = useEvent((lineId: string | null) => {
+    setAnalysisOpen(false); video.current?.pause()
+    setSpeakerLine(lineId)
+    setSpeakerReview(current => ({ start: lineId, time: playhead.time, key: (current?.key ?? 0) + 1 }))
+  })
+  useEffect(() => {
+    const open = (event: Event) => openSpeakerReview((event as CustomEvent<{ lineId: string | null }>).detail?.lineId ?? null)
+    window.addEventListener(SPEAKER_REVIEW_EVENT, open)
+    return () => window.removeEventListener(SPEAKER_REVIEW_EVENT, open)
+  }, [openSpeakerReview])
+  useEffect(() => {
+    if (!episode) return
+    if (route.speakers && !speakerReview) openSpeakerReview(route.speakers.lineId)
+    else if (!route.speakers && speakerReview && routeApplied) setSpeakerReview(null)
+  }, [!!episode, !!route.speakers])
+  const reviewCut = useEvent((cut: Cut) => { setSpeakerReview(null); openCutAnalysis(cut) })
   const selectChunk = useEvent((chunk: Chunk) => { setSelectedChunkId(chunk.id); setActiveTab('chunk'); seek(chunk.start_time) })
   const selectTranscript = useEvent((segment: TranscriptSegment) => { setSelectedTranscriptId(segment.id); setActiveTab('audio'); setAudioView('lines'); seek(segment.start_time) })
   const selectAudio = useEvent((range: AudioSelection | null) => { setAudioSelection(range); if (range) { setActiveTab('audio'); setAudioView('tools') } })
@@ -519,7 +544,7 @@ function Editor({ id, route }: { id: string; route: EditorRoute }) {
     catch (reason) { fail(reason) }
     finally { setCapturing(false) }
   }
-  useEditorShortcuts(!!episode && !registration && !capturing && !analysisOpen && !sequenceOpen && !settingsOpen && !glossaryOpen && !outfitsOpen && !matcherOpen && !autopilotOpen && !inboxOpen && !audioRange && !runMultiple && !queueOpen, {
+  useEditorShortcuts(!!episode && !registration && !capturing && !analysisOpen && !speakerReview && !sequenceOpen && !settingsOpen && !glossaryOpen && !outfitsOpen && !matcherOpen && !autopilotOpen && !inboxOpen && !audioRange && !runMultiple && !queueOpen, {
     playPause: togglePlay, split, undo, redo, previous: () => step(-1), next: () => step(1),
     nextNeeding: () => { if (!episode) return; const next = nextNeedingAction(episode.cuts, selectedId, cutFilters.active, needs); if (next) selectCut(next) },
     clearSelection: range ? () => setRangeToId(null) : undefined,
@@ -592,6 +617,9 @@ function Editor({ id, route }: { id: string; route: EditorRoute }) {
       </div>
     </div>}
     {episode && analysisOpen && selected && <AnalysisDialog key={dialogKey} initialTab={dialogPlace.tab} initialSection={dialogPlace.section} onPlace={reportPlace} cut={selected} cuts={episode.cuts} previousCut={selected.active ? adjacentCut(episode.cuts, selected, -1, cutFilters.active, needs) : undefined} nextCut={selected.active ? adjacentCut(episode.cuts, selected, 1, cutFilters.active, needs) : undefined} needs={needs.get(selected.id)} focusKeys={focusKeys} onNavigate={navigateCut} episodeId={id} projectId={episode.project_id} proxyReady={episode.proxy_ready} waveform={waveform} transcript={transcript} hasAudio={episode.has_audio} preparingAudio={jobs.some(job => job.pipeline === 'prepare' && active(job))} busy={analysisBusy} jobs={jobs} jobsKey={jobsKey} frameVersion={frameVersion} onStarted={refresh} onClose={closeAnalysis} />}
+    {episode && speakerReview && <SpeakerReviewDialog key={speakerReview.key} episodeId={id} projectId={episode.project_id} transcript={transcript} cuts={episode.cuts} waveform={waveform}
+      hasAudio={episode.has_audio} preparing={jobs.some(job => job.pipeline === 'prepare' && active(job))} start={speakerReview.start} time={speakerReview.time}
+      onClose={closeSpeakerReview} onLine={setSpeakerLine} onChanged={reloadTranscript} onOpenCut={reviewCut} />}
     {episode && sequenceOpen && <SequenceDialog projectId={episode.project_id} key={sequenceOpen} sequenceId={sequenceOpen} episodeId={id} proxyReady={episode.proxy_ready} onClose={closeSequence} onChanged={refreshSequences} />}
     {episode && queueOpen && <QueueDrawer episodeId={id} focus={queueOpen === 'attention' ? 'attention' : null} onClose={closeQueue} onChanged={refresh} onSummary={setQueueSummary}
       onOpenCut={cutId => { const cut = [...episode.cuts, ...episode.archived_cuts].find(item => item.id === cutId); if (cut) openCutAnalysis(cut); else toast({ tone: 'error', message: 'That cut no longer exists.' }) }}

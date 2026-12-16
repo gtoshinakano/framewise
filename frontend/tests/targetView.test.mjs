@@ -10,10 +10,11 @@ const run = {
   detections: [box('a', 10, 0), box('b', 10, 1), box('c', 15, 0), box('d', 15, 1), box('e', 15, 2)],
 }
 
-test('a frame holds three boxes, so drawing needs a free place', () => {
-  assert.equal(MAX_TARGET_BOXES, 3)
+test('a frame holds one box per colour, so more than three people can be drawn', () => {
+  assert.equal(MAX_TARGET_BOXES, 8)
   assert.equal(canDraw(run, 10), true)
-  assert.equal(canDraw(run, 15), false)
+  assert.equal(canDraw(run, 15), true) // three boxes no longer fill a frame
+  assert.equal(canDraw(run, 15, 3), false) // the server's max_boxes still decides
   assert.equal(canDraw(run, 99), true)
   assert.deepEqual(boxesInFrame(run, 10).map(item => item.id), ['a', 'b'])
 })

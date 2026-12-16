@@ -3,7 +3,7 @@
 The keyframe selector picks the frames that matter in a cut (``keyframes.py``). This module finds the people
 on them, in the order of the first frame: slot 0 is the first frame's first box, and so on, so a colour is the
 same person in every frame (``target_tracking``). The label belongs to the slot. A person who appears later
-gets the next free slot, and a frame keeps at most three boxes.
+gets the next free slot, up to one box per colour in a frame (``target_tracking.MAX_SLOTS``).
 
 Nothing here is a gallery example: the rows live in their own tables (``target_*``), the gallery only reads
 the user's first-frame labels, and the recognition and composition code never see these boxes.
@@ -32,7 +32,7 @@ from . import anime_bulk, anime_gallery, anime_matching, db, frame_cache, frame_
 log = logging.getLogger('framewise.character_detect')
 WORKFLOW = 'target_frames_v1'
 FRAME_WIDTH = 1280
-MAX_BOXES = target_tracking.MAX_BOXES
+MAX_BOXES = target_tracking.MAX_SLOTS  # one box per colour: no smaller per-frame cap
 REVIEW_VERSION = 1
 OPENING_IOU = .7  # a first-frame box that moved less than this (and kept its character) leaves the Target frames current
 
@@ -68,12 +68,11 @@ def run_for(cut_id, key, conn=None):
     return db.one('SELECT * FROM target_detection_runs WHERE cut_id=? AND selection_key=?', (cut_id, key), conn=conn)
 
 
-def frame_capacity(slots, locked=False):
-    """How many boxes a person may keep in one frame: the open-cast cap, but never fewer than the opening frame's own
-    people. The opening frame mirrors every first-frame box, so a cut with four people there needs room to draw the fourth
-    on a later frame, locked or not (``locked`` only widens what the *tracker* places by itself, see ``process``)."""
-    opening = sum(slot['origin'] == 'first_frame' and not slot.get('ignored') for slot in slots)
-    return max(MAX_BOXES, opening)
+def frame_capacity(slots=(), locked=False):
+    """How many boxes one frame may hold: one per colour of the cut, whoever is in the opening frame and whether the
+    cast is locked (``locked`` only limits which people the *tracker* starts a colour for, see ``process``). The
+    parameters stay for the callers; scenes with many people are tracked up to ``target_tracking.MAX_SLOTS``."""
+    return MAX_BOXES
 
 
 def opening_signature(boxes):
@@ -358,7 +357,6 @@ def track(runtime, model, frames, images, slots, manual, lease_check, same_perso
     manual_slots = {box['slot'] for box in manual}
     active = [slot for slot in slots if slot.number not in frozen and (not locked or slot.origin == 'first_frame' or slot.label_source == 'manual' or slot.number in manual_slots)]
     first_count = sum(slot.origin == 'first_frame' for slot in active)
-    limit = max(MAX_BOXES, first_count) if locked else MAX_BOXES
     verified = {slot.number for slot in active if slot.box}
     hidden_by_frame = {}
     for item in hidden:
@@ -391,7 +389,7 @@ def track(runtime, model, frames, images, slots, manual, lease_check, same_perso
             images[number].size, cameras[number], band, skeletons, split=True, previous=grays[number - 1] if number else None,
             current=grays[number], verified=verified, suppressed=excluded, protected=protected)
         placed, unmatched = target_tracking.assign_global(slots, candidates, same_person, predicted, locked=locked,
-                                                          max_boxes=limit - len(placed_by_user), blocked=blocked)
+                                                          max_boxes=MAX_BOXES - len(placed_by_user), blocked=blocked)
         if not number and not first_count:
             first_count = len(placed) + len(placed_by_user)
         active = [slot for slot in slots if not slot.ignored and (not locked or slot.number in by_number)]

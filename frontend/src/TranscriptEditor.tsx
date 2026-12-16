@@ -2,7 +2,8 @@ import { useCharacters } from './runCache'
 import { CharacterSelect } from './CharacterSelect'
 import { useEpisodeEvents } from './episodeEvents'
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
-import { AudioLines, Captions, History, ListMusic, Mic, Play, Plus, RefreshCw, Save, Trash2, Wrench, X } from 'lucide-react'
+import { AudioLines, Captions, History, ListMusic, Mic, Play, Plus, RefreshCw, Save, Trash2, UserRoundSearch, Wrench, X } from 'lucide-react'
+import { requestSpeakerReview, speakerOpen } from './speakerQueueView'
 import { api, type AudioSelection, type ContextItem, type Job, type SubtitleRun, type TranscriptSegment } from './api'
 import { CharacterOptions } from './CharacterOptions'
 import { registered } from './unregisteredView'
@@ -201,6 +202,7 @@ export default function TranscriptEditor({ episodeId, projectId, duration, playh
   const needsCheck = (segment: TranscriptSegment) => (segment.confidence === 'medium' || segment.confidence === 'low')
     && !['manual', 'agent', 'left_unknown'].includes(segment.speaker_source ?? '')
   const checkCount = segments.filter(needsCheck).length
+  const openCount = segments.filter(segment => !segment.deleted && !segment.superseded_by && speakerOpen(segment)).length
   const visibleSegments = history ? historySegments : checkOnly ? segments.filter(needsCheck) : segments
   const pageCount = Math.max(1, Math.ceil(visibleSegments.length / PAGE_SIZE))
   const currentPage = Math.min(page, pageCount - 1)
@@ -232,6 +234,7 @@ export default function TranscriptEditor({ episodeId, projectId, duration, playh
           <p className="muted text-[11px]">{history ? 'All revisions, newest state last' : `${segments.length} current lines · used by cut analysis`}</p>
           <div className="flex gap-1">
             <IconButton icon={History} label={history ? 'Hide earlier revisions' : 'Show earlier revisions'} size="sm" aria-pressed={history} onClick={() => void toggleHistory()} />
+            <IconButton icon={UserRoundSearch} label="Identify speakers one line at a time, picking each with a key" text={`Identify${openCount ? ` (${openCount})` : ''}`} size="sm" disabled={!segments.length} onClick={() => requestSpeakerReview(selectedId)} />
             <IconButton icon={Plus} label="Add a line at the playhead" text="Add" size="sm" disabled={!duration || busy} onClick={addAtPlayhead} />
           </div>
         </div>

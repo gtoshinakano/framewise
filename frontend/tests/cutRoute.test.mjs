@@ -6,7 +6,7 @@ const E = 'a1b2c3d4-0000-4000-8000-000000000001'
 const C = 'c0ffee00-0000-4000-8000-000000000002'
 
 test('an episode address has no cut', () => {
-  assert.deepEqual(parseEditorRoute(`/episode/${E}`), { episodeId: E, cutId: null, analysis: false, tab: 'results', section: 'characters' })
+  assert.deepEqual(parseEditorRoute(`/episode/${E}`), { episodeId: E, cutId: null, analysis: false, tab: 'results', section: 'characters', speakers: null })
 })
 
 test('a cut address selects the cut without opening the dialog', () => {
@@ -67,4 +67,15 @@ test('routeFromLocation prefers the hash and accepts a pasted path address', () 
   assert.equal(routeFromLocation('', `/episode/${E}/cut/${C}`), `/episode/${E}/cut/${C}`)
   assert.equal(routeFromLocation('', '/'), '/')
   assert.equal(routeFromLocation('#', '/'), '/')
+})
+
+test('the speaker review has its own address, with or without a line', () => {
+  const L = 'deadbeef-0000-4000-8000-000000000003'
+  assert.deepEqual(parseEditorRoute(`/episode/${E}/speakers`).speakers, { lineId: null })
+  assert.deepEqual(parseEditorRoute(`/episode/${E}/speakers/${L}`).speakers, { lineId: L })
+  assert.deepEqual(parseEditorRoute(`/episode/${E}/speakers/x y`).speakers, { lineId: null })
+  assert.equal(parseEditorRoute(`/episode/${E}/cut/${C}`).speakers, null)
+  assert.equal(editorPath({ episodeId: E, speakers: { lineId: L } }), `/episode/${E}/speakers/${L}`)
+  assert.equal(editorPath({ episodeId: E, speakers: { lineId: null } }), `/episode/${E}/speakers`)
+  assert.equal(editorPath({ episodeId: E, cutId: C, speakers: null }), `/episode/${E}/cut/${C}`)
 })

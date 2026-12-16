@@ -4,12 +4,11 @@ Pure code: no database, no models. ``target_characters`` feeds it boxes and iden
 
 A slot is a person of the cut. Slots 0..n-1 start as the first frame's boxes in the order the first-frame
 editor colours them, so a colour means the same person in every frame. A person who is not in the first frame
-gets the next free slot when they appear. A frame stores at most ``MAX_BOXES`` boxes, and a cut at most
-``MAX_SLOTS`` slots (the editor has that many colours).
+gets the next free slot when they appear. A cut has at most ``MAX_SLOTS`` slots (the editor has that many
+colours) and a frame holds at most one box per slot; there is no smaller per-frame cap.
 
 AniRef returns boxes without a score, best first, so the order of detections is their confidence rank.
 """
-MAX_BOXES = 3
 MAX_SLOTS = 8
 IOU_WEIGHT = .35        # how much a box overlapping the slot's last box adds to an identity match
 IOU_ACCEPT = .5         # overlap that may stand in for a weaker identity match
@@ -83,13 +82,13 @@ def free_number(slots):
     return next((number for number in range(MAX_SLOTS) if number not in used), None)
 
 
-def assign_frame(slots, detections, same_person, max_boxes=MAX_BOXES, blocked=()):
+def assign_frame(slots, detections, same_person, max_boxes=MAX_SLOTS, blocked=()):
     """Place one frame's detections in slots; new people are appended to ``slots``.
 
     ``detections`` are dicts with ``box``, ``vector`` (None when it cannot be told) and ``small`` (too small to
     identify: it may follow a slot by overlap but never starts one), best first. ``same_person`` is the
     similarity from which two boxes of one cut are one person. ``blocked`` are slot numbers that already hold a
-    box in this frame (placed by the user): they take no detection, and ``max_boxes`` is what is left of the cap.
+    box in this frame (placed by the user): they take no detection, and ``max_boxes`` is what is left of the room.
 
     Returns ``[{'detection': index, 'slot': number, 'new': bool}]`` by slot number, at most ``max_boxes``.
     Matched slots win over new people, and slots with a known character win over unknown ones, both in slot
@@ -223,7 +222,7 @@ def can_open_slot(item, size, known):
     return share >= .17 and (not ranked or item.get('rank', 0) == 0)
 
 
-def assign_global(slots, detections, same_person, predicted, *, locked, max_boxes=MAX_BOXES, blocked=(), no_match=UNMATCHED_COST):
+def assign_global(slots, detections, same_person, predicted, *, locked, max_boxes=MAX_SLOTS, blocked=(), no_match=UNMATCHED_COST):
     """One Hungarian pass for a frame, with a dummy no-match column per live slot.
 
     `predicted` is the last box of each slot transformed into this frame's pixels.

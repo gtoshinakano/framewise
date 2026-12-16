@@ -17,26 +17,53 @@ let activePicker: string | null = null
 const emptyEvidence: Evidence = { pictures: {}, counts: {} }
 const pictureCache = new Map<string, Record<string, string>>()
 const pictureListeners = new Map<string, Set<(pictures: Record<string, string>) => void>>()
-async function loadEvidence(projectId: string): Promise<Evidence> {
-  const [matcher, references, project] = await Promise.allSettled([
+type Sources = { matcher: Matcher[]; pictures: Record<string, string> }
+const sourceCache = new Map<string, { at: number; promise: Promise<Sources> }>()
+/** One picture per character (a saved reference first, else a gallery box), read once per project and kept like the counts. */
+function pictureSources(projectId: string): Promise<Sources> {
+  const cached = sourceCache.get(projectId)
+  if (cached && Date.now() - cached.at < CACHE_DURATION_MS) return cached.promise
+  const promise = Promise.allSettled([
     api<Matcher[]>(`/projects/${projectId}/character-matcher`),
     api<{ id: string; character_context_id: string }[]>(`/projects/${projectId}/character-references`),
-    api<Project>(`/projects/${projectId}`),
-  ])
-  const pictures: Record<string, string> = {}
-  if (references.status === 'fulfilled') for (const row of references.value) if (!pictures[row.character_context_id]) pictures[row.character_context_id] = `/api/character-references/${row.id}/image`
+  ]).then(([matcher, references]) => {
+    const pictures: Record<string, string> = {}
+    if (references.status === 'fulfilled') for (const row of references.value) if (!pictures[row.character_context_id]) pictures[row.character_context_id] = `/api/character-references/${row.id}/image`
+    const rows = matcher.status === 'fulfilled' ? [...matcher.value].sort((a, b) => Number(b.state === 'active') - Number(a.state === 'active')) : []
+    for (const row of rows) if (!pictures[row.character_context_id]) pictures[row.character_context_id] = `/api/character-matcher/${row.id}/image`
+    if (matcher.status === 'rejected' && references.status === 'rejected') sourceCache.delete(projectId)
+    pictureCache.set(projectId, pictures)
+    pictureListeners.get(projectId)?.forEach(listener => listener(pictures))
+    return { matcher: rows, pictures }
+  })
+  sourceCache.set(projectId, { at: Date.now(), promise })
+  return promise
+}
+/** The character pictures of a project (id → image URL), shared with every character picker; empty until they load. */
+export function useCharacterPictures(projectId: string | undefined): Record<string, string> {
+  const [pictures, setPictures] = useState<Record<string, string>>(() => (projectId && pictureCache.get(projectId)) || {})
+  useEffect(() => {
+    if (!projectId) return
+    let alive = true
+    const receive = (value: Record<string, string>) => { if (alive) setPictures(value) }
+    const listeners = pictureListeners.get(projectId) ?? new Set()
+    listeners.add(receive); pictureListeners.set(projectId, listeners)
+    receive(pictureCache.get(projectId) ?? {})
+    void pictureSources(projectId).then(sources => receive(sources.pictures)).catch(() => {})
+    return () => { alive = false; listeners.delete(receive); if (!listeners.size) pictureListeners.delete(projectId) }
+  }, [projectId])
+  return pictures
+}
+async function loadEvidence(projectId: string): Promise<Evidence> {
+  const [sources, project] = await Promise.all([pictureSources(projectId), api<Project>(`/projects/${projectId}`).then(value => ({ status: 'fulfilled' as const, value }), reason => ({ status: 'rejected' as const, reason }))])
+  const pictures = sources.pictures
   const seen = new Map<string, Set<string>>()
   const add = (character: string | null, frame: string) => {
     if (!character) return
     if (!seen.has(character)) seen.set(character, new Set())
     seen.get(character)!.add(frame)
   }
-  if (matcher.status === 'fulfilled') for (const row of [...matcher.value].sort((a, b) => Number(b.state === 'active') - Number(a.state === 'active'))) {
-    if (!pictures[row.character_context_id]) pictures[row.character_context_id] = `/api/character-matcher/${row.id}/image`
-    add(row.character_context_id, `${row.cut_id}:${row.position}`)
-  }
-  pictureCache.set(projectId, pictures)
-  pictureListeners.get(projectId)?.forEach(listener => listener(pictures))
+  for (const row of sources.matcher) add(row.character_context_id, `${row.cut_id}:${row.position}`)
   if (project.status === 'rejected') throw project.reason
   const episodes = await Promise.all(project.value.episodes.map(episode => api<Episode>(`/episodes/${episode.id}`)))
   const cuts: Cut[] = episodes.flatMap(episode => episode.cuts)
@@ -82,10 +109,10 @@ function optionsFrom(children: ReactNode, group?: string): Option[] {
   })
   return result
 }
-function Avatar({ src, name }: { src?: string; name: string }) {
+export function Avatar({ src, name, className = 'h-12 w-12' }: { src?: string; name: string; className?: string }) {
   const [failed, setFailed] = useState(false)
   useEffect(() => setFailed(false), [src])
-  return <span className="grid h-12 w-12 shrink-0 place-items-center overflow-hidden rounded-md bg-[#303746] text-[#aeb5c1]">{src && !failed ? <img src={src} alt="" loading="lazy" className="h-full w-full object-cover" onError={() => setFailed(true)} /> : <UserRound size={22} aria-label={name ? undefined : 'No image'} />}</span>
+  return <span className={`grid ${className} shrink-0 place-items-center overflow-hidden rounded-md bg-[#303746] text-[#aeb5c1]`}>{src && !failed ? <img src={src} alt="" loading="lazy" className="h-full w-full object-cover" onError={() => setFailed(true)} /> : <UserRound size={22} aria-label={name ? undefined : 'No image'} />}</span>
 }
 export function CharacterSelect({ children, value, onChange, projectId, imageIds, disabled, required, className = '', openOnHover = true, 'aria-label': ariaLabel }: Props) {
   const [open, setOpen] = useState(false)

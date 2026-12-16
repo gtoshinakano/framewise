@@ -85,6 +85,32 @@ def onnx_revision(path):
     return digest.hexdigest()
 
 
+def _share(name, default):
+    try:
+        return max(0.0, min(0.2, float(os.environ.get(name, default))))
+    except ValueError:
+        return default
+
+
+# AniRef's person boxes are loose: against SAM3 person masks (review agent, 2026-12-15, 22 boxes) each side was
+# about 8-9% of the box's width too wide and the top about 5% of its height too high. Boxes are tightened by a little
+# less than that so a body is rarely cut: SHRINK_X of the width from left and right, SHRINK_Y of the height from top
+# and bottom. ANIREF_SHRINK_X / ANIREF_SHRINK_Y override (0 keeps the model's box).
+SHRINK_X = _share('ANIREF_SHRINK_X', 0.06)
+SHRINK_Y = _share('ANIREF_SHRINK_Y', 0.03)
+
+
+def tighten(box, size, shrink_x=None, shrink_y=None):
+    """``box`` moved inward by the shrink shares. A side on the frame's edge stays (the person goes on past it)."""
+    shrink_x = SHRINK_X if shrink_x is None else shrink_x
+    shrink_y = SHRINK_Y if shrink_y is None else shrink_y
+    x1, y1, x2, y2 = box
+    width, height = size
+    dx, dy = (x2 - x1) * shrink_x, (y2 - y1) * shrink_y
+    return [x1 if x1 <= 1 else x1 + dx, y1 if y1 <= 1 else y1 + dy,
+            x2 if x2 >= width - 1 else x2 - dx, y2 if y2 >= height - 1 else y2 - dy]
+
+
 class AniRefDetector:
     def __init__(self, path, device='0'):
         import torch
@@ -100,8 +126,9 @@ class AniRefDetector:
             raise RuntimeError('The configured AniRef model does not have the expected person class')
         self.device = device
 
-    def detect(self, images, confidence=0.25, iou=0.7, scores=False):
-        """Person boxes per image; with ``scores`` each entry is ``(box, confidence)``."""
+    def detect(self, images, confidence=0.25, iou=0.7, scores=False, tight=True):
+        """Person boxes per image; with ``scores`` each entry is ``(box, confidence)``. ``tight`` applies ``tighten``
+        (``tight=False`` gives the model's own box, for callers that tighten later against the whole frame)."""
         if not images:
             return []
         # Ultralytics preserves each source image's coordinate system in xyxy.
@@ -121,6 +148,8 @@ class AniRefDetector:
                 box = [max(0, min(width, x1)), max(0, min(height, y1)),
                        max(0, min(width, x2)), max(0, min(height, y2))]
                 if box[0] < box[2] and box[1] < box[3]:
+                    if tight:
+                        box = tighten(box, (width, height))
                     boxes.append((box, float(score)) if scores else box)
             frames.append(boxes)
         return frames

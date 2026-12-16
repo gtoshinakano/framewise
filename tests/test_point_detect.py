@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import tests.test_analysis as analysis_tests
 from app import db, media, point_detect
+from app.anime_models import tighten
 
 
 class FakeImage:
@@ -23,9 +24,9 @@ class FakeDetector:
     def __init__(self, full=(), crop=()):
         self.full, self.crop, self.calls = list(full), list(crop), []
 
-    def detect(self, images, confidence=0.25, iou=0.7, scores=False):
+    def detect(self, images, confidence=0.25, iou=0.7, scores=False, tight=True):
         image = images[0]
-        self.calls.append((image.size, confidence, scores))
+        self.calls.append((image.size, confidence, scores, tight))
         return [self.full if image.origin == (0, 0) and len(self.calls) == 1 else self.crop]
 
 
@@ -55,13 +56,14 @@ class PickTest(unittest.TestCase):
     def test_detect_tries_the_crop_only_when_the_frame_misses(self):
         detector = FakeDetector(full=[([10, 10, 300, 700], .3)], crop=[([5, 5, 60, 150], .2)])
         chosen = point_detect.detect(FakeImage([1280, 720]), [100, 100], [], detector)
-        self.assertEqual(chosen, {'box': [10, 10, 300, 700], 'score': .3, 'pass': 'full'})
-        self.assertEqual(detector.calls, [((1280, 720), point_detect.CONFIDENCE, True)])
+        self.assertEqual(chosen, {'box': point_detect.clamp(tighten([10, 10, 300, 700], [1280, 720]), [1280, 720]), 'score': .3, 'pass': 'full'})
+        self.assertEqual(detector.calls, [((1280, 720), point_detect.CONFIDENCE, True, False)])
 
         detector = FakeDetector(full=[], crop=[([5, 5, 60, 150], .6), ([100, 40, 220, 330], .2)])
         chosen = point_detect.detect(FakeImage([1280, 720]), [1000, 500], [], detector)
         crop = point_detect.crop_around([1000, 500], [1280, 720])
-        self.assertEqual(chosen['box'], [crop[0] + 100, crop[1] + 40, crop[0] + 220, min(720, crop[1] + 330)])
+        raw = [crop[0] + 100, crop[1] + 40, crop[0] + 220, min(720, crop[1] + 330)]
+        self.assertEqual(chosen['box'], point_detect.clamp(tighten(raw, [1280, 720]), [1280, 720]))
         self.assertEqual(chosen['pass'], 'crop')
         self.assertIsNone(point_detect.detect(FakeImage([1280, 720]), [10, 10], [], FakeDetector()))
 
@@ -108,7 +110,7 @@ class WorkerTest(Base):
         detector = FakeDetector(full=[([0, 0, 100, 200], .9), ([120, 100, 220, 400], .3)])
         point_detect.process(row, owner, lambda: detector, render=lambda _row: FakeImage([1280, 720]))
         done = db.one("SELECT * FROM point_detection_requests WHERE id='r'")
-        self.assertEqual((done['status'], json.loads(done['box_json']), done['score'], done['pass']), ('done', [120, 100, 220, 400], .3, 'full'))
+        self.assertEqual((done['status'], json.loads(done['box_json']), done['score'], done['pass']), ('done', [126, 109, 214, 391], .3, 'full'))
         self.assertIsNone(done['lease_owner'])
 
     def test_nothing_found_and_failure(self):
@@ -162,7 +164,7 @@ class ApiTest(Base):
         self.answer_with(FakeDetector(full=[([0, 0, 100, 200], .9), ([300, 100, 420, 600], .2)]))
         response = self.client.post('/api/point-detections', json={'surface': 'first', 'run_id': 'fr', 'position': 'first', 'point': [350, 300]})
         self.assertEqual(response.status_code, 200, response.text)
-        self.assertEqual(response.json(), {'box': [300, 100, 420, 600], 'score': .2, 'pass': 'full'})
+        self.assertEqual(response.json(), {'box': [307, 115, 413, 585], 'score': .2, 'pass': 'full'})
         row = db.one('SELECT * FROM point_detection_requests')
         spec = json.loads(row['spec_json'])
         self.assertEqual((spec['width'], spec['time'], spec['start'], spec['end']), (1280, .04, 0, 2))
@@ -213,3 +215,11 @@ class ApiTest(Base):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TightenTest(unittest.TestCase):
+    def test_sides_move_in_except_on_the_frame_edge(self):
+        self.assertEqual(tighten([100, 100, 200, 300], [640, 360], .1, .05), [110, 110, 190, 290])
+        # The person runs past the left, top and bottom edges: those sides stay.
+        self.assertEqual(tighten([0, 0.5, 200, 360], [640, 360], .1, .05), [0, 0.5, 180, 360])
+        self.assertEqual(tighten([10, 20, 30, 40], [640, 360], 0, 0), [10, 20, 30, 40])

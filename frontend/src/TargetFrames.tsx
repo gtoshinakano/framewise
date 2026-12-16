@@ -12,7 +12,7 @@ import { NEW_CARD } from './unregisteredView'
 import { detectAt, NOTHING_FOUND, type Point } from './pointDetect'
 import { useToast } from './Toasts'
 import { ActionButton, StaleChip, StatusChip, StaleNote, staleClass } from './RunUi'
-import { boxesInFrame, canDraw, frameNeedsReview, framesPerSlot, isJobActive, mergeTargets, REVIEW_LABELS, slotChip, slotName, type Box, type TargetBox, type TargetCandidate, type TargetDetections, type TargetFrameInfo, type TargetRun } from './targetView'
+import { MAX_TARGET_BOXES, boxesInFrame, canDraw, frameNeedsReview, framesPerSlot, isJobActive, mergeTargets, REVIEW_LABELS, slotChip, slotName, type Box, type TargetBox, type TargetCandidate, type TargetDetections, type TargetFrameInfo, type TargetRun } from './targetView'
 
 /** One selected frame; `reason: 'manual'` when the user added it. */
 type TargetFrame = { source_frame_index: number; relative_timestamp_seconds: number; reason: string }
@@ -210,7 +210,7 @@ export function TargetFrames({ cutId, selection, error, projectId, detections, o
   const flagged = new Set(live?.frames.filter(frameNeedsReview).map(frame => frame.ordinal))
   const filtering = onlyFlagged && !!live?.review_version
   const visibleSlots = live?.slots.filter(slot => !slot.ignored) ?? []
-  const maxBoxes = data?.max_boxes ?? 3
+  const maxBoxes = data?.max_boxes ?? MAX_TARGET_BOXES
   const goTo = (ordinal: number, boxId?: string) => {
     setSelectedBox(boxId)
     if (filtering && !flagged.has(ordinal)) setOnlyFlagged(false)

@@ -47,20 +47,46 @@ class TargetTrackingTest(unittest.TestCase):
         self.assertEqual([slot.number for slot in slots], [0, 1])
         self.assertEqual(self.place(slots, [person(BLUE, 55), person(RED, 10)]), {(1, 0), (0, 1)})
 
-    def test_a_frame_keeps_three_boxes_known_characters_first(self):
+    def test_a_frame_keeps_more_than_three_people(self):
         slots = self.slots((RED, 5, None), (BLUE, 60, None), (GREEN, 110, 'hero'))
         detections = [person(RED, 5), person(BLUE, 60), person(GREEN, 110), person(GOLD, 160)]
         placed = tracking.assign_frame(slots, detections, SAME)
-        self.assertEqual(len(placed), 3)
+        self.assertEqual({item['slot'] for item in placed}, {0, 1, 2, 3})   # the fourth person is kept
+        self.assertEqual(len(slots), 4)                                     # and gets their own colour
+
+    def test_an_explicit_cap_still_keeps_known_characters_first(self):
+        slots = self.slots((RED, 5, None), (BLUE, 60, None), (GREEN, 110, 'hero'))
+        detections = [person(RED, 5), person(BLUE, 60), person(GREEN, 110), person(GOLD, 160)]
+        placed = tracking.assign_frame(slots, detections, SAME, max_boxes=2)
+        self.assertEqual(len(placed), 2)
         self.assertIn(2, {item['slot'] for item in placed})                 # the known character stays
-        self.assertNotIn(3, {item['slot'] for item in placed})              # the fourth person is left out
-        self.assertEqual(len(slots), 3)                                     # and does not become a slot
+
+    def test_a_crowd_fills_every_colour_and_no_more(self):
+        colours = tracking.MAX_SLOTS
+        crowd = [{'box': box(5 + 60 * i), 'vector': [0.] * i + [1.] + [0.] * colours, 'small': False} for i in range(colours + 1)]
+        slots = []
+        placed = tracking.assign_frame(slots, crowd[:5], SAME)
+        self.assertEqual(len(placed), 5)                                    # five people, five colours
+        placed = tracking.assign_frame(slots, crowd, SAME)
+        self.assertEqual(len(placed), colours)                              # the ninth person finds no colour
+        self.assertEqual(len(slots), colours)
+
+    def test_global_assignment_places_five_people_on_an_open_cut(self):
+        vectors = [[0.] * i + [1.] + [0.] * 5 for i in range(5)]
+        slots = [Slot(i, 'first_frame', None, None, box(5 + 60 * i), vectors[i]) for i in range(3)]
+        detections = [{'box': box(5 + 60 * i), 'vector': vectors[i], 'small': False} for i in range(5)]
+        predicted = {slot.number: slot.box for slot in slots}
+        placed, _ = tracking.assign_global(slots, detections, SAME, predicted, locked=False)
+        self.assertEqual({item['slot'] for item in placed}, {0, 1, 2, 3, 4})
 
     def test_new_people_only_fill_what_matched_people_leave_free(self):
         slots = self.slots((RED, 5, None), (BLUE, 60, None))
         placed = tracking.assign_frame(slots, [person(RED, 5), person(BLUE, 60), person(GREEN, 110), person(GOLD, 160)], SAME)
-        self.assertEqual({item['slot'] for item in placed}, {0, 1, 2})
-        self.assertEqual(len(slots), 3)
+        self.assertEqual({item['slot'] for item in placed}, {0, 1, 2, 3})
+        self.assertEqual(len(slots), 4)
+        capped = self.slots((RED, 5, None), (BLUE, 60, None))
+        placed = tracking.assign_frame(capped, [person(RED, 5), person(BLUE, 60), person(GREEN, 110), person(GOLD, 160)], SAME, max_boxes=3)
+        self.assertEqual({item['slot'] for item in placed}, {0, 1, 2})  # with a smaller room, matched people come first
 
     def test_never_more_slots_than_colours(self):
         slots = [Slot(number, 'first_frame', None, None, None, [0.] * number + [1.]) for number in range(tracking.MAX_SLOTS)]

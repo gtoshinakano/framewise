@@ -161,17 +161,19 @@ class TargetCharactersTest(unittest.TestCase):
         self.assertEqual([(s['slot'], s['origin'], s['character_context_id']) for s in state['run']['slots']], [(0, 'appeared', None), (1, 'appeared', None)])
         self.assertEqual(self.layout(state)[15], {0: A, 1: B})
 
-    def test_a_frame_never_stores_more_than_three_boxes_and_known_people_come_first(self):
+    def test_a_frame_keeps_every_person_beyond_three_and_the_known_person_keeps_slot_0(self):
         self.evaluate()
         self.first_frame('c1', [(D, 'ctx', 'manual')])
         people = [(A, RED), (B, BLUE), (C, GREEN), (D, GOLD)]
         job = self.detect([people, people, people], first=[(D, GOLD)])
         self.assertEqual(job['status'], 'done', job)
-        layout = self.layout(self.state())
+        state = self.state()
+        layout = self.layout(state)
+        self.assertEqual(state['max_boxes'], target_characters.target_tracking.MAX_SLOTS)
         self.assertEqual(layout[10], {0: D})  # the first frame is shown as the user left it, whatever the detector would find
         for ordinal in ORDINALS[1:]:
-            self.assertEqual(len(layout[ordinal]), 3)
-            self.assertIn(0, layout[ordinal])  # the first-frame person, who is known, is never the one left out
+            self.assertEqual(len(layout[ordinal]), 4)  # no cap of three: all four people are tracked
+            self.assertEqual(layout[ordinal][0], D)    # the first-frame person keeps their colour
 
     def test_people_who_appear_later_get_a_slot_and_a_name_from_the_gallery_without_joining_it(self):
         self.evaluate()
@@ -567,7 +569,8 @@ class TargetCharactersTest(unittest.TestCase):
         self.assertEqual(self.client.post(boxes, json={'frame_ordinal': 15, 'box': [1, 1, 20, 20], 'slot': 0}).status_code, 409)  # colour in use
         third = self.client.post(boxes, json={'frame_ordinal': 15, 'box': [130, 5, 170, 70]})
         self.assertEqual((third.status_code, third.json()['slot'], third.json()['created_slot']), (200, 2, True))
-        self.assertEqual(self.client.post(boxes, json={'frame_ordinal': 15, 'box': [180, 5, 230, 70]}).status_code, 409)  # a fourth box
+        fourth = self.client.post(boxes, json={'frame_ordinal': 15, 'box': [180, 5, 230, 70]})  # more than three people fit
+        self.assertEqual((fourth.status_code, fourth.json()['slot'], fourth.json()['created_slot']), (200, 3, True))
         self.assertEqual(self.client.post(boxes, json={'frame_ordinal': 15, 'box': [0, 0, 500, 20]}).status_code, 400)    # outside the frame
         self.assertEqual(self.client.post(boxes, json={'frame_ordinal': 99, 'box': [1, 1, 20, 20]}).status_code, 400)     # not an evaluated frame
         first, second = in_frame[:2]
@@ -760,11 +763,15 @@ class FrameCapacityTest(unittest.TestCase):
         return ([{'origin': 'first_frame', 'ignored': 0}] * opening + [{'origin': 'first_frame', 'ignored': 1}] * ignored
                 + [{'origin': 'tracked', 'ignored': 0}] * other)
 
-    def test_a_frame_always_has_room_for_every_person_of_the_opening_frame(self):
-        # four people in the opening frame: the fourth must be drawable on a later frame without locking the cast
-        self.assertEqual(target_characters.frame_capacity(self.slots(4)), 4)
-        self.assertEqual(target_characters.frame_capacity(self.slots(4), locked=True), 4)
+    def test_a_frame_has_room_for_one_box_per_colour(self):
+        # no per-frame cap of three: scenes with many people keep every colour of the cut
+        colours = target_characters.target_tracking.MAX_SLOTS
+        self.assertEqual(target_characters.MAX_BOXES, colours)
+        self.assertEqual(target_characters.frame_capacity(self.slots(4)), colours)
+        self.assertEqual(target_characters.frame_capacity(self.slots(4), locked=True), colours)
 
-    def test_the_open_cap_stays_three_for_smaller_openings(self):
-        self.assertEqual(target_characters.frame_capacity(self.slots(2, other=3)), target_characters.MAX_BOXES)
-        self.assertEqual(target_characters.frame_capacity(self.slots(2, ignored=3)), target_characters.MAX_BOXES)
+    def test_capacity_no_longer_depends_on_the_opening_headcount(self):
+        colours = target_characters.target_tracking.MAX_SLOTS
+        self.assertEqual(target_characters.frame_capacity(self.slots(2, other=3)), colours)
+        self.assertEqual(target_characters.frame_capacity(self.slots(2, ignored=3)), colours)
+        self.assertEqual(target_characters.frame_capacity(self.slots(0)), colours)

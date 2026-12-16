@@ -51,6 +51,17 @@ const sheets: Record<string, ShortcutSheet> = {
     { keys: ['Ctrl+Z'], does: 'Undo a dialogue change', when: 'outside a text field' }, { keys: ['Ctrl+Shift+Z', 'Ctrl+Y'], does: 'Redo', when: 'outside a text field' },
     { keys: ['Esc'], does: 'Close sequence' },
   ] }] },
+  speakers: { title: 'Identify speakers', groups: [{ title: 'Speaker', items: [
+    { keys: ['1–9', '0'], does: 'Pick the speaker on that face, then go on', when: 'letters on the later faces' },
+    { keys: ['Shift+1'], does: 'Give the face every open line of this voice', when: 'asks first' },
+    { keys: ['Enter'], does: 'Confirm the guessed speaker' }, { keys: ['L'], does: 'Keep it as it is, never ask again' },
+    { keys: ['U'], does: 'New Unregistered card for this line' },
+  ] }, { title: 'Playback and lines', items: [
+    { keys: ['Space'], does: 'Play / pause the line' }, { keys: ['R'], does: 'Replay the line' },
+    { keys: ['Shift+Space'], does: 'Play from the playhead', when: 'click the waveform to move it' },
+    { keys: ['←', '→'], does: 'Previous / next line' }, { keys: ['[', ']'], does: 'Previous / next line' },
+    { keys: ['E'], does: 'Edit the line (split at the cursor)' }, { keys: ['Esc'], does: 'Cancel the edit, else close' },
+  ] }] },
   sequence: { title: 'Sequence', groups: [{ title: 'Sequence', items: [{ keys: ['Esc'], does: 'Close sequence' }] }] },
   dialog: { title: 'Dialog', groups: [] },
 }

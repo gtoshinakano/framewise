@@ -1,6 +1,6 @@
 import { CharacterSelect } from './CharacterSelect'
 import { useEffect, useMemo, useRef, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react'
-import { Check, Merge, Plus, Scissors, Trash2, X } from 'lucide-react'
+import { Check, Merge, Plus, Scissors, Trash2, UserRoundSearch, X } from 'lucide-react'
 import type { ContextItem, Cut, TranscriptSegment } from './api'
 import { IconButton } from './EditorUi'
 import { contiguousRange, crossing, speakerColor, speakerConfidence, stamp } from './lineEditView'
@@ -58,6 +58,8 @@ type Props = {
   newCard?: () => Promise<string | null>
   /** The person accepts the speakers as they are. */
   onConfirm: (lines: TranscriptSegment[]) => void
+  /** Opens the speaker review (one line at a time, keys pick the speaker); not offered inside the review itself. */
+  onIdentify?: () => void
   hint?: ReactNode
 }
 
@@ -65,7 +67,7 @@ type Item = { type: 'line'; line: TranscriptSegment } | { type: 'draft' }
 
 const INTERACTIVE = 'select,button,textarea,input,a'
 
-export function TranscriptLines({ cut, lines, characters, names, selected, onSelect, draft, onDraft, busy, time, onEdit, onSave, onCancel, onDelete, onSplit, canSplit, onMerge, onAdd, onAssign, newCard, onConfirm, hint }: Props) {
+export function TranscriptLines({ cut, lines, characters, names, selected, onSelect, draft, onDraft, busy, time, onEdit, onSave, onCancel, onDelete, onSplit, canSplit, onMerge, onAdd, onAssign, newCard, onConfirm, onIdentify, hint }: Props) {
   const area = useRef<HTMLTextAreaElement>(null)
   const anchor = useRef<string | null>(null)
   const dragging = useRef(false)
@@ -163,6 +165,7 @@ export function TranscriptLines({ cut, lines, characters, names, selected, onSel
         <IconButton icon={X} label="Clear the selection" size="sm" onClick={() => onSelect([])} />
       </>}
       {unsure.length > 0 && !draft && <IconButton icon={Check} label="Confirm the speaker of every line marked unsure or check, as it is" size="sm" text={`Confirm ${unsure.length}`} disabled={busy} onClick={() => onConfirm(unsure)} />}
+      {onIdentify && !draft && <IconButton icon={UserRoundSearch} label="Identify speakers one line at a time, picking each with a key" size="sm" text="Identify" onClick={onIdentify} />}
       <IconButton icon={Plus} label="Add a line at the playhead" size="sm" text="Add" disabled={busy || !!draft} onClick={onAdd} />
     </div>
     {items.length ? <ul ref={list} role="listbox" aria-multiselectable aria-label="Spoken lines" className="scrollbar min-h-0 max-h-80 flex-1 space-y-1 overflow-y-auto pr-0.5 lg:max-h-none">

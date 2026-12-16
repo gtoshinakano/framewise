@@ -320,7 +320,7 @@ def add_box_in(conn, run_id: str, body: TargetBoxCreate):
     used = {row['slot'] for row in _frame_boxes(conn, run_id, body.frame_ordinal) if row['slot'] in visible}
     limit = target_characters.frame_capacity(slots.values(), bool(run['cast_locked']))
     if len(used) >= limit:
-        raise HTTPException(409, f'A frame holds at most {limit} boxes')
+        raise HTTPException(409, f'Every colour already has a box in this frame (at most {limit} people per cut)')
     created = False
     if body.slot is not None:
         if body.slot not in visible:
@@ -438,7 +438,7 @@ def _promote_candidate(conn, run, candidate, row, slots, boxes, requested):
     visible = {number for number, slot in slots.items() if not slot['ignored']}
     limit = target_characters.frame_capacity(slots.values(), bool(run['cast_locked']))
     if len(taken & visible) >= limit:
-        raise HTTPException(409, f'This frame already has {limit} boxes')
+        raise HTTPException(409, f'Every colour already has a box in this frame (at most {limit} people per cut)')
     number = requested if requested is not None else candidate.get('suggested_slot')
     if number is None:
         number = next((i for i in range(target_tracking.MAX_SLOTS) if i not in slots), None)
@@ -461,7 +461,7 @@ def _accept_split(conn, run, candidate, frame, slots, boxes):
         raise HTTPException(409, 'This split overlaps a box you edited. Edit the frame by hand to keep your changes.')
     limit = target_characters.frame_capacity(slots.values(), bool(run['cast_locked']))
     if sum(not slots[box['slot']]['ignored'] for box in boxes) - len(replaced) + 2 > limit:
-        raise HTTPException(409, f'This frame can hold at most {limit} boxes')
+        raise HTTPException(409, f'This frame can hold at most {limit} boxes, one per colour')
     for part in parts:
         _check_box(frame, part['box'])
     conn.executemany('DELETE FROM target_detections WHERE id=?', ((box['id'],) for box in replaced))

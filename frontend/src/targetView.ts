@@ -10,7 +10,7 @@ export type TargetRun = { id: string; selection_key: string; stale: boolean; sta
 export type TargetJob = { id: string; status: string; stage: string; error: string | null }
 export type TargetDetections = { evaluation: 'current' | 'missing'; selection_key: string | null; max_boxes: number; run: TargetRun | null; job: TargetJob | null; cast_locked?: boolean }
 
-export const MAX_TARGET_BOXES = 3
+export const MAX_TARGET_BOXES = 8 // one box per colour of the cut (target_tracking.MAX_SLOTS)
 
 export const boxesInFrame = (run: TargetRun, ordinal: number) => run.detections.filter(item => item.frame_ordinal === ordinal)
 export const frameNeedsReview = (frame: TargetFrameInfo | undefined) => !!frame?.review && !frame.review.reviewed && Object.keys(frame.review.flags).length > 0
@@ -20,7 +20,7 @@ export const REVIEW_LABELS: Record<string, string> = {
   suspected_merge: 'Possible merged box', jump: 'Position jump', duplicate_character: 'Duplicate character',
 }
 
-/** A frame holds at most three boxes: drawing another needs one removed first. */
+/** A frame holds one box per colour: once every colour is in it, drawing another needs one removed first. */
 export const canDraw = (run: TargetRun, ordinal: number, limit = MAX_TARGET_BOXES) => boxesInFrame(run, ordinal).length < limit
 
 export const slotName = (slot: TargetSlot | undefined) => slot?.character_name || 'Unknown'
