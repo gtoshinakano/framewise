@@ -35,6 +35,8 @@ services:
       - model_cache:/models/cache
       # Unify: host /models/huggingface shadows the model_cache volume path HF_HOME points at.
       - /models/huggingface:/models/cache/huggingface
+      # Mel-Band RoFormer for the voice track (vocal_track.py): python3 scripts/install-model.py melband-roformer
+      - ${MELBAND_MODEL_DIR:-./.models/melband}:/models/melband:ro
     devices:
       - /dev/kfd:/dev/kfd
       - /dev/dri:/dev/dri

@@ -17,6 +17,8 @@ import { TranscriptLines } from './TranscriptLines'
 import { NEW_CARD, nextCardTitle } from './unregisteredView'
 import { bodyOf, loadPeaks, useLineEdits, useLinePlayer, useWaveformPeaks } from './useLineEdits'
 import { useEvent } from './useEvent'
+import { useVocals, useWaveLayers, VocalsControl } from './VocalsControl'
+import { playbackSource, uncoveredVoice } from './vocalsView'
 
 type Props = {
   episodeId: string
@@ -125,7 +127,12 @@ export function SpeakerReviewDialog({ episodeId, projectId, transcript, cuts, wa
   // Playback.
   const audioAvailable = hasAudio && !preparing
   const player = useLinePlayer()
-  const { bars, fine } = useWaveformPeaks(episodeId, view, audioAvailable, waveform)
+  const vocals = useVocals(episodeId, audioAvailable)
+  const [layers, setLayers] = useWaveLayers()
+  const { bars, fine, voices, songs } = useWaveformPeaks(episodeId, view, audioAvailable, waveform, vocals.version)
+  const gaps = useMemo(() => uncoveredVoice(voices, view, [...shown.map(item => ({ start: item.start_time, end: item.end_time })), ...songs]), [voices, view, shown, songs])
+  const track = playbackSource(layers, vocals.ready)
+  useEffect(() => { player.stop() }, [track])
   const playLine = useCallback(() => { if (line) player.playFrom(Math.max(0, line.start_time - PAD), line.end_time + PAD) }, [line, player.playFrom])
   // The playhead: where playback stopped or the waveform was clicked; before any of that, the line's start.
   const playhead = player.time > 0 ? player.time : line?.start_time ?? view.start
@@ -148,7 +155,7 @@ export function SpeakerReviewDialog({ episodeId, projectId, transcript, cuts, wa
     const item = following === null ? null : resolve(queue[following])
     if (!item) return
     const position = lines.findIndex(entry => entry.id === item.id)
-    if (position >= 0 && audioAvailable) void loadPeaks(episodeId, windowAround(lines, position))
+    if (position >= 0 && audioAvailable) void loadPeaks(episodeId, windowAround(lines, position), vocals.version)
     const target = cutAt(cuts, (item.start_time + item.end_time) / 2)
     if (target) new Image().src = frameUrl(target, (item.start_time + item.end_time) / 2)
   }, [index, queue])
@@ -283,7 +290,7 @@ export function SpeakerReviewDialog({ episodeId, projectId, transcript, cuts, wa
         <button type="button" className="btn btn-quiet px-2.5 py-2" disabled={index >= queue.length - 1} onClick={() => go(index + 1)} aria-keyshortcuts="ArrowRight" title="Next line (→ or ] )">Next <ArrowRight size={14} /></button>
         <button onClick={onClose} className="rounded-md p-1.5 text-[#aeb5c1] hover:bg-[#272e3a] hover:text-white" aria-label="Close" title="Close (Esc)"><X size={18} /></button>
       </header>
-      {audioAvailable && <audio ref={player.audio} preload="auto" src={mediaUrl(episodeId, 'audio')} className="hidden" />}
+      {audioAvailable && <audio ref={player.audio} preload="auto" src={mediaUrl(episodeId, track)} className="hidden" />}
       {!line ? <div className="muted grid flex-1 place-items-center p-10 text-center text-sm">{!transcript.length ? 'Loading the transcript…' : queue.length ? 'This line was deleted or replaced. Use Previous or Next.' : 'Every line has a speaker. Switch on “Include check lines” to go through the unsure guesses too.'}</div>
         : <div className="scrollbar grid min-h-0 flex-1 grid-cols-1 gap-3 overflow-y-auto p-4 lg:grid-cols-[minmax(18rem,26rem)_1fr]">
           <section className="flex min-w-0 flex-col gap-2">
@@ -312,7 +319,13 @@ export function SpeakerReviewDialog({ episodeId, projectId, transcript, cuts, wa
             <p className="muted text-[10px] leading-4">Keys: <b>1–9, 0</b> and the letters on the faces pick the speaker (Shift: the whole voice) · <b>Space</b> play/pause the line · <b>Shift+Space</b> play from the playhead · <b>R</b> replay · <b>Enter</b> confirm the guess · <b>L</b> leave · <b>U</b> new Unregistered card · <b>E</b> edit the text · <b>← →</b> previous/next line (click any line to jump to it) · <b>Esc</b> close</p>
           </section>
           <section className="flex min-h-[18rem] min-w-0 flex-col gap-2">
-            <CutWaveform view={view} cut={cut ? { start: cut.start_time, end: cut.end_time } : view} bars={bars} bands={edits.bands} playhead={playhead} handles={edits.handles} message={message}
+            <div className="flex items-center gap-2">
+              <VocalsControl vocals={vocals} layers={layers} onLayers={setLayers} />
+              <span className="flex-1" />
+              {gaps.length > 0 && <span className="text-[10px] text-[#f0a64a]" title="Amber marks under the waveform: the voice track has speech there and no line covers it. Click one to play it, double-click to add a line.">{gaps.length} voice{gaps.length > 1 ? 's' : ''} with no line</span>}
+            </div>
+            <CutWaveform view={view} cut={cut ? { start: cut.start_time, end: cut.end_time } : view} bars={bars} voices={voices} layers={layers} gaps={gaps} bands={edits.bands} playhead={playhead} handles={edits.handles} message={message}
+              onGap={(gap, add) => add ? edits.add(playhead, gap) : player.playFrom(gap.start, gap.end)}
               onSeek={to => player.seek(to, view.end)} onSelectBand={(id, additive) => { if (id === '__draft') return; if (additive && live.length) setSelected(contiguousRange(order, live[0], id)); else if (queue.some(entry => resolve(entry)?.id === id) && id !== line?.id) focusLine(id); else setSelected([id]) }} />
             <TranscriptLines cut={cut ?? bounds} lines={shown} characters={characters} names={names} selected={live} onSelect={setSelected} onOpen={target => { if (target.id !== line?.id) focusLine(target.id) }} draft={draft} onDraft={setDraft} busy={busy || edits.working} time={player.time}
               onEdit={edits.edit} onSave={() => void edits.save()} onCancel={() => setDraft(null)} onDelete={() => void edits.remove()} onSplit={caret => void edits.split(caret)} canSplit={edits.canSplit} onMerge={edits.merge} onAdd={() => edits.add(playhead)}

@@ -24,7 +24,7 @@ from starlette.background import BackgroundTask
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import analysis_context, db, episode_requests, media, worker, cut_history, cut_previews, storage, frame_source, frame_cache, subtitle_store, summary_jobs, audio_worker, prompt_context, job_kinds, runs, structured_results, episode_events, episode_jobs
-from . import agent_log, character_decisions, audio_ranges, name_glossary, speaker_attribution, line_edit, waveform_range, transcript_corrections, unregistered, cut_readiness
+from . import agent_log, character_decisions, audio_ranges, name_glossary, speaker_attribution, line_edit, waveform_range, transcript_corrections, unregistered, cut_readiness, vocal_track
 from .transcript_parts import manual_metadata
 from .analysis_context import json_object_or_empty, serialize_cut, serialize_transcript
 from .external_api import AnalysisContext, AnalysisResult, ContextItem, EpisodeSubtitles, Transcript, VoiceSample, router as external_router
@@ -3141,13 +3141,44 @@ def retry_job(conn, job_id):
 
 
 @app.get("/api/episodes/{episode_id}/waveform-range")
-def get_waveform_range(episode_id: str, start: float, end: float, bins: int = 500):
-    """Peaks of one stretch of the audio (at most 300 s), fine enough to place a line's edges."""
+def get_waveform_range(episode_id: str, start: float, end: float, bins: int = 500, vocals: bool = False):
+    """Peaks of one stretch of the audio (at most 300 s), fine enough to place a line's edges.
+
+    With ``vocals=true`` the answer also has ``vocals``: the peaks of the voices alone (``vocal_track``) over the same bins,
+    or null while the episode has no current voice track, and ``ranges``: the OP, ED and repeated stretches in the window
+    (transcription leaves them out, so their singing is not a missed line)."""
     episode = require_episode(episode_id)
+    path = media.episode_dir(episode["project_id"], episode_id)
     try:
-        return waveform_range.peaks(media.episode_dir(episode["project_id"], episode_id) / "audio.wav", start, end, bins)
+        result = waveform_range.peaks(path / "audio.wav", start, end, bins)
+        if vocals:
+            track = vocal_track.ready_path(path)
+            result["vocals"] = waveform_range.peaks(track, start, end, bins)["peaks"] if track else None
+            with db.connect() as conn:
+                result["ranges"] = [{"start": row["start_time"], "end": row["end_time"], "kind": row["kind"]}
+                                    for row in audio_ranges.public(conn, episode_id) if row["end_time"] > start and row["start_time"] < end]
+        return result
     except ValueError as exc:
         raise HTTPException(400, str(exc))
+
+
+@app.get("/api/episodes/{episode_id}/vocals")
+def get_vocals(episode_id: str):
+    """Whether the episode's voice track is current (``ready``), out of date (``stale``: Prepare ran again) or ``missing``,
+    and its newest separation job."""
+    episode = require_episode(episode_id)
+    job = db.one("""SELECT id,status,stage,error FROM jobs WHERE episode_id=? AND pipeline='vocals' ORDER BY rowid DESC LIMIT 1""", (episode_id,))
+    return {**vocal_track.state(media.episode_dir(episode["project_id"], episode_id)), "has_audio": episode["has_audio"], "job": job}
+
+
+@app.post("/api/episodes/{episode_id}/vocals")
+def separate_vocals(episode_id: str):
+    """Queue the voice track of the episode (music and effects removed) on the audio worker; an active request is reused."""
+    with db.connect() as conn:
+        audio_episode_for_queue(conn, episode_id)
+        job_id = vocal_track.queue(conn, episode_id)
+    worker.wake_event.set()
+    return {"job_id": job_id}
 
 
 @app.get("/api/episodes/{episode_id}/waveform")
@@ -3194,6 +3225,8 @@ async def get_media(episode_id: str, name: str, request: Request):
         mime = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
     elif name == "audio":
         target, mime = path / "audio.wav", "audio/wav"
+    elif name == "vocals":
+        target, mime = vocal_track.ready_path(path) or path / "vocals.missing", "audio/wav"
     elif re.fullmatch(r"frame_\d{6}\.jpg", name):
         target, mime = path / "frames" / name, "image/jpeg"
         manifest = get_frames(episode_id)

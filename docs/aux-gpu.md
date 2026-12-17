@@ -82,3 +82,19 @@ beside it. Now `aux_worker.release_when_idle` closes the kept `BulkRuntime` (whi
 after `AUX_IDLE_RELEASE_SECONDS` (default 300) without an aux job, and `point_detect.Detector` drops its AniRef after the
 same time without a double-click. Batches keep the speed-up; the first job after a pause loads the models again (a few
 seconds). `0` keeps them for the worker's life. Tests: `tests/test_aux_worker.py` (`IdleReleaseTest`).
+
+## Room before an audio job (2026-12-17)
+
+A transcription failed with "CUDA out of memory" while ComfyUI held 6.2 GB of cached models and the aux worker 9 GB.
+Now the audio worker calls `aux_room.make_room(pipeline)` under the `aux` lock before every job: when the card has less
+free memory than the job wants (`aux_room.NEEDS_MB`: transcription 8000 MB, the other audio kinds 3000; `AUX_ROOM_MB`
+overrides), it asks each ComfyUI in `AUX_FREE_COMFYUI_URLS` (default the script-writer one, `http://192.168.0.6:8189`)
+to unload its models (`POST /free`; they load again on next use) and writes `DATA_DIR/.aux-release-request`, which the
+idle aux worker reads within 2 s to drop its kept models and PyTorch's cache (`aux_worker.release_on_request`, also
+when no model is loaded). It then waits up to `AUX_ROOM_WAIT_SECONDS` (20) for the memory. It never fails a job: a card
+still short is logged and the job runs. A ComfyUI prompt that is running keeps its memory until it ends. Tests:
+`tests/test_aux_room.py`.
+
+## Voice track (2026-12-17)
+
+The audio worker also runs the `vocals` job (`backend/app/vocal_track.py`): Mel-Band RoFormer fp32 (about 0.9 GB of weights) separates an episode's voices from its music and effects for the line editor's waveform. It holds `aux_gpu` like transcription, loads the model for the job and frees it after (`release_gpu`). On the CPU one 8 s window takes about 19 s, so it is only practical on the RTX; `VOCALS_DEVICE` overrides the device.

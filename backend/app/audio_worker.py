@@ -10,7 +10,7 @@ import uuid
 import wave
 from pathlib import Path
 
-from . import audio_lines, audio_ranges, line_voices, name_glossary, transcript_names, db, gpu_device, job_inputs, job_kinds, media, worker
+from . import audio_lines, audio_ranges, aux_room, line_voices, name_glossary, transcript_names, db, gpu_device, job_inputs, job_kinds, media, worker
 from .audio_matching import assign_words, overlap_index, reconcile_speakers, restore_aligned_text
 
 log = logging.getLogger(__name__)
@@ -501,6 +501,8 @@ def main():
                     try:
                         pipeline = db.one('SELECT pipeline FROM jobs WHERE id=?', (job_id,))['pipeline']
                         kind = job_kinds.KINDS[pipeline]
+                        # ComfyUI and the aux worker keep models on the same card: free them first when it is short.
+                        aux_room.make_room(pipeline)
                         if kind.handler:
                             kind.run(job_id, owner)
                         else:

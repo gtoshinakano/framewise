@@ -24,7 +24,7 @@ import os
 import threading
 import time
 
-from . import anime_bulk, db, gpu_device, inference_worker, job_kinds, worker
+from . import anime_bulk, aux_room, db, gpu_device, inference_worker, job_kinds, worker
 
 log = logging.getLogger('framewise.aux_worker')
 
@@ -45,6 +45,31 @@ def release_when_idle(runtime, idle_since, now=None):
     runtime.close()  # drops the models and empties PyTorch's CUDA cache (also what the keyframe scoring left reserved)
     log.info('Aux worker released its models after %.0f s without a job', now - idle_since)
     return True
+
+
+def empty_cuda_cache():
+    import gc
+    gc.collect()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except ImportError:
+        pass
+
+
+def release_on_request(runtime, since):
+    """The audio worker asked for room (``aux_room.make_room``): drop the kept models and PyTorch's cache now, also
+    what the keyframe scoring left reserved when no model is loaded. Returns the request time handled, else ``since``."""
+    at = aux_room.release_requested_since(since)
+    if at is None:
+        return since
+    if holds_models(runtime):
+        runtime.close()
+    else:
+        empty_cuda_cache()
+    log.info('Aux worker let go of its models and cached GPU memory for an audio job')
+    return at
 
 
 def run(job_id, owner, runtime=None):
@@ -101,10 +126,12 @@ def main():
     runtime = anime_bulk.BulkRuntime() if KEEP_MODELS else None
     log.info('Aux worker keeps its models loaded between jobs: %s (released after %.0f s idle)', KEEP_MODELS, IDLE_RELEASE)
     idle_since = time.monotonic()
+    handled_request = time.time()  # requests from before this start found nothing loaded
     while True:
         try:
             claimed = worker.claim_job(pipelines)
             if not claimed:
+                handled_request = release_on_request(runtime, handled_request)
                 release_when_idle(runtime, idle_since)
                 time.sleep(2)
                 continue
@@ -125,6 +152,9 @@ def main():
                 done.set()
                 beat.join(timeout=1)
                 idle_since = time.monotonic()
+                # A job that failed inside its own handler (subtitle_locate out of memory, 2026-12-17) left ~9 GB
+                # reserved in PyTorch's cache until the next release; kept models stay, only unused blocks go.
+                empty_cuda_cache()
         except Exception:
             log.exception('Aux worker error')
             time.sleep(2)

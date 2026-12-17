@@ -14,34 +14,41 @@ export const bodyOf = (line: TranscriptSegment): LineBody => ({ start_time: line
 // ---- Waveform peaks: one request per window, kept for the session (a few hundred numbers each). ----
 
 const PEAKS_KEPT = 80
-const peakCache = new Map<string, Promise<number[]>>()
+const NO_SPANS: Span[] = []
+type Peaks = { peaks: number[]; vocals: number[] | null; ranges: Span[] }
+const peakCache = new Map<string, Promise<Peaks>>()
 
-/** The detailed peaks of exactly `view`, from the 16 kHz audio; cached, so walking back and forth asks once per window. */
-export function loadPeaks(episodeId: string, view: Span): Promise<number[]> {
-  const key = `${episodeId}:${view.start}:${view.end}`
+/**
+ * The detailed peaks of exactly `view`, from the 16 kHz audio, and of the voice track over the same bins when `vocals` names
+ * its current version (vocal_track.py); cached, so walking back and forth asks once per window.
+ */
+export function loadPeaks(episodeId: string, view: Span, vocals: string | null = null): Promise<Peaks> {
+  const key = `${episodeId}:${view.start}:${view.end}:${vocals ?? ''}`
   const known = peakCache.get(key)
   if (known) { peakCache.delete(key); peakCache.set(key, known); return known }
-  const request = api<{ peaks: number[] }>(`/episodes/${encodeURIComponent(episodeId)}/waveform-range?start=${view.start}&end=${view.end}&bins=${binsFor(view)}`)
-    .then(result => result.peaks)
-    .catch(() => { peakCache.delete(key); return [] as number[] })
+  const request = api<{ peaks: number[]; vocals?: number[] | null; ranges?: Span[] }>(`/episodes/${encodeURIComponent(episodeId)}/waveform-range?start=${view.start}&end=${view.end}&bins=${binsFor(view)}${vocals ? '&vocals=true' : ''}`)
+    .then(result => ({ peaks: result.peaks, vocals: result.vocals ?? null, ranges: result.ranges ?? [] }))
+    .catch(() => { peakCache.delete(key); return { peaks: [] as number[], vocals: null, ranges: [] as Span[] } })
   peakCache.set(key, request)
   while (peakCache.size > PEAKS_KEPT) peakCache.delete(peakCache.keys().next().value!)
   return request
 }
 
-/** The bars to draw for `view`: the detailed peaks once they are here, the episode overview until then. */
-export function useWaveformPeaks(episodeId: string, view: Span, available: boolean, waveform: Waveform | null) {
-  const key = `${episodeId}:${view.start}:${view.end}`
-  const [fine, setFine] = useState<{ key: string; peaks: number[] } | null>(null)
+/** The bars to draw for `view`: the detailed peaks once they are here, the episode overview until then; `voices` once the voice track is. */
+export function useWaveformPeaks(episodeId: string, view: Span, available: boolean, waveform: Waveform | null, vocals: string | null = null) {
+  const key = `${episodeId}:${view.start}:${view.end}:${vocals ?? ''}`
+  const [fine, setFine] = useState<{ key: string; peaks: Peaks } | null>(null)
   useEffect(() => {
     if (!available || view.end <= view.start) return
     let current = true
-    void loadPeaks(episodeId, view).then(peaks => { if (current) setFine({ key, peaks }) })
+    void loadPeaks(episodeId, view, vocals).then(peaks => { if (current) setFine({ key, peaks }) })
     return () => { current = false }
   }, [available, episodeId, key])
-  const fineHere = fine?.key === key ? fine.peaks : null
+  const here = fine?.key === key ? fine.peaks : null
+  const fineHere = here?.peaks ?? null
   const bars = useMemo(() => fineHere?.length ? fineHere : overviewBars(waveform, view, 100), [fineHere, waveform, view])
-  return { bars, fine: fineHere }
+  // OP, ED and repeated stretches (audio ranges): transcription leaves them out, so their singing is never a missed line.
+  return { bars, fine: fineHere, voices: fineHere?.length ? here?.vocals ?? null : null, songs: here?.ranges ?? NO_SPANS }
 }
 
 // ---- Playback of the episode audio between two times. ----
@@ -158,8 +165,10 @@ export function useLineEdits({ episodeId, lines, view, bounds, names, onChanged,
     setDraft({ kind: 'edit', id: line.id, ids: [], ...base, base })
     setSelected([line.id])
   }
-  function add(playhead: number) {
-    const span = newLineSpan(bounds, playhead)
+  /** A new line at the playhead, or over `over` (voice no line covers) kept inside the bounds. */
+  function add(playhead: number, over?: Span) {
+    const inside = over && { start: Math.max(bounds.start_time, over.start), end: Math.min(bounds.end_time, over.end) }
+    const span = inside && inside.end - inside.start >= 0.1 ? { start: Math.round(inside.start * 1000) / 1000, end: Math.round(inside.end * 1000) / 1000 } : newLineSpan(bounds, playhead)
     const base = { start: span.start, end: span.end, text: '', speaker_label: '', character_context_id: null }
     setDraft({ kind: 'new', id: null, ids: [], ...base, base })
     setSelected([])

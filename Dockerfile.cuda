@@ -22,6 +22,8 @@ FROM deps AS audio
 RUN python -m pip uninstall -y wevisone-vl && python -m pip install --no-cache-dir --timeout 120 --retries 10 --extra-index-url https://download.pytorch.org/whl/cu128 --extra-index-url https://download.pytorch.org/whl/cpu \
     'torch==2.11.0+cu128' 'torchaudio==2.11.0+cu128' 'numpy==2.2.6' 'torchcodec==0.11.0+cpu' 'gradio==6.17.3' 'qwen-asr==0.0.6' 'pyannote.audio==4.0.5' && \
     python -m pip check && python -c 'import torch; assert torch.version.cuda; from qwen_asr import Qwen3ASRModel; from pyannote.audio import Pipeline; from torchcodec.decoders import AudioDecoder'
+# The voice separator (vocal_track.py, Mel-Band RoFormer); its own layer so the packages above stay cached.
+RUN python -m pip install --no-cache-dir 'rotary-embedding-torch==0.9.2' 'einops==0.8.2' && python -m pip check && python -c 'import rotary_embedding_torch, einops'
 COPY backend/app ./app
 RUN mkdir -p /home/appuser/.config && chown -R 10001:10001 /home/appuser/.config
 USER appuser

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react'
 import { clampEdge, percentIn, stamp, timeAt, type Span } from './lineEditView'
+import { layerScale, type WaveLayers } from './vocalsView'
 
 /** One line drawn over the waveform. */
 export type Band = { id: string; span: Span; color: string; selected: boolean; label: string }
@@ -12,6 +13,14 @@ type Props = {
   cut: Span
   /** Peaks from 0 to 1, evenly spread over the view. */
   bars: number[]
+  /** The voice track's peaks over the same bins (music and effects removed), when it exists. */
+  voices?: number[] | null
+  /** Which of the two to draw; without `voices` only the original is drawn. */
+  layers?: WaveLayers
+  /** Voice no line covers (vocalsView.uncoveredVoice): marked under the graph. */
+  gaps?: Span[]
+  /** Click on a gap mark plays it; double-click starts a new line over it. */
+  onGap?: (gap: Span, add: boolean) => void
   bands: Band[]
   playhead: number
   handles: Handles | null
@@ -25,7 +34,7 @@ const NUDGE = 0.01
 const NUDGE_FAST = 0.1
 
 /** The waveform of the cut and of the lines that cross its edges, with the cut's boundaries and the timing handles. */
-export function CutWaveform({ view, cut, bars, bands, playhead, handles, message, onSeek, onSelectBand }: Props) {
+export function CutWaveform({ view, cut, bars, voices, layers = 'both', gaps = [], onGap, bands, playhead, handles, message, onSeek, onSelectBand }: Props) {
   const box = useRef<HTMLDivElement>(null)
   const [drag, setDrag] = useState<{ edge: 'start' | 'end'; value: number } | null>(null)
   const timer = useRef<number | undefined>(undefined)
@@ -35,7 +44,10 @@ export function CutWaveform({ view, cut, bars, bands, playhead, handles, message
     return rect && rect.width > 0 ? (event.clientX - rect.left) / rect.width : 0
   }
   const span = handles && drag ? { ...handles.span, [drag.edge]: drag.value } as Span : handles?.span
-  const scale = 1 / Math.max(0.08, ...bars)
+  const hasVoices = !!voices?.length
+  const shown: WaveLayers = hasVoices ? layers : 'original'
+  const scale = layerScale(shown, bars, voices)
+  const height = (peak: number) => Math.max(2, Math.min(94, peak * scale * 94))
   const startPercent = percentIn(view, cut.start), endPercent = percentIn(view, cut.end)
 
   async function finish(edge: 'start' | 'end', value: number) {
@@ -74,10 +86,17 @@ export function CutWaveform({ view, cut, bars, bands, playhead, handles, message
 
   if (message) return <div className="muted flex h-24 items-center justify-center rounded-md bg-[#11151d] text-xs">{message}</div>
   return <div ref={box} className="relative h-24 touch-none select-none overflow-hidden rounded-md bg-[#11151d]" role="group" aria-label="Waveform of this cut and the lines that cross it" onPointerDown={event => { if (event.button === 0) onSeek(timeAt(view, fraction(event))) }}>
-    {bars.length ? <svg viewBox={`0 0 ${bars.length} 100`} preserveAspectRatio="none" className="pointer-events-none absolute inset-0 h-full w-full" aria-hidden>{bars.map((peak, index) => {
-      const height = Math.max(2, Math.min(94, peak * scale * 94))
-      return <rect key={index} x={index + 0.1} y={(100 - height) / 2} width="0.8" height={height} rx="0.3" fill="#a58ad9" />
-    })}</svg> : <p className="muted pointer-events-none absolute inset-0 flex items-center justify-center text-xs">Loading waveform…</p>}
+    {bars.length ? <svg viewBox={`0 0 ${bars.length} 100`} preserveAspectRatio="none" className="pointer-events-none absolute inset-0 h-full w-full" aria-hidden>
+      {shown !== 'voices' && bars.map((peak, index) => <rect key={index} x={index + 0.1} y={(100 - height(peak)) / 2} width="0.8" height={height(peak)} rx="0.3" fill={shown === 'both' ? '#4a5263' : '#a58ad9'} />)}
+      {shown !== 'original' && voices!.map((peak, index) => <rect key={`v${index}`} x={index + 0.1} y={(100 - height(peak)) / 2} width="0.8" height={height(peak)} rx="0.3" fill="#a58ad9" />)}
+    </svg> : <p className="muted pointer-events-none absolute inset-0 flex items-center justify-center text-xs">Loading waveform…</p>}
+    {hasVoices && <span className="pointer-events-none absolute bottom-1 right-1 z-[3] rounded bg-[#11151d]/80 px-1 text-[9px] font-semibold uppercase tracking-wide text-[#a58ad9]">{shown === 'both' ? <>voices <span className="text-[#7d879a]">· original</span></> : shown === 'voices' ? 'voices only' : 'original'}</span>}
+    {gaps.map(gap => {
+      const left = percentIn(view, gap.start), right = percentIn(view, gap.end)
+      return <button key={`${gap.start}`} type="button" title={`Voice with no line, ${stamp(gap.start)}–${stamp(gap.end)}. Click to play it; double-click to add a line here.`} aria-label={`Voice with no line at ${stamp(gap.start)}`}
+        onPointerDown={event => { if (event.button !== 0) return; event.stopPropagation(); onSeek(gap.start); onGap?.(gap, false) }} onDoubleClick={event => { event.stopPropagation(); onGap?.(gap, true) }}
+        className="absolute bottom-0 z-[4] h-2 cursor-pointer rounded-t-sm bg-[#f0a64a] hover:h-3 focus:outline-none focus-visible:ring-1 focus-visible:ring-white" style={{ left: `${left}%`, width: `${Math.max(0.4, right - left)}%` }} />
+    })}
     {/* Outside the cut the sound is dimmed: it belongs to the neighbouring cut, but a line may run into it. */}
     {startPercent > 0 && <div className="pointer-events-none absolute inset-y-0 left-0 bg-[#0b0e14]/60" style={{ width: `${startPercent}%` }} />}
     {endPercent < 100 && <div className="pointer-events-none absolute inset-y-0 right-0 bg-[#0b0e14]/60" style={{ width: `${100 - endPercent}%` }} />}

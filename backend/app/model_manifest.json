@@ -52,5 +52,14 @@
       {"name": "SenseNova-Loop-9B-Q8_0_ROCMFPX.gguf", "size": 9323910304, "sha256": "ad53ee33f608bc4f51182288ffc31a39713c74f748f2db94164a84ebdd710bfa"},
       {"name": "mmproj-SenseNova-Loop-9B-F16.gguf", "size": 918165888, "sha256": "c5bf826787f1a88b61d8288fe17cef989f4b8cca3cb3365651239923b86cfdcc"}
     ]
+  },
+  "melband-roformer": {
+    "repo": "Kijai/MelBandRoFormer_comfy",
+    "revision": "7dc5fa7824f1f3089a5c4b130d767004ccc1ed12",
+    "dir_env": "MELBAND_MODEL_DIR",
+    "default_dir": ".models/melband",
+    "files": [
+      {"name": "MelBandRoformer_fp32.safetensors", "size": 912885656, "sha256": "bdc1643fc59480722b50b223d6b07021eacdee4cb4d72f55dd600ee3c96d6327"}
+    ]
   }
 }

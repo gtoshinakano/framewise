@@ -7,6 +7,8 @@ import { contiguousRange, stamp, windowFor, type Span } from './lineEditView'
 import { TranscriptLines } from './TranscriptLines'
 import { useLineEdits, useLinePlayer, useWaveformPeaks } from './useLineEdits'
 import { requestSpeakerReview, speakerOpen } from './speakerQueueView'
+import { useVocals, useWaveLayers, VocalsControl } from './VocalsControl'
+import { playbackSource, uncoveredVoice } from './vocalsView'
 
 /** Seconds from the start of the cut. It lives here, not in the dialog, so a playing video does not re-render the whole Results tab. */
 function useCutTime(video: RefObject<HTMLVideoElement | null>, start: number, end: number, enabled: boolean) {
@@ -56,7 +58,11 @@ export function CutLineEditor({ cut, waveform, transcript, hasAudio, preparing, 
 
   // The detailed waveform of exactly the window; the episode overview is drawn until it arrives.
   const audioAvailable = hasAudio && !preparing
-  const { bars, fine } = useWaveformPeaks(episodeId, view, audioAvailable, waveform)
+  const vocals = useVocals(episodeId, audioAvailable)
+  const [layers, setLayers] = useWaveLayers()
+  const { bars, fine, voices, songs } = useWaveformPeaks(episodeId, view, audioAvailable, waveform, vocals.version)
+  const gaps = useMemo(() => uncoveredVoice(voices, view, [...lines.map(line => ({ start: line.start_time, end: line.end_time })), ...songs]), [voices, view, lines, songs])
+  const track = playbackSource(layers, vocals.ready)
 
   // Playback: the episode audio over the whole window. The video stays inside the cut, so only one of them plays.
   const [source, setSource] = useState<'audio' | 'video'>('video')
@@ -74,6 +80,8 @@ export function CutLineEditor({ cut, waveform, transcript, hasAudio, preparing, 
   useEffect(() => {
     player.stop(); setSource('video'); setDraft(null); setSelected([])
   }, [cut.id])
+  // Switching between the voices and the original stops playback: the element loads the other file.
+  useEffect(() => { player.stop() }, [track])
 
   function playFrom(start: number, end: number) { setSource('audio'); player.playFrom(start, end) }
   function togglePlay() {
@@ -89,9 +97,15 @@ export function CutLineEditor({ cut, waveform, transcript, hasAudio, preparing, 
   const { playable } = edits
 
   return <div className="flex min-h-0 flex-1 flex-col gap-2">
-    <CutWaveform view={view} cut={cutSpan} bars={bars} bands={edits.bands} playhead={playhead} handles={edits.handles} message={message}
+    <div className="flex shrink-0 items-center gap-2">
+      <VocalsControl vocals={vocals} layers={layers} onLayers={setLayers} />
+      <span className="flex-1" />
+      {gaps.length > 0 && <span className="text-[10px] text-[#f0a64a]" title="Amber marks under the waveform: the voice track has speech there and no line covers it. Click one to play it, double-click to add a line.">{gaps.length} voice{gaps.length > 1 ? 's' : ''} with no line</span>}
+    </div>
+    <CutWaveform view={view} cut={cutSpan} bars={bars} voices={voices} layers={layers} gaps={gaps} bands={edits.bands} playhead={playhead} handles={edits.handles} message={message}
+      onGap={(gap, add) => add ? edits.add(playhead, gap) : playFrom(gap.start, gap.end)}
       onSeek={seek} onSelectBand={(id, additive) => { if (id !== '__draft') setSelected(additive && live.length ? contiguousRange(order, live[0], id) : [id]) }} />
-    {audioAvailable && <audio ref={player.audio} preload="none" src={mediaUrl(episodeId, 'audio')} className="hidden" />}
+    {audioAvailable && <audio ref={player.audio} preload="none" src={mediaUrl(episodeId, track)} className="hidden" />}
     <div className="flex shrink-0 items-center gap-1.5">
       <IconButton icon={player.playing ? Pause : Play} label={player.playing ? 'Pause' : 'Play'} size="sm" tone="primary" disabled={!audioAvailable} onClick={togglePlay} />
       <IconButton icon={Play} text="Line" label={playable && live.length > 1 ? 'Play the selected lines' : 'Play the selected line'} size="sm" disabled={!audioAvailable || !playable} onClick={() => playable && playFrom(playable.start, playable.end)} />

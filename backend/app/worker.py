@@ -161,7 +161,7 @@ def enqueue_in(conn, episode_id, pipeline, extra=None, *, retry_of=None):
                 raise ValueError('There is no following cut at this boundary')
             payload['next_cut_id'] = following['id']
     deps = list(payload.get('depends_on', []))
-    if pipeline in ('hardcuts', 'cutframes', 'transcribe', 'subtitles', 'keyframes') or (pipeline == 'voice_sample' and not payload.get('upload_id')):
+    if pipeline in ('hardcuts', 'cutframes', 'transcribe', 'subtitles', 'keyframes', 'vocals') or (pipeline == 'voice_sample' and not payload.get('upload_id')):
         deps.extend(pending_jobs(conn, episode_id, ('prepare',)))
     if (pipeline == 'hardcuts' and cut_id) or pipeline == 'cutframes':
         deps.extend(row['id'] for row in conn.execute("""SELECT id FROM jobs WHERE episode_id=? AND pipeline='hardcuts'

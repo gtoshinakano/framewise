@@ -30,11 +30,17 @@ services:
       PYANNOTE_METRICS_ENABLED: "0"
       XDG_CONFIG_HOME: /models/cache/audio-config
       XDG_CACHE_HOME: /models/cache/audio-cache
+      # Before each job, when the RTX is short (aux_room.py): ComfyUI instances to ask to unload their models ('' = none)
+      # and the free VRAM wanted (empty = per job kind).
+      AUX_FREE_COMFYUI_URLS: ${AUX_FREE_COMFYUI_URLS:-http://192.168.0.6:8189}
+      AUX_ROOM_MB: ${AUX_ROOM_MB:-}
     volumes:
       - video_data:/data
       - model_cache:/models/cache
       # Unify: host /models/huggingface shadows the model_cache volume path HF_HOME points at.
       - /models/huggingface:/models/cache/huggingface
+      # Mel-Band RoFormer for the voice track (vocal_track.py): python3 scripts/install-model.py melband-roformer
+      - ${MELBAND_MODEL_DIR:-./.models/melband}:/models/melband:ro
     # CPU safety net: audio decoding and the CPU parts of the pipeline never take every core.
     cpus: ${AUDIO_CPUS:-6}
     cpu_shares: 768

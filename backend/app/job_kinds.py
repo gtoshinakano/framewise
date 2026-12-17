@@ -427,6 +427,21 @@ def _voice_resolver_invalidates(conn, job):
     voice_resolver.invalidate(conn, job)
 
 
+def _vocals_gather(conn, job):
+    from . import vocal_track
+    return vocal_track.gather(conn, job)
+
+
+def _vocals_inputs(conn, job):
+    from . import vocal_track
+    return vocal_track.inputs(conn, job)
+
+
+def _vocals_invalidates(conn, job):
+    from . import vocal_track
+    vocal_track.invalidate(conn, job)
+
+
 def _review_decision_gather(conn, job):
     from . import review_decisions
     return review_decisions.gather(conn, job)
@@ -747,6 +762,12 @@ KINDS = {kind.pipeline: kind for kind in (
          keys=lambda payload, cut_ids: [f"voice_sample:{payload.get('character_context_id')}"],
          lane='audio', resources=frozenset({'aux_gpu', 'audio'}), scope=_voice_scope, priority_class=lambda payload: 'interactive',
          inputs=_audio_inputs, gather=_audio_gather, invalidates=_audio_invalidates),
+    # The voices of the episode without music and effects (vocal_track.py): Mel-Band RoFormer on the audio worker's device,
+    # shown and played by the line editor. Writes only vocals.wav; nothing is marked stale.
+    Kind('vocals', 'Voice separation', True, keys=lambda payload, cut_ids: ['vocals'], cancel_running=_always, retry=_always,
+         lane='audio', handler='vocal_track.process', resources=frozenset({'aux_gpu', 'audio'}), affects_episode=False,
+         scope=lambda payload: Scope(frozenset({'original', 'prepared_audio'}), frozenset({'vocals'})),
+         priority_class=lambda payload: 'interactive', inputs=_vocals_inputs, gather=_vocals_gather, invalidates=_vocals_invalidates),
     # Unknown voices given to characters (voice_resolver.py, autopilot M5): voice scores need the audio worker's embedding model;
     # the decisions are written in the publish transaction.
     Kind('voice_resolver', 'Voice resolver (agent)', True, keys=lambda payload, cut_ids: ['voice_resolver'], cancel_running=_always, retry=_always,
