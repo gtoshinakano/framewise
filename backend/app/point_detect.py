@@ -20,6 +20,7 @@ from . import db, frame_cache
 from .target_tracking import iou
 
 log = logging.getLogger(__name__)
+IDLE_RELEASE = float(os.environ.get('AUX_IDLE_RELEASE_SECONDS', '300') or 0)
 LEASE_SECONDS = 60
 POLL_SECONDS = 0.1
 BEAT_SECONDS = 5
@@ -148,17 +149,35 @@ def process(row, owner, detector_factory, render=frame_image):
 
 
 class Detector:
-    """One CPU AniRef for the thread's life, loaded on the first request."""
+    """One AniRef for the thread, loaded on the first request and released after ``IDLE_RELEASE`` seconds without one
+    (on the aux worker's RTX it would otherwise hold its memory for good; the next double-click loads it again)."""
 
     def __init__(self):
         self.device = os.environ.get('POINT_DETECT_DEVICE', 'cpu')
         self.model = None
+        self.used = 0.0
 
     def __call__(self):
         if self.model is None:
             from . import anime_models
             self.model = anime_models.AniRefDetector(os.environ.get('ANIREF_MODEL_PATH', '/models/aniref/AniRef40000-s-epoch40.pt'), self.device)
+        self.used = time.monotonic()
         return self.model
+
+    def release_when_idle(self, now=None):
+        now = time.monotonic() if now is None else now
+        if self.model is None or IDLE_RELEASE <= 0 or now - self.used < IDLE_RELEASE:
+            return False
+        import gc
+        self.model = None
+        gc.collect()
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except ImportError:
+            pass
+        return True
 
 
 def loop(stop_event):
@@ -174,6 +193,7 @@ def loop(stop_event):
             if claimed:
                 process(*claimed, detector)
             else:
+                detector.release_when_idle()
                 stop_event.wait(POLL_SECONDS)
         except Exception:
             log.exception('Point detection worker error')

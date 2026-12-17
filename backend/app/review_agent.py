@@ -550,7 +550,8 @@ ACTION_ALIASES = {
                 'resize_box': 'move_box', 'name': 'name_colour', 'rename': 'name_colour', 'ignore': 'ignore_colour'},
     'voices': {'set_speaker': 'speaker', 'assign': 'speaker', 'timing': 'retime', 'adjust': 'retime', 'move_line': 'retime', 'set_times': 'retime',
                'split_line': 'split', 'merge_lines': 'merge', 'join': 'merge', 'text': 'rewrite', 'set_text': 'rewrite', 'fix_text': 'rewrite',
-               'translate': 'rewrite', 'transcribe': 'rewrite'},
+               'translate': 'rewrite', 'transcribe': 'rewrite', 'delete': 'remove', 'delete_line': 'remove', 'remove_line': 'remove',
+               'drop': 'remove'},
 }
 
 

@@ -22,7 +22,7 @@ from . import agent_log, line_edit, media, review_agent as ra, structured_result
 
 KIND_LINE_EDITS = 'reviewer_line_edits'
 KIND_VOICE_REFS = 'reviewer_voice_refs'
-LINE_ACTIONS = ('retime', 'split', 'merge', 'rewrite')
+LINE_ACTIONS = ('retime', 'split', 'merge', 'rewrite', 'remove')
 COLUMNS = voice_resolver.COLUMNS.replace(' ', '').split(',')
 
 LONG_LINE = 8.0          # seconds: a longer automatic line often holds several sentences or speakers
@@ -254,12 +254,14 @@ def _says_name_check(conn, ctx, character_id, texts, action):
 
 
 def line_action(conn, ctx, action, language):
-    """``retime``, ``split``, ``merge`` or ``rewrite`` on one cut's lines (``ctx`` from ``review_agent.apply``)."""
+    """``retime``, ``split``, ``merge``, ``rewrite`` or ``remove`` on one cut's lines (``ctx`` from ``review_agent.apply``)."""
     cut = ctx['cut']
     do = action['do']
     lines = ra.current_lines(conn, cut['episode_id'], cut['start_time'], cut['end_time'])
     if do == 'merge':
         return _merge(conn, ctx, action, lines, language)
+    if do == 'remove':
+        return _remove(conn, ctx, action, lines)
     line = _one_line(lines, action)
     _editable(conn, [line])
     row = _row(conn, line['id'])
@@ -367,6 +369,24 @@ def _split(conn, ctx, action, row, language):
                      + ', '.join(_t(cut, moment) for moment in moments) + who)
 
 
+def _remove(conn, ctx, action, lines):
+    """Delete automatic lines that are not speech: the recogniser's loops over silence or music, words in a song the
+    transcription should have masked, a line nobody says. A deletion revision (``deleted=1``) like the editor's Delete."""
+    rows = ra._line_refs(lines, action.get('lines') or action.get('line') or [])
+    if not rows:
+        raise ra.Refused("'remove' needs lines: [\"L4\"], the lines that are not speech")
+    if len(str(action.get('why') or '').strip()) < 12:
+        raise ra.Refused('Say in "why" what you heard there (e.g. "vocal activity 0% under it, Whisper heard nothing: a loop over silence"). '
+                         'A line with a voice under it is retimed or rewritten, never removed')
+    _editable(conn, rows)
+    sources = [_row(conn, line['id']) for line in rows]
+    made = [_revise(conn, row, evidence_json=_reviewer_evidence(row, ctx, action, removed=True)) for row in sources]
+    conn.executemany('UPDATE transcript_segments SET deleted=1 WHERE id=?', [(line_id,) for line_id in made])
+    structured_results.invalidate_transcript(conn, sources[0]['episode_id'], min(row['start_time'] for row in sources),
+                                             max(row['end_time'] for row in sources), reason='Line removed')
+    return _log_edit(conn, ctx, action, 'remove', sources, made, 'Removed ' + ', '.join(f'"{row["text"][:30]}"' for row in sources))
+
+
 def _merge(conn, ctx, action, lines, language):
     cut = ctx['cut']
     rows = ra._line_refs(lines, action.get('lines') or [])
@@ -429,19 +449,21 @@ def undo_line_edits(conn, decision):
     """Put the source lines back while every line the edit made is still current and unchanged."""
     after = ra._load(decision['after_json'], {}) or {}
     created, sources = after.get('created') or [], after.get('sources') or []
+    removal = after.get('action') == 'remove'
     rows = [conn.execute('SELECT * FROM transcript_segments WHERE id=?', (line_id,)).fetchone() for line_id in created]
-    if any(row is None or row['superseded_by'] or row['deleted'] for row in rows):
+    if any(row is None or row['superseded_by'] or (row['deleted'] and not removal) for row in rows):
         raise agent_log.UndoConflict('A line this edit made changed since (edited, split or removed); undo would overwrite that')
     restored = []
-    for source_id in sources:
+    for index, source_id in enumerate(sources):
         source = conn.execute(f'SELECT {voice_resolver.COLUMNS} FROM transcript_segments WHERE id=?', (source_id,)).fetchone()
         if source is None:
             raise agent_log.UndoConflict('The original line is gone')
         new_id = str(uuid.uuid4())
-        ra._insert(conn, 'transcript_segments', {**{key: source[key] for key in COLUMNS}, 'id': new_id, 'parent_id': created[0]})
+        parent = created[index] if removal else created[0]  # a removal: each tombstone gives its own line back
+        ra._insert(conn, 'transcript_segments', {**{key: source[key] for key in COLUMNS}, 'id': new_id, 'parent_id': parent})
         restored.append(new_id)
-    for row in rows:
-        conn.execute('UPDATE transcript_segments SET superseded_by=? WHERE id=?', (restored[0], row['id']))
+    for index, row in enumerate(rows):
+        conn.execute('UPDATE transcript_segments SET superseded_by=? WHERE id=?', (restored[index] if removal else restored[0], row['id']))
     times = [row['start_time'] for row in rows] + [row['end_time'] for row in rows]
     before = (ra._load(decision['before_json'], {}) or {}).get('rows') or []
     times += [item['start_time'] for item in before] + [item['end_time'] for item in before]

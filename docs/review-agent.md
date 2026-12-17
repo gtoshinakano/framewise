@@ -216,6 +216,13 @@ ComfyUI on the RTX 4060 Ti (`http://192.168.0.6:8189`, ComfyUI 0.47.3). Each wor
 | `framewise_vocal_activity` | `vocals.json` | MelBand RoFormer vocals, saved FLAC, level every 50 ms on the host (ffmpeg) | 3–9 s for a 6 s cut |
 | `framewise_hear`, `framewise_hear_reference` | `hear.json` | MelBand RoFormer vocals → `DirectorDubLines` (director_dub custom nodes: Whisper large-v3-turbo from `/models/comfyui/whisper/large-v3-turbo`, transformers, about 1.6 GB, freed after the call) | 14 s warm, 64 s with both loads, for a 15 s cut (2026-12-17) |
 
+**GPU memory (2026-12-17).** The RTX holds the aux worker's models (5.2 GB, `AUX_KEEP_MODELS`) and whatever ComfyUI
+keeps cached (10.5 GB was seen), so a hear failed with "out of memory". `comfy_tools.make_room` asks ComfyUI to unload
+its cached models (`POST /free`) before a hear or vocals run when less than `NEEDS_MB` is free (hear 5500: it took
+ComfyUI from 4.1 to 9.0 GB on a 15 s cut), and `run` frees and retries once on an out-of-memory error, then tells the
+agent to move on instead of retrying. About 4.1 GB stays allocated in ComfyUI after `/free` (models outside its model
+manager); the models it unloads reload on their next use.
+
 `comfy_tools.compare` matches app boxes with detections (IoU ≥ 0.45) and reports `two_people_in_one_box` (≥ 2
 detections mostly inside one box), `not_boxed` and `no_detection`. Detectors are a second opinion: they miss drawn
 people in odd poses and find people on posters.
@@ -355,13 +362,13 @@ surface of `review_agent.apply`; MCP tools in `framewise_review_mcp.py`; subtitl
   language is the script most of its lines use, `spoken_language`: Qwen3-ASR runs with no language and sometimes writes
   Japanese speech in English or romaji; 81 such lines on the live data), `long` (> 8 s), `fragment` (< 0.35 s) and
   `crosses_cut`. The voices packet carries the same `flags` and `starts_at`.
-- **Its ears** (`framewise_hear`): the WAV span of the lines (≤ 60 s) goes to ComfyUI `hear.json`; every line is one
+- **Its ears** (`framewise_hear`): the WAV span of the lines (≤ 120 s) goes to ComfyUI `hear.json` in windows of at most 25 s cut in silences (`hear_windows`; on 2026-12-17 Whisper's word timestamps ran out of memory on a loop of 448 tokens while the aux worker held 5.2 GB: see `docs/aux-gpu.md` Idle release); every line is one
   Whisper turn, so each line is heard on its own (with phrase times), plus a whole-span pass for speech no line covers
   (`speech_without_line`). The MCP compares the words (`same_words`, a character-level ratio), and hints at a rewrite
   (the app line is not in the spoken language, the voice is), a split (pauses ≥ 0.25 s inside a long line) and a retime
   (voice edges > 0.35 s off). Whisper is told the language, so it transcribes and never translates. pyannote is not in
   that ComfyUI, so the app's lines are the turns; who speaks stays with the voice scores and the picture.
-- **Actions** (voices surface, clip seconds): `rewrite {line, text}`, `split {line, at[], texts[], speakers?, rewritten?}`
+- **Actions** (voices surface, clip seconds): `remove {lines, why}` (a deletion revision for lines that are not speech: loops over silence, song words; `why` must say what was heard), `rewrite {line, text}`, `split {line, at[], texts[], speakers?, rewritten?}`
   (`line_edit.split` once per point), `merge {lines, text?, character?}` (`line_edit.merge`, which now takes `origin`,
   `speaker_source`, `confidence`), `retime {line, from, to}`. New revisions keep `origin='model'` (the agent's provenance
   is the `agent_decisions` row of kind `reviewer_line_edits` and `evidence_json.reviewer`), so a later transcription may

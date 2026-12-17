@@ -166,6 +166,29 @@ class EditTest(Base):
         answer = self.act([{'do': 'split', 'line': 'L2', 'at': 10, 'texts': texts, 'rewritten': True}])
         self.assertEqual(answer['refused'], [])
 
+    def test_remove_deletes_automatic_lines_and_undo_brings_them_back(self):
+        answer = self.act([{'do': 'remove', 'lines': ['L2', 'L3'], 'why': 'short'}])
+        self.assertIn('what you heard', answer['refused'][0]['reason'])
+        before = {r['id'] for r in current()}
+        texts = sorted(r['text'] for r in current())
+        answer = self.act([{'do': 'delete', 'lines': ['L2', 'L3'], 'why': 'vocal activity 0% under them, Whisper heard nothing'}])
+        self.assertEqual(answer['refused'], [])
+        left = {r['id'] for r in current()}
+        self.assertEqual(len(before - left), 2)
+        with db.connect() as conn:
+            tombstones = conn.execute("SELECT origin, evidence_json FROM transcript_segments WHERE deleted=1 AND superseded_by IS NULL").fetchall()
+        self.assertEqual(len(tombstones), 2)
+        self.assertEqual({row['origin'] for row in tombstones}, {'model'})
+        self.assertTrue(json.loads(tombstones[0]['evidence_json'])['reviewer']['removed'])
+        self.assertEqual(self.undo_run()['conflicts'], [])
+        back = current()
+        self.assertEqual(len(back), len(before))
+        self.assertEqual(sorted(r['text'] for r in back), texts)
+
+    def test_remove_never_touches_the_persons_lines(self):
+        answer = self.act([{'do': 'remove', 'lines': ['L5'], 'why': 'vocal activity 0% under it, nothing heard'}])
+        self.assertIn('The person fixed', answer['refused'][0]['reason'])
+
     def test_split_points_inside_the_line(self):
         answer = self.act([{'do': 'split', 'line': 'L2', 'at': [17], 'texts': ['a', 'b']}])
         self.assertIn('inside the line', answer['refused'][0]['reason'])

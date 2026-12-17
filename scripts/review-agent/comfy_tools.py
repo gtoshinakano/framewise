@@ -77,8 +77,65 @@ def workflow(name, **values):
     return fill(graph)
 
 
-def run(graph, timeout=TIMEOUT):
-    """Queue a graph and wait for it; returns ``(outputs, seconds)``."""
+OOM_MARKERS = ('out of memory', 'outofmemory', 'allocation on device', 'cuda error: out of memory')
+# Free VRAM a workflow needs on the RTX beside the aux worker's models (MB). Measured 2026-12-17: a hear (MelBand fp32 +
+# Whisper large-v3-turbo fp16) took ComfyUI from 4.1 to 9.0 GB on a 15 s cut. Below it ComfyUI drops its cached models
+# first (the hear had failed with "out of memory" while ComfyUI held 10.5 GB of cached models and the aux worker 5.2 GB).
+NEEDS_MB = {'hear': 5500, 'vocals': 2500}
+
+
+def vram_free_mb():
+    try:
+        device = json.loads(_request('/system_stats', timeout=10))['devices'][0]
+        return int(device.get('vram_free', 0)) // 2 ** 20
+    except (ComfyError, KeyError, IndexError, ValueError, TypeError):
+        return None
+
+
+def free_memory(wait=4.0):
+    """Ask ComfyUI to unload every cached model and node output (``POST /free``). Its prompt worker does it at once when
+    idle, else right after the running prompt; the models load again on their next use (a few seconds each)."""
+    _request('/free', json.dumps({'unload_models': True, 'free_memory': True}).encode(), {'Content-Type': 'application/json'}, timeout=10)
+    time.sleep(wait)
+    return vram_free_mb()
+
+
+def make_room(name):
+    """Before a heavy workflow: free ComfyUI's cached models when the RTX has less room than the workflow needs."""
+    needed = NEEDS_MB.get(name)
+    if not needed:
+        return None
+    free = vram_free_mb()
+    if free is not None and free < needed:
+        return {'free_before_mb': free, 'free_after_mb': free_memory()}
+    return None
+
+
+def _out_of_memory(error):
+    text = str(error).lower()
+    return any(marker in text for marker in OOM_MARKERS)
+
+
+def run(graph, timeout=TIMEOUT, *, retry_oom=True):
+    """Queue a graph and wait for it; returns ``(outputs, seconds)``. Out of GPU memory, ComfyUI's cached models are
+    freed and the graph runs once more; a second failure says so plainly (the RTX also holds the aux worker's models)."""
+    try:
+        return _run(graph, timeout)
+    except ComfyError as exc:
+        if not retry_oom or not _out_of_memory(exc):
+            raise
+    free = free_memory()
+    try:
+        return _run(graph, timeout)
+    except ComfyError as exc:
+        if not _out_of_memory(exc):
+            raise
+        raise ComfyError(f'The RTX 4060 Ti is out of memory even after ComfyUI unloaded its models ({free} MB free): the aux '
+                         'worker or another ComfyUI user holds the rest. Do not retry now: go on with other work (framewise_listen '
+                         'also re-hears a span, on OpenRouter) and try this cut again later.') from None
+
+
+def _run(graph, timeout=TIMEOUT):
     started = time.time()
     queued = json.loads(_request('/prompt', json.dumps({'prompt': graph, 'client_id': 'framewise-review'}).encode(), {'Content-Type': 'application/json'}))
     if queued.get('node_errors'):
@@ -281,6 +338,7 @@ def vocal_activity(wav, *, offset=0.0, step=0.05, threshold_db=-38.0, min_second
     in the caller's seconds (``offset`` is added). Music and effects are removed first, so a loud score does not count."""
     name = upload(wav, f'fwrev_{os.getpid()}_voice.wav', 'audio/wav')
     prefix = f'framewise-review/{os.getpid()}-{uuid.uuid4().hex[:8]}'
+    make_room('vocals')
     outputs, seconds = run(workflow('vocals', audio=name, prefix=prefix))
     entry = next((item for node in outputs.values() for item in node.get('audio') or []), None)
     if not entry:
@@ -332,6 +390,7 @@ def hear(wav, turns, *, language='auto', pad=0.12):
     if language not in WHISPER_LANGUAGES:
         language = 'auto'
     name = upload(wav, f'fwrev_{os.getpid()}_hear.wav', 'audio/wav')
+    make_room('hear')
     outputs, seconds = run(workflow('hear', audio=name, turns=json.dumps({'turns': turns}), language=language, pad=float(pad)))
     texts = (outputs.get('out') or {}).get('text') or []
     if not texts:

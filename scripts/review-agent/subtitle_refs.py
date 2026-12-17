@@ -137,10 +137,14 @@ def search(query, limit=10):
                           'use the kitsunekko results, or ask the person for a URL')
     except SubtitleError as exc:
         errors.append(f'web search: {exc}')
-    try:
-        results = kitsunekko(query) + results
-    except SubtitleError as exc:
-        errors.append(f'kitsunekko: {exc}')
+    for site, finder in (('jimaku', jimaku), ('kitsunekko', kitsunekko)):
+        try:
+            results = finder(query) + results
+        except SubtitleError as exc:
+            errors.append(f'{site}: {exc}')
+    if not any(item['url'].startswith((KITSUNEKKO, JIMAKU)) for item in results):
+        errors.append('neither kitsunekko nor jimaku.cc lists this series (by its romaji or English title): probably no Japanese '
+                      'subtitle file exists online. Go on without subtitles, or ask the person for a URL; do not guess URLs.')
     seen, ranked = set(), []
     for item in sorted(results, key=lambda item: _rank(item['url'])):
         if item['url'] not in seen:
@@ -156,6 +160,26 @@ def _text(fragment):
 def _words(text):
     return [word for word in re.findall(r'[a-z0-9]+', unicodedata.normalize('NFKC', text).lower()) if word not in
             ('the', 'no', 'wa', 'wo', 'ga', 'episode', 'ep', 'japanese', 'subtitles', 'subtitle', 'subs', 'srt', 'ass', 'anime', 'season')]
+
+
+JIMAKU = 'https://jimaku.cc'
+
+
+def jimaku(query, limit=5):
+    """jimaku.cc's entries (the home page lists every series, romaji and Japanese titles) sharing the most words with the query."""
+    wanted = set(_words(query))
+    if not wanted:
+        return []
+    page = decode(_get(JIMAKU + '/', limit=8 * 2 ** 20)[0])
+    found = []
+    for href, label in re.findall(r'<a[^>]+href="(/entry/\d+)"[^>]*>(.*?)</a>', page, re.S):
+        name = _text(label)
+        score = len(wanted & set(_words(name)))
+        if score:
+            found.append((score, name, JIMAKU + href))
+    found.sort(key=lambda item: (-item[0], len(item[1])))
+    return [{'title': f'jimaku: {name}', 'url': url, 'snippet': 'entry with subtitle files (fetch it for the list)'} for score, name, url in found[:limit]
+            if score >= max(1, min(2, len(wanted)))]
 
 
 def kitsunekko(query, limit=5):

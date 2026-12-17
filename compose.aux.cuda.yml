@@ -24,6 +24,8 @@ services:
       ANIREF_DEVICE: "0"
       POINT_DETECT_DEVICE: "0"
       AUX_KEEP_MODELS: ${AUX_KEEP_MODELS:-1}
+      # Kept models (and the double-click AniRef) are released after this many idle seconds so the RTX has room for ComfyUI.
+      AUX_IDLE_RELEASE_SECONDS: ${AUX_IDLE_RELEASE_SECONDS:-300}
       ANIME_REID_MODEL_PATH: /models/anime-reid/dino_v3.onnx
       ANIME_REID_BACKEND: ${ANIME_REID_BACKEND:-ccip}
       CCIP_MODEL_DIR: /models/ccip

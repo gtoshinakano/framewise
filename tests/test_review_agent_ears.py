@@ -15,6 +15,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts' / 'review-agent'))
 subs = importlib.import_module('subtitle_refs')
+comfy = importlib.import_module('comfy_tools')
 mcp = importlib.import_module('framewise_review_mcp')
 
 SRT = """1
@@ -189,8 +190,8 @@ class HearTest(McpCase):
             result = mcp.tool_hear({'cut': 149})
         self.assertEqual(self.span, {'start': -0.9, 'end': 15.4})  # the lines plus a margin, before the cut too
         turns = hear.call_args.args[1]
-        self.assertEqual([turn['speaker'] for turn in turns], ['L1', 'L2'])
-        self.assertEqual(turns[1]['start'], 0.4)  # clip -0.5 is 0.4 s into the WAV
+        self.assertEqual([turn['speaker'] for turn in turns], ['L2', 'L1'])  # in time order
+        self.assertEqual(turns[0]['start'], 0.4)  # clip -0.5 is 0.4 s into the WAV
         self.assertEqual(hear.call_args.kwargs['language'], 'Japanese')
         first = result['lines'][0]
         self.assertEqual(first['phrases'][1], {'text': '残しちゃうから', 'from': 5.9, 'to': 10.0})
@@ -201,10 +202,19 @@ class HearTest(McpCase):
         self.assertEqual(result['speech_without_line'][0]['text'], 'うん')
         self.assertIn('cut-149', mcp.STATE['words_heard'])
 
-    def test_more_than_a_minute_is_heard_in_parts(self):
-        with mock.patch.object(mcp, 'api', side_effect=self.api), mock.patch.object(mcp, 'cut_id', return_value='cut-149'):
+    def test_long_spans_are_heard_in_short_windows(self):
+        with mock.patch.object(mcp, 'api', side_effect=self.api), mock.patch.object(mcp, 'cut_id', return_value='cut-149'), \
+                mock.patch.object(mcp.comfy_tools, 'hear', side_effect=AssertionError('no ComfyUI here')):
             with self.assertRaises(mcp.ToolError):
-                mcp.tool_hear({'cut': 149, 'start': 0, 'end': 70})
+                mcp.tool_hear({'cut': 149, 'start': 0, 'end': 130})
+        lines = [{'line': 'L1', 'from': 1.0, 'to': 9.0}, {'line': 'L2', 'from': 10.0, 'to': 40.0}, {'line': 'L3', 'from': 41.0, 'to': 44.0}]
+        windows = mcp.hear_windows(0.0, 45.0, lines)
+        self.assertTrue(all(b - a <= mcp.HEAR_WINDOW + 1e-6 for a, b, _ in windows))
+        self.assertEqual(windows[0][1], 9.05)  # cut in the silence after L1, not inside L2
+        self.assertEqual((windows[0][0], windows[-1][1]), (0.0, 45.0))
+        heard = [turn['speaker'] for _, _, turns in windows for turn in turns]
+        self.assertEqual(heard.count('L2'), 2)  # a 30 s line is heard in two parts
+        self.assertEqual(heard[0], 'L1')
 
     def test_line_edits_wait_for_the_ears_but_speakers_do_not(self):
         calls = []
@@ -278,6 +288,40 @@ class SubtitleToolsTest(McpCase):
                      'framewise_subtitles_search', 'framewise_subtitles_fetch', 'framewise_subtitles_for_cut', 'framewise_subtitles_forget'):
             self.assertIn(name, names)
         json.dumps(mcp.tool_list())
+
+
+class ComfyMemoryTest(unittest.TestCase):
+    OOM = comfy.ComfyError('ComfyUI failed: {"exception_message": "Allocation on device 0 would exceed allowed memory. (out of memory)"}')
+
+    def test_out_of_memory_frees_the_cache_and_runs_once_more(self):
+        with mock.patch.object(comfy, '_run', side_effect=[self.OOM, ({'out': {}}, 3.0)]) as run, \
+                mock.patch.object(comfy, 'free_memory', return_value=6000) as free:
+            self.assertEqual(comfy.run({'graph': 1}), ({'out': {}}, 3.0))
+        self.assertEqual(run.call_count, 2)
+        free.assert_called_once()
+
+    def test_a_second_failure_tells_the_agent_to_move_on(self):
+        with mock.patch.object(comfy, '_run', side_effect=[self.OOM, self.OOM]), mock.patch.object(comfy, 'free_memory', return_value=900):
+            with self.assertRaises(comfy.ComfyError) as caught:
+                comfy.run({'graph': 1})
+        self.assertIn('Do not retry now', str(caught.exception))
+
+    def test_other_errors_are_not_retried(self):
+        with mock.patch.object(comfy, '_run', side_effect=comfy.ComfyError('ComfyUI refused the workflow')) as run, \
+                mock.patch.object(comfy, 'free_memory') as free:
+            with self.assertRaises(comfy.ComfyError):
+                comfy.run({'graph': 1})
+        self.assertEqual(run.call_count, 1)
+        free.assert_not_called()
+
+    def test_room_is_made_only_when_the_card_is_short(self):
+        with mock.patch.object(comfy, 'vram_free_mb', return_value=1700), mock.patch.object(comfy, 'free_memory', return_value=6100) as free:
+            self.assertEqual(comfy.make_room('hear'), {'free_before_mb': 1700, 'free_after_mb': 6100})
+        free.assert_called_once()
+        with mock.patch.object(comfy, 'vram_free_mb', return_value=8000), mock.patch.object(comfy, 'free_memory') as free:
+            self.assertIsNone(comfy.make_room('hear'))
+            self.assertIsNone(comfy.make_room('detect_people'))
+        free.assert_not_called()
 
 
 if __name__ == '__main__':

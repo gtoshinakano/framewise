@@ -72,3 +72,13 @@ The checks ran in a throwaway container with `--gpus device=0` and no `/dev/kfd`
 - DWPose loads on `CUDAExecutionProvider` in 1.0 s, and one YOLOX detection on a 1080p frame takes 18 ms.
 - AniRef loads on `cuda:0`.
 - All three together hold about 380 MB of VRAM.
+
+## Idle release (2026-12-17)
+
+The RTX is shared with the script-writer project's ComfyUI (`~/app-projects/script-writer/services/comfyui`, port 8189),
+where the review agent's ears (Whisper) and checks run. The aux worker kept AniRef, CCIP, the gallery and the Target
+frames pose model loaded for its whole life: 5.2 GB idle against 0.7 GB freshly started, and Whisper ran out of memory
+beside it. Now `aux_worker.release_when_idle` closes the kept `BulkRuntime` (which also empties PyTorch's CUDA cache)
+after `AUX_IDLE_RELEASE_SECONDS` (default 300) without an aux job, and `point_detect.Detector` drops its AniRef after the
+same time without a double-click. Batches keep the speed-up; the first job after a pause loads the models again (a few
+seconds). `0` keeps them for the worker's life. Tests: `tests/test_aux_worker.py` (`IdleReleaseTest`).

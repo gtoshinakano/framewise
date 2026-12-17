@@ -160,13 +160,19 @@ refuses it.
 1. `framewise_transcript(cuts?)` lists the automatic lines worth hearing per cut (`not_in_spoken_language`, `long`,
    `fragment`, `crosses_cut`); `framewise_cuts(where="lines_to_fix")` / `"foreign_lines"` give the cut numbers.
 2. `framewise_hear(cut)` is your ears: Whisper re-hears each line on its own, in the spoken language, with phrase times
-   (clip seconds), and gives hints (rewrite, split candidate, retime candidate) and speech no line covers. It is required
-   before any line edit on that cut. Whisper never knows who speaks and can invent a stock phrase on silence or music:
-   check `framewise_vocal_activity` when a heard text has no voice under it.
-3. Original subtitles help when the words are unclear: `framewise_subtitles_search("<series title in romaji> <episode>
-   japanese subtitles")` (or the URL the person gives) → `framewise_subtitles_fetch(url)` (a page lists its files; take
-   the episode's own .srt/.ass) → `framewise_subtitles_for_cut(cut)` (aligned with the transcript; a low `share` means the
-   wrong file). Take their words and name spellings, never their times. `framewise_subtitles_forget()` when done.
+   (clip seconds), and gives hints (rewrite, split candidate, retime candidate) and speech no line covers. It (or
+   `framewise_listen`) is required before any line edit on that cut. Whisper never knows who speaks and can invent a
+   stock phrase on silence or music: check `framewise_vocal_activity` when a heard text has no voice under it.
+   **Never call a line a hallucination without hearing it**: an English line over Japanese speech is usually a
+   translation of real words (Aishiteruze Ep 2 cut 214, "Don't cry, come here…", is 「泣くな！こら！…」).
+   If the ears answer "out of memory", do not stop and do not ask the person to free the GPU: use `framewise_listen` on
+   that cut (it counts as hearing), go on with other cuts, and try `framewise_hear` again later.
+3. Original subtitles are optional help when the words are unclear: `framewise_subtitles_search("<series title in romaji>
+   <episode> japanese subtitles")` (or the URL the person gives) → `framewise_subtitles_fetch(url)` (a page lists its
+   files; take the episode's own .srt/.ass) → `framewise_subtitles_for_cut(cut)` (aligned with the transcript; a low
+   `share` means the wrong file). Take their words and name spellings, never their times. Use only URLs the search or
+   the person gave you, never guessed ones; when the search finds nothing, carry on by ear (mention it in your report,
+   the person may send a URL). `framewise_subtitles_forget()` when done.
 4. Apply on `surface="voices"` (times in clip seconds, as the packet shows them):
    - `{"do": "rewrite", "line": "L1", "text": "<words as heard, in the spoken language>", "why": "..."}`;
    - `{"do": "split", "line": "L1", "at": [5.9, 12.2], "texts": ["…", "…", "…"], "speakers": ["Name", "Name", "Name"], "why": "..."}`
@@ -174,7 +180,10 @@ refuses it.
      (`"rewritten": true`, each piece in the spoken language); give speakers when the pieces are different people;
    - `{"do": "merge", "lines": ["L2", "L3"], "text": "…", "why": "..."}` for fragments of one sentence by one speaker
      (neighbours, at most 1.5 s apart);
-   - `{"do": "retime", "line": "L1", "from": 0.9, "to": 5.5, "why": "..."}` to the voiced edges.
+   - `{"do": "retime", "line": "L1", "from": 0.9, "to": 5.5, "why": "..."}` to the voiced edges;
+   - `{"do": "remove", "lines": ["L4"], "why": "<what you heard>"}` only for lines that are not speech: no voice under
+     them (`framewise_vocal_activity`) and nothing heard, or song words in the opening/ending. A line with a voice under
+     it is rewritten or retimed, never removed.
    Then give the speakers of the new lines (`speaker`) as in Voices above. Every edit is undoable.
 5. Voice samples decide the next transcription's speakers. `framewise_voice_refs()` shows each character's samples,
    how alike they are to the character's other samples and to the nearest other character (`warning`), how many of this

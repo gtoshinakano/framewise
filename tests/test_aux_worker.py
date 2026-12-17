@@ -5,7 +5,7 @@ import types
 import unittest
 from unittest.mock import Mock, patch
 
-from app import anime_bulk, aux_worker, inference_worker, job_kinds, keyframe_pose
+from app import anime_bulk, aux_worker, inference_worker, job_kinds, keyframe_pose, point_detect
 
 
 class AuxWorkerTest(unittest.TestCase):
@@ -111,6 +111,35 @@ class AuxWorkerTest(unittest.TestCase):
                 patch.object(inference_worker, 'run_character_detection') as run:
             aux_worker.run('j', 'o', runtime)
         run.assert_called_once_with('j', 'o', {'workflow': 'target_frames_v1'}, 'e', runtime)
+
+
+
+class IdleReleaseTest(unittest.TestCase):
+    def test_kept_models_are_released_after_the_idle_time_only(self):
+        runtime = anime_bulk.BulkRuntime()
+        runtime.detector = object()
+        with patch.object(aux_worker, 'IDLE_RELEASE', 300.0), patch.object(runtime, 'close', wraps=runtime.close) as close:
+            self.assertFalse(aux_worker.release_when_idle(runtime, idle_since=1000.0, now=1200.0))
+            self.assertTrue(aux_worker.release_when_idle(runtime, idle_since=1000.0, now=1301.0))
+            close.assert_called_once()
+            self.assertFalse(aux_worker.holds_models(runtime))
+            self.assertFalse(aux_worker.release_when_idle(runtime, idle_since=1000.0, now=5000.0))  # nothing left to release
+
+    def test_zero_keeps_them_and_no_runtime_is_fine(self):
+        runtime = anime_bulk.BulkRuntime()
+        runtime.embedder = object()
+        with patch.object(aux_worker, 'IDLE_RELEASE', 0.0):
+            self.assertFalse(aux_worker.release_when_idle(runtime, idle_since=0.0, now=10 ** 6))
+        self.assertTrue(aux_worker.holds_models(runtime))
+        self.assertFalse(aux_worker.release_when_idle(None, idle_since=0.0, now=10 ** 6))
+
+    def test_point_detector_lets_go_of_its_model_when_idle(self):
+        detector = point_detect.Detector()
+        detector.model, detector.used = object(), 100.0
+        with patch.object(point_detect, 'IDLE_RELEASE', 300.0):
+            self.assertFalse(detector.release_when_idle(now=200.0))
+            self.assertTrue(detector.release_when_idle(now=401.0))
+        self.assertIsNone(detector.model)
 
 
 if __name__ == '__main__':

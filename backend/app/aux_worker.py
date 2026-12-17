@@ -6,7 +6,9 @@ own device: a ``character_detect`` job (lane ``aux``, resource ``aux_gpu``) no l
 work, and they no longer wait for it. ``job_scopes.conflict`` keeps one ``aux_gpu`` job at a time, shared with the
 audio worker. Compose sets ``CLAIM_AUX_LANE=0`` on the inference worker when this service runs; without it the
 inference worker claims the lane itself, as before. The models stay loaded between jobs (`AUX_KEEP_MODELS=0` turns it
-off). Restart this worker after changing the modules it imports.
+off) and are released after ``AUX_IDLE_RELEASE_SECONDS`` (300) without an aux job, so an idle worker gives the RTX
+back (it held 5.2 GB idle against 0.7 GB fresh, and the review agent's Whisper in ComfyUI ran out of memory beside
+it, 2026-12-17); ``0`` keeps them for the worker's life. Restart this worker after changing the modules it imports.
 
 Two more things run on the RTX here, on their own threads so they never wait for a detection job (and it never waits
 for them): ``pose_service`` answers the keyframe stage's DWPose requests (the inference worker has no CUDA), and the
@@ -27,6 +29,22 @@ from . import anime_bulk, db, gpu_device, inference_worker, job_kinds, worker
 log = logging.getLogger('framewise.aux_worker')
 
 KEEP_MODELS = os.environ.get('AUX_KEEP_MODELS', '1') != '0'
+IDLE_RELEASE = float(os.environ.get('AUX_IDLE_RELEASE_SECONDS', '300') or 0)
+
+
+def holds_models(runtime):
+    return runtime is not None and (runtime.detector is not None or runtime.embedder is not None or runtime.gallery is not None
+                                    or 'target_pose' in runtime.__dict__)
+
+
+def release_when_idle(runtime, idle_since, now=None):
+    """Close the kept models once the worker has had no job for ``IDLE_RELEASE`` seconds; True when it released."""
+    now = time.monotonic() if now is None else now
+    if IDLE_RELEASE <= 0 or not holds_models(runtime) or now - idle_since < IDLE_RELEASE:
+        return False
+    runtime.close()  # drops the models and empties PyTorch's CUDA cache (also what the keyframe scoring left reserved)
+    log.info('Aux worker released its models after %.0f s without a job', now - idle_since)
+    return True
 
 
 def run(job_id, owner, runtime=None):
@@ -81,11 +99,13 @@ def main():
     from . import aux_state
     aux_state.start((*pipelines, 'keyframes'), device=os.environ.get('WEVISONE_DEVICE'))
     runtime = anime_bulk.BulkRuntime() if KEEP_MODELS else None
-    log.info('Aux worker keeps its models loaded between jobs: %s', KEEP_MODELS)
+    log.info('Aux worker keeps its models loaded between jobs: %s (released after %.0f s idle)', KEEP_MODELS, IDLE_RELEASE)
+    idle_since = time.monotonic()
     while True:
         try:
             claimed = worker.claim_job(pipelines)
             if not claimed:
+                release_when_idle(runtime, idle_since)
                 time.sleep(2)
                 continue
             job_id, owner = claimed
@@ -104,6 +124,7 @@ def main():
             finally:
                 done.set()
                 beat.join(timeout=1)
+                idle_since = time.monotonic()
         except Exception:
             log.exception('Aux worker error')
             time.sleep(2)

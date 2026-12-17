@@ -881,8 +881,9 @@ def tool_apply(args):
     editing = [a for a in actions or [] if isinstance(a, dict) and str(a.get('do') or '').lower() in LINE_EDITS]
     if surface == 'voices' and editing and cut not in STATE['words_heard'] and not args.get('dry_run'):
         return {'refused': [{'action': action, 'reason': 'Hear the cut first: framewise_hear re-hears every line with Whisper (words in the '
-                             'spoken language, phrase times, speech no line covers). Change words, times or line boundaries only from what '
-                             'you heard (and the original subtitles, framewise_subtitles_for_cut, when you have them).'} for action in editing]}
+                             'spoken language, phrase times, speech no line covers); when the ears fail (out of memory), framewise_listen '
+                             'on the cut counts too. Change words, times or line boundaries only from what you heard (and the original '
+                             'subtitles, framewise_subtitles_for_cut, when you have them: they are optional).'} for action in editing]}
     leaving = [a for a in actions or [] if isinstance(a, dict) and a.get('do') == 'leave']
     if surface == 'voices' and leaving and cut not in STATE['heard']:
         return {'refused': [{'action': action, 'reason': 'Listen first: run framewise_listen on this cut (and framewise_vocal_activity if '
@@ -922,9 +923,33 @@ def tool_apply(args):
 # --- the transcript: ears, voice references, original subtitles -------------------------------------------------------------
 
 # The voices surface's line edits (and the names the app also accepts for them): each needs the cut heard first.
-LINE_EDITS = {'retime', 'split', 'merge', 'rewrite', 'timing', 'adjust', 'move_line', 'set_times', 'split_line', 'merge_lines', 'join', 'text',
+LINE_EDITS = {'retime', 'split', 'merge', 'rewrite', 'remove', 'delete', 'delete_line', 'remove_line', 'drop', 'timing', 'adjust', 'move_line', 'set_times', 'split_line', 'merge_lines', 'join', 'text',
               'set_text', 'fix_text', 'translate', 'transcribe'}
 HEAR_PAD = 0.4
+# Whisper gets at most this much audio per ComfyUI run. Longer audio switches transformers to long-form generation,
+# whose memory blew up on the recogniser's own loops over silence (cut 214 of Aishiteruze Ep 2 failed with "out of
+# memory" with 6.2 GB free, 2026-12-17); a short window decodes at most 448 tokens and peaked at about 4.9 GB.
+HEAR_WINDOW = 25.0
+
+
+def hear_windows(start, end, lines, window=HEAR_WINDOW):
+    """Split ``[start, end]`` into consecutive windows of at most ``window`` seconds, cut in a silence between lines
+    when one lies in the last 20 s of a window, and each window's turns (line handle, seconds of the window)."""
+    spans = sorted((max(line['from'], start), min(line['to'], end), line['line']) for line in lines)
+    spans = [(a, b, handle) for a, b, handle in spans if b - a > 0.05]
+    windows, at = [], start
+    while at < end - 0.05:
+        limit = min(end, at + window)
+        stop = limit
+        if limit < end:
+            gaps = [b for a, b, _ in spans if at + 5 < b <= limit and not any(x < b < y for x, y, _ in spans)]
+            stop = max(gaps) + 0.05 if gaps else limit
+            stop = min(stop, limit)
+        turns = [{'start': round(max(a, at) - at, 3), 'end': round(min(b, stop) - at, 3), 'speaker': handle}
+                 for a, b, handle in spans if min(b, stop) - max(a, at) > 0.05]
+        windows.append((at, stop, turns))
+        at = stop
+    return windows
 
 
 def _content(text):
@@ -962,29 +987,27 @@ def tool_hear(args):
     start = float(start) if start is not None else min([0.0] + [line['from'] for line in lines]) - HEAR_PAD
     end = float(end) if end is not None else max([packet['seconds']] + [line['to'] for line in lines]) + HEAR_PAD
     start = max(start, -float(packet.get('starts_at') or 0.0))
-    if end - start > 60:
-        raise ToolError(f'At most 60 s at a time (this span is {end - start:.0f} s): give start and end in clip seconds and hear the cut in parts')
+    if end - start > 120:
+        raise ToolError(f'At most 120 s at a time (this span is {end - start:.0f} s): give start and end in clip seconds and hear the cut in parts')
     if end - start < 0.3:
         raise ToolError('Give a span of at least 0.3 s')
     language = args.get('language') or packet.get('spoken_language') or 'auto'
-    wav = api('GET', f'/api/cuts/{cut}/review-agent/audio', params={'start': round(start, 3), 'end': round(end, 3)}, raw=True)
-    turns = []
-    for line in lines:
-        a, b = max(line['from'], start), min(line['to'], end)
-        if b - a > 0.05:
-            turns.append({'start': round(a - start, 3), 'end': round(b - start, 3), 'speaker': line['line']})
-    heard = comfy_tools.hear(wav, turns, language=language)
     joiner = '' if language in ('Japanese', 'Chinese') else ' '
-    by_line, extra = {}, []
-    for item in heard['lines']:
-        phrases = [{'text': word['text'], 'from': round(start + word['start'], 2), 'to': round(start + word['end'], 2)} for word in item.get('words') or []]
-        if item.get('found_by'):
-            if (item.get('text') or '').strip():
-                extra.append({'from': round(start + item['start'], 2), 'to': round(start + item['end'], 2), 'text': item['text'], 'near': item.get('speaker')})
-            continue
-        entry = by_line.setdefault(item['speaker'], {'text': '', 'phrases': []})
-        entry['text'] = (entry['text'] + joiner + (item.get('text') or '')).strip()
-        entry['phrases'] += phrases
+    by_line, extra, seconds, whisper = {}, [], 0.0, None
+    for a, b, turns in hear_windows(start, end, lines):
+        wav = api('GET', f'/api/cuts/{cut}/review-agent/audio', params={'start': round(a, 3), 'end': round(b, 3)}, raw=True)
+        heard = comfy_tools.hear(wav, turns, language=language)
+        seconds += heard['seconds']
+        whisper = heard['whisper']
+        for item in heard['lines']:
+            phrases = [{'text': word['text'], 'from': round(a + word['start'], 2), 'to': round(a + word['end'], 2)} for word in item.get('words') or []]
+            if item.get('found_by'):
+                if (item.get('text') or '').strip():
+                    extra.append({'from': round(a + item['start'], 2), 'to': round(a + item['end'], 2), 'text': item['text'], 'near': item.get('speaker')})
+                continue
+            entry = by_line.setdefault(item['speaker'], {'text': '', 'phrases': []})
+            entry['text'] = (entry['text'] + joiner + (item.get('text') or '')).strip()
+            entry['phrases'] += phrases
     out = []
     for line in lines:
         row = {'line': line['line'], 'from': line['from'], 'to': line['to'], 'app_text': line['text']}
@@ -1001,7 +1024,7 @@ def tool_hear(args):
         row['same_words'] = _similar(line['text'], found['text'])
         hints = []
         if not found['text']:
-            hints.append('nothing heard: maybe no voice there (framewise_vocal_activity tells)')
+            hints.append('nothing heard: maybe no voice there; if framewise_vocal_activity also finds none under it, remove the line')
         elif row['same_words'] < 0.5:
             hints.append('the words differ: decide which is right (the subtitles, framewise_listen, the scene)')
         if language not in (None, 'auto') and found['text'] and not _written_in(line['text'], language) and _written_in(found['text'], language):
@@ -1021,7 +1044,7 @@ def tool_hear(args):
         out.append(row)
     STATE['heard'].add(cut)
     STATE['words_heard'].add(cut)
-    return {'cut': packet['cut'], 'language': language, 'whisper': heard['whisper'], 'seconds': heard['seconds'], 'span': [round(start, 2), round(end, 2)],
+    return {'cut': packet['cut'], 'language': language, 'whisper': whisper, 'seconds': round(seconds, 1), 'span': [round(start, 2), round(end, 2)],
             'lines': out, **({'speech_without_line': extra} if extra else {}),
             'note': ('Clip seconds. heard is Whisper (large-v3-turbo) on the voices alone, told the spoken language: it transcribes, never '
                      'translates. Its words are strong evidence, not truth: on silence or music it can invent a stock phrase, and it never '
@@ -1568,8 +1591,9 @@ TOOLS = [
      'resize{box,xyxy} no_characters{value}. targets: reviewed{frame} name_colour{colour,character} ignore_colour{colour} remove_box{frame,colour} '
      'recolour{frame,colour,to} move_box{frame,colour,xyxy} add_box{frame,xyxy,colour?} promote|reject|split{candidate,colour?} merge{colour,into}. '
      'voices: speaker{lines:[L1..],character} leave{lines} retime{line,from,to} split{line,at:[s..],texts:[..],speakers?:[..],rewritten?} '
-     'merge{lines,text?,character?} rewrite{line,text} (times in clip seconds; retime/split/merge/rewrite need framewise_hear on the cut '
-     'first; lines marked set_by_person are refused). review: {question,option}. Every action takes "why". Refusals come back with a reason.',
+     'merge{lines,text?,character?} rewrite{line,text} remove{lines,why: what you heard} for lines that are not speech (loops over '
+     'silence or music, song words) (times in clip seconds; these need framewise_hear, or framewise_listen, on the cut first; lines marked '
+     'set_by_person are refused). review: {question,option}. Every action takes "why". Refusals come back with a reason.',
      {**CUT, 'surface': SURFACE, 'actions': {'type': 'array', 'items': {'type': 'object'}}, 'dry_run': {'type': 'boolean'}}, ['cut', 'surface', 'actions']),
     ('framewise_queue', tool_queue_checked, 'Block mode only (use framewise_run otherwise). Queue app work for the block: prepare_cuts (boxes, recognition, Target frames, cast rules), evaluate (visual, beats, consistency), '
      'summaries (Cut summaries), detect_again (Target frames of cut/cuts again after a first-frame edit), or one of boxes, characters, recognize, '
@@ -1590,8 +1614,9 @@ TOOLS = [
      {'cuts': CUTS}),
     ('framewise_hear', tool_hear, 'Your ears (Whisper large-v3-turbo on the RTX, voices separated from music first): re-hears every transcript '
      'line of the cut on its own, in the spoken language, and returns per line what was heard, its phrases with times, how alike the words '
-     'are, hints (rewrite, split candidate with times, retime candidate with the voice edges) and speech no line covers. Required before '
-     'retime, split, merge or rewrite on that cut. At most 60 s per call (start/end in clip seconds).',
+     'are, hints (rewrite, split candidate with times, retime candidate with the voice edges, remove when nothing is heard) and speech '
+     'no line covers. Required (or framewise_listen) before retime, split, merge, rewrite or remove on that cut. Hears in windows of 25 s; '
+     'at most 120 s per call (start/end in clip seconds).',
      {**CUT, 'start': {'type': 'number'}, 'end': {'type': 'number'},
       'language': {'type': 'string', 'description': 'default the episode\'s spoken language (Japanese, English, …)'}}, ['cut']),
     ('framewise_voice_refs', tool_voice_refs, 'The characters\' voice samples (the references the next transcription matches every line '
