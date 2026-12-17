@@ -38,6 +38,8 @@ type Props = {
   names: Map<string, string>
   selected: string[]
   onSelect: (ids: string[]) => void
+  /** A plain click (no drag, no Shift) on a row: the speaker review uses it to move to that line. */
+  onOpen?: (line: TranscriptSegment) => void
   draft: Draft | null
   onDraft: (draft: Draft) => void
   busy: boolean
@@ -67,10 +69,11 @@ type Item = { type: 'line'; line: TranscriptSegment } | { type: 'draft' }
 
 const INTERACTIVE = 'select,button,textarea,input,a'
 
-export function TranscriptLines({ cut, lines, characters, names, selected, onSelect, draft, onDraft, busy, time, onEdit, onSave, onCancel, onDelete, onSplit, canSplit, onMerge, onAdd, onAssign, newCard, onConfirm, onIdentify, hint }: Props) {
+export function TranscriptLines({ cut, lines, characters, names, selected, onSelect, onOpen, draft, onDraft, busy, time, onEdit, onSave, onCancel, onDelete, onSplit, canSplit, onMerge, onAdd, onAssign, newCard, onConfirm, onIdentify, hint }: Props) {
   const area = useRef<HTMLTextAreaElement>(null)
   const anchor = useRef<string | null>(null)
   const dragging = useRef(false)
+  const moved = useRef(false)
   useEffect(() => {
     const stop = () => { dragging.current = false }
     window.addEventListener('pointerup', stop); window.addEventListener('pointercancel', stop)
@@ -104,9 +107,14 @@ export function TranscriptLines({ cut, lines, characters, names, selected, onSel
     if (event.shiftKey && anchor.current) onSelect(contiguousRange(order, anchor.current, id))
     else { anchor.current = id; onSelect([id]) }
     dragging.current = true
+    moved.current = false
   }
   function enter(id: string) {
-    if (dragging.current && anchor.current) onSelect(contiguousRange(order, anchor.current, id))
+    if (dragging.current && anchor.current) { moved.current = true; onSelect(contiguousRange(order, anchor.current, id)) }
+  }
+  function release(event: PointerEvent, line: TranscriptSegment) {
+    if (!onOpen || event.button !== 0 || event.shiftKey || moved.current || !dragging.current || (event.target as HTMLElement).closest(INTERACTIVE)) return
+    onOpen(line)
   }
   function rowKey(event: KeyboardEvent, line: TranscriptSegment) {
     if (event.target !== event.currentTarget) return
@@ -180,7 +188,7 @@ export function TranscriptLines({ cut, lines, characters, names, selected, onSel
         const side = crossing(line, cut)
         const sure = speakerConfidence(line, names)
         return <li key={line.id} data-line={line.id} role="option" aria-selected={isSelected} tabIndex={0} className="flex select-none items-start gap-1.5 outline-none focus-visible:[&>div]:ring-1 focus-visible:[&>div]:ring-[#c3aeff]"
-          onPointerDown={event => press(event, line.id)} onPointerEnter={() => enter(line.id)} onKeyDown={event => rowKey(event, line)} onDoubleClick={event => { if (!(event.target as HTMLElement).closest(INTERACTIVE)) onEdit(line) }}
+          onPointerDown={event => press(event, line.id)} onPointerEnter={() => enter(line.id)} onPointerUp={event => release(event, line)} onKeyDown={event => rowKey(event, line)} onDoubleClick={event => { if (!(event.target as HTMLElement).closest(INTERACTIVE)) onEdit(line) }}
           title="Double-click to edit">
           <div style={{ borderLeftColor: color }} className={`min-w-0 flex-1 cursor-pointer rounded-md border-l-[3px] px-2 py-1 text-left ${isSelected ? 'bg-[#3a3058] ring-1 ring-[#8f78d8]' : active ? 'bg-[#322a48]' : 'bg-[#232a35] hover:bg-[#2a3140]'}`}>
             <span className="flex items-center gap-1.5"><span style={{ color }} className="block min-w-0 truncate text-[10px] font-bold uppercase tracking-wide">{speaker}</span>

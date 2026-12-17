@@ -20,7 +20,7 @@ import json
 import re
 from collections import defaultdict
 
-from . import review_agent, review_report, worker
+from . import review_agent, review_agent_lines, review_report, worker
 
 
 class Refused(review_agent.Refused):
@@ -70,6 +70,10 @@ FILTERS = {
     'summary_stale': ('Cut summary out of date', lambda r: _result(r, 'summary') == 'stale'),
     'summary_done': ('a current Cut summary', lambda r: _result(r, 'summary') == 'current'),
     'voices_open': ('transcript lines of the cut without a speaker', lambda r: r.get('voices_open', 0) > 0),
+    'lines_to_fix': ('automatic transcript lines worth hearing again: not in the spoken language, very long, or a fragment',
+                     lambda r: bool(r.get('lines_to_fix'))),
+    'foreign_lines': ('automatic lines written in another language than the one spoken (English or romaji in a Japanese episode)',
+                      lambda r: (r.get('lines_to_fix') or {}).get('not_in_spoken_language', 0) > 0),
     'picture_contradictions': ('the review found the pictures contradicting the analysis', lambda r: bool(r.get('contradictions'))),
     'running': ('a job is queued or running on the cut', lambda r: bool(r.get('jobs'))),
     'failed': ('a job of the cut failed and nobody dismissed it', lambda r: bool(r.get('failed'))),
@@ -258,6 +262,7 @@ def table(conn, episode_id, numbers=None):
     failed = defaultdict(list)
     for item in review_agent.failures(conn, episode_id, cuts):
         failed[item['cut']].append({'step': JOB_STEP.get(item['pipeline'], item['pipeline']), 'error': item['error']})
+    language = review_agent_lines.spoken_language(conn, episode_id)['language']
     answers = {row['cut_id']: row['content'] for row in conn.execute(
         """SELECT b.cut_id,b.content FROM cut_brief_instructions b JOIN cuts c ON c.id=b.cut_id WHERE c.episode_id=? AND c.active=1""", (episode_id,))}
     rows = []
@@ -284,6 +289,13 @@ def table(conn, episode_id, numbers=None):
         voices = len(review_agent._open_lines(conn, episode_id, cut['start_time'], cut['end_time']))
         if voices:
             row['voices_open'] = voices
+        to_fix = {}
+        for line in review_agent.current_lines(conn, episode_id, cut['start_time'], cut['end_time']):
+            if not review_agent_lines.by_person(line):
+                for flag in review_agent_lines.flags(line, language):
+                    to_fix[flag] = to_fix.get(flag, 0) + 1
+        if to_fix:
+            row['lines_to_fix'] = to_fix
         if jobs.get(cut['id']):
             row['jobs'] = jobs[cut['id']]
         if failed.get(number):

@@ -28,6 +28,7 @@ test('the queue holds the waiting current lines in time order, plus the line it 
   ]
   assert.deepEqual(buildQueue(lines, false), ['a', 'c'])
   assert.deepEqual(buildQueue(lines, true), ['a', 'c', 'medium'])
+  assert.deepEqual(buildQueue(lines, false, null, true), ['a', 'done', 'c', 'medium'])
   assert.deepEqual(buildQueue(lines, false, 'done'), ['a', 'done', 'c'])
 })
 
@@ -91,8 +92,11 @@ test('moving on skips lines that no longer wait', () => {
 
 test('the window shows the line and its neighbours, at most a few seconds away', () => {
   const lines = [line('a', 0, 1), line('b', 10, 12), line('c', 12.5, 20)]
-  assert.deepEqual(windowAround(lines, 1), { start: 6, end: 16 })
-  assert.deepEqual(windowAround(lines, 0), { start: 0, end: 5 })
+  assert.deepEqual(windowAround(lines, 1, 4), { start: 6, end: 16 })
+  assert.deepEqual(windowAround(lines, 0, 4), { start: 0, end: 5 })
+  const many = [0, 1, 2, 3, 4, 5, 6, 7].map(n => line(String(n), n * 2, n * 2 + 1))
+  assert.deepEqual(windowAround(many, 4), { start: 2, end: 15 })
+  assert.deepEqual(windowAround(many, 4, 12, 0.4, 1), { start: 6, end: 11 })
   assert.deepEqual(windowAround([line('x', 5, 6)], 0), { start: 4.6, end: 6.4 })
 })
 

@@ -53,6 +53,7 @@ export function SpeakerReviewDialog({ episodeId, projectId, transcript, cuts, wa
   const pictures = useCharacterPictures(projectId)
   const names = useMemo(() => new Map(characters.map(item => [item.id, item.title])), [characters])
   const [medium, setMedium] = usePref('speakerReview.medium', false)
+  const [every, setEvery] = usePref('speakerReview.every', true)
   const [autoplay, setAutoplay] = usePref('speakerReview.autoplay', true)
 
   // Saves made here, until the reloaded transcript has them (speakerQueueView.resolveLine).
@@ -68,15 +69,15 @@ export function SpeakerReviewDialog({ episodeId, projectId, transcript, cuts, wa
   // The queue is taken once (and again when "check" lines are switched on or off), so settled lines stay reachable.
   const [queue, setQueue] = useState<string[]>([])
   const [index, setIndex] = useState(0)
-  const built = useRef<boolean | null>(null)
+  const built = useRef<string | null>(null)
   useEffect(() => {
-    if (!transcript.length || built.current === medium) return
+    if (!transcript.length || built.current === `${medium}:${every}`) return
     const here = built.current === null ? start : queue[index] ? resolve(queue[index])?.id ?? null : null
-    built.current = medium
-    const next = buildQueue(lines, medium, here)
+    built.current = `${medium}:${every}`
+    const next = buildQueue(lines, medium, here, every)
     setQueue(next)
     setIndex(startIndex(next, new Map(lines.map(item => [item.id, item])), here, time))
-  }, [transcript.length > 0, medium])
+  }, [transcript.length > 0, medium, every])
 
   const line = queue[index] ? resolve(queue[index]) : null
   useEffect(() => { onLine(line?.id ?? null) }, [line?.id])
@@ -143,7 +144,7 @@ export function SpeakerReviewDialog({ episodeId, projectId, transcript, cuts, wa
   }, [index, queue[index], !!line])
   // The next waiting line's waveform and frame are fetched ahead, so moving on shows them at once.
   useEffect(() => {
-    const following = nextWaiting(queue.length, index, position => { const item = resolve(queue[position]); return !!item && wantsLook(item, medium) })
+    const following = every ? (index + 1 < queue.length ? index + 1 : null) : nextWaiting(queue.length, index, position => { const item = resolve(queue[position]); return !!item && wantsLook(item, medium) })
     const item = following === null ? null : resolve(queue[following])
     if (!item) return
     const position = lines.findIndex(entry => entry.id === item.id)
@@ -152,9 +153,14 @@ export function SpeakerReviewDialog({ episodeId, projectId, transcript, cuts, wa
     if (target) new Image().src = frameUrl(target, (item.start_time + item.end_time) / 2)
   }, [index, queue])
 
+  // A click on another line (graph or list) moves the review there, so any line can be checked or retimed.
+  const focusLine = (id: string) => {
+    const position = queue.findIndex(entry => resolve(entry)?.id === id)
+    if (position >= 0 && position !== index) setIndex(position)
+  }
   const pending = useRef(new Set<string>())
   const go = (position: number | null) => { if (position !== null && position >= 0 && position < queue.length) setIndex(position) }
-  const next = () => go(nextWaiting(queue.length, index, position => { const item = resolve(queue[position]); return !!item && wantsLook(item, medium) && !pending.current.has(item.id) }))
+  const next = () => go(every ? index + 1 : nextWaiting(queue.length, index, position => { const item = resolve(queue[position]); return !!item && wantsLook(item, medium) && !pending.current.has(item.id) }))
 
   // Saving a speaker moves on at once; the request finishes in the background.
   const [busy, setBusy] = useState(false)
@@ -174,6 +180,8 @@ export function SpeakerReviewDialog({ episodeId, projectId, transcript, cuts, wa
     if (!line || draft) return
     if (wholeVoice) { void assignVoice(characterId); return }
     const target = line
+    // The line already names this character but nobody confirmed it: saving the same speaker changes nothing on the server, so confirm it.
+    if (target.character_context_id === characterId && target.speaker_source !== 'manual') { void confirmGuess(); return }
     next()
     void putSpeaker(target, characterId).then(ok => {
       if (!ok) return
@@ -195,7 +203,7 @@ export function SpeakerReviewDialog({ episodeId, projectId, transcript, cuts, wa
       onChanged()
       // Those lines no longer wait: move on past them (their new revisions arrive with the reload).
       const voice = new Set(queue.filter(id => { const item = resolve(id); return item && (item.speaker_label || '') === label }))
-      go(nextWaiting(queue.length, index, position => !voice.has(queue[position]) && !!resolve(queue[position]) && wantsLook(resolve(queue[position])!, medium)))
+      go(every ? index + 1 : nextWaiting(queue.length, index, position => !voice.has(queue[position]) && !!resolve(queue[position]) && wantsLook(resolve(queue[position])!, medium)))
     } catch (err) { toast({ tone: 'error', message: (err as Error).message }) }
     finally { setBusy(false) }
   }
@@ -261,14 +269,15 @@ export function SpeakerReviewDialog({ episodeId, projectId, transcript, cuts, wa
   const middle = line ? (line.start_time + line.end_time) / 2 : 0
   const message = preparing ? 'Preparing audio and waveform…' : !hasAudio ? 'This episode has no audio track.' : fine && !fine.length && !bars.length ? 'Waveform unavailable. Run Prepare to rebuild it.' : undefined
   const disabled = busy || !!draft || !line
-  const done = queue.length > 0 && waiting === 0
+  const done = !every && queue.length > 0 && waiting === 0
 
   return <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onMouseDown={event => { if (event.target === event.currentTarget) onClose() }}>
     <div role="dialog" aria-modal="true" aria-label="Identify speakers" data-shortcut-view="speakers" className="flex h-[94vh] w-[96vw] max-w-[1500px] flex-col overflow-hidden rounded-2xl border hairline bg-[#131720] shadow-2xl">
       <header className="flex flex-wrap items-center gap-3 border-b hairline px-5 py-3">
         <div className="min-w-0 flex-1"><p className="text-[11px] font-semibold uppercase tracking-[.14em] text-[#a58ae8]">Identify speakers</p>
           <h2 className="truncate text-base font-semibold tabular-nums">{queue.length ? `Line ${index + 1} of ${queue.length}` : 'No lines wait for a speaker'} <span className="muted text-xs font-normal">· {waiting} still waiting{done ? ' · all done' : ''}</span></h2></div>
-        <Switch checked={medium} onChange={setMedium} label="Include “check” lines" hint="Also walk through medium-confidence guesses nobody confirmed" />
+        <Switch checked={every} onChange={setEvery} label="Every line" hint="Walk through every line one by one, also those that already have a speaker. Off: only lines waiting for a speaker" />
+        {!every && <Switch checked={medium} onChange={setMedium} label="Include “check” lines" hint="Also walk through medium-confidence guesses nobody confirmed" />}
         <Switch checked={autoplay} onChange={setAutoplay} label="Autoplay" hint="Play each line on arrival" />
         <button type="button" className="btn btn-quiet px-2.5 py-2" disabled={index <= 0} onClick={() => go(index - 1)} aria-keyshortcuts="ArrowLeft" title="Previous line (← or [ )"><ArrowLeft size={14} /> Previous</button>
         <button type="button" className="btn btn-quiet px-2.5 py-2" disabled={index >= queue.length - 1} onClick={() => go(index + 1)} aria-keyshortcuts="ArrowRight" title="Next line (→ or ] )">Next <ArrowRight size={14} /></button>
@@ -300,12 +309,12 @@ export function SpeakerReviewDialog({ episodeId, projectId, transcript, cuts, wa
                 <IconButton icon={UserX} text="Leave" label="Keep the speaker as it is and never ask about this line again" shortcut="L" size="sm" disabled={disabled} onClick={leave} />
               </div>
             </div>
-            <p className="muted text-[10px] leading-4">Keys: <b>1–9, 0</b> and the letters on the faces pick the speaker (Shift: the whole voice) · <b>Space</b> play/pause the line · <b>Shift+Space</b> play from the playhead · <b>R</b> replay · <b>Enter</b> confirm the guess · <b>L</b> leave · <b>U</b> new Unregistered card · <b>E</b> edit the text · <b>← →</b> previous/next · <b>Esc</b> close</p>
+            <p className="muted text-[10px] leading-4">Keys: <b>1–9, 0</b> and the letters on the faces pick the speaker (Shift: the whole voice) · <b>Space</b> play/pause the line · <b>Shift+Space</b> play from the playhead · <b>R</b> replay · <b>Enter</b> confirm the guess · <b>L</b> leave · <b>U</b> new Unregistered card · <b>E</b> edit the text · <b>← →</b> previous/next line (click any line to jump to it) · <b>Esc</b> close</p>
           </section>
           <section className="flex min-h-[18rem] min-w-0 flex-col gap-2">
             <CutWaveform view={view} cut={cut ? { start: cut.start_time, end: cut.end_time } : view} bars={bars} bands={edits.bands} playhead={playhead} handles={edits.handles} message={message}
-              onSeek={to => player.seek(to, view.end)} onSelectBand={(id, additive) => { if (id !== '__draft') setSelected(additive && live.length ? contiguousRange(order, live[0], id) : [id]) }} />
-            <TranscriptLines cut={cut ?? bounds} lines={shown} characters={characters} names={names} selected={live} onSelect={setSelected} draft={draft} onDraft={setDraft} busy={busy || edits.working} time={player.time}
+              onSeek={to => player.seek(to, view.end)} onSelectBand={(id, additive) => { if (id === '__draft') return; if (additive && live.length) setSelected(contiguousRange(order, live[0], id)); else if (queue.some(entry => resolve(entry)?.id === id) && id !== line?.id) focusLine(id); else setSelected([id]) }} />
+            <TranscriptLines cut={cut ?? bounds} lines={shown} characters={characters} names={names} selected={live} onSelect={setSelected} onOpen={target => { if (target.id !== line?.id) focusLine(target.id) }} draft={draft} onDraft={setDraft} busy={busy || edits.working} time={player.time}
               onEdit={edits.edit} onSave={() => void edits.save()} onCancel={() => setDraft(null)} onDelete={() => void edits.remove()} onSplit={caret => void edits.split(caret)} canSplit={edits.canSplit} onMerge={edits.merge} onAdd={() => edits.add(playhead)}
               onAssign={(target, id, leftUnknown) => void putSpeaker(target, id, leftUnknown)} onConfirm={targets => void api(`/episodes/${encodeURIComponent(episodeId)}/transcript/confirm-speakers`, { method: 'POST', body: JSON.stringify({ segment_ids: targets.map(item => item.id) }) }).then(onChanged, err => toast({ tone: 'error', message: (err as Error).message }))}
               hint={edits.mixedSpeakers ? 'These lines have different speakers: pick who speaks the merged line.' : 'The line and its neighbours. Drag the edges on the waveform to retime the selected line; double-click a line to edit or split it; drag across lines to merge.'} />

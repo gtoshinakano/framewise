@@ -7,7 +7,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import agent_log, db, review_agent, review_agent_cuts, review_decisions, worker
+from . import agent_log, db, review_agent, review_agent_cuts, review_agent_lines, review_decisions, worker
 
 router = APIRouter()
 
@@ -46,6 +46,14 @@ class ReviewActions(BaseModel):
     run_id: str | None = Field(default=None, description='The agent run from POST .../review-agent/runs; groups the decisions for undo.')
     model: str | None = Field(default=None, max_length=200)
     dry_run: bool = Field(default=False, description='Apply, report, then roll everything back.')
+
+
+class ReferenceActions(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    actions: list[dict[str, Any]] = Field(min_length=1, max_length=20, description='[{do: add, character, lines|ranges, why}] or [{do: remove, sample, why, person_agreed?}].')
+    run_id: str | None = Field(default=None, description='The agent run; groups the decisions for undo.')
+    model: str | None = Field(default=None, max_length=200)
+    dry_run: bool = Field(default=False, description='Check everything, queue and delete nothing.')
 
 
 class ListenRequest(BaseModel):
@@ -175,6 +183,35 @@ def post_queue(episode_id: str, body: ReviewQueueRequest):
             conn.rollback()
     if result.get('job_ids'):
         worker.wake_event.set()
+    return result
+
+
+@router.get('/api/episodes/{episode_id}/review-agent/transcript', summary='Automatic transcript lines worth hearing again, per cut (the person\'s lines are left out)')
+def get_transcript_report(episode_id: str, cuts: str | None = None):
+    numbers = _numbers(cuts) if cuts else None
+    return _read(lambda conn: review_agent_lines.transcript_report(conn, episode_id, numbers))
+
+
+@router.get('/api/episodes/{episode_id}/review-agent/voice-references', summary="The characters' voice samples, how they behave, and lines that would make good new ones")
+def get_voice_references(episode_id: str, character: str | None = None):
+    return _read(lambda conn: review_agent_lines.voice_references(conn, episode_id, character))
+
+
+@router.post('/api/episodes/{episode_id}/review-agent/voice-references', summary='Add (queue) or remove voice samples as undoable review agent decisions')
+def post_voice_references(episode_id: str, body: ReferenceActions):
+    with db.connect() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        try:
+            result = review_agent_lines.apply_references(conn, episode_id, body.actions, run_id=body.run_id, model=body.model, dry_run=body.dry_run)
+        except KeyError as exc:
+            raise HTTPException(404, f'{exc.args[0] if exc.args else "item"} not found') from exc
+        except review_agent.Refused as exc:
+            raise HTTPException(409, str(exc)) from exc
+        if body.dry_run:
+            conn.rollback()
+    for path in result.pop('after_commit', []):  # the WAV of a removed sample (a copy waits in .retired for undo)
+        Path(path).unlink(missing_ok=True)
+    result['dry_run'] = body.dry_run
     return result
 
 

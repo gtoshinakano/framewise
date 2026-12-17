@@ -214,6 +214,7 @@ ComfyUI on the RTX 4060 Ti (`http://192.168.0.6:8189`, ComfyUI 0.47.3). Each wor
 | `framewise_refine_boxes` | `refine_boxes.json` + one box-prompt `SAM3_Detect` per box (and one point prompt) added by `comfy_tools.segment`, masks back as temp PNGs | SAM3.1 person instances (text "person", one mask each) + SAM3.1 box/point prompt masks | 1.8–2.7 s per frame (2026-12-15, 1–4 boxes) |
 | `framewise_face_check` | `face_check.json` | MediaPipe face landmarker (`both` ranges) on a box crop | 0.8 s |
 | `framewise_vocal_activity` | `vocals.json` | MelBand RoFormer vocals, saved FLAC, level every 50 ms on the host (ffmpeg) | 3–9 s for a 6 s cut |
+| `framewise_hear`, `framewise_hear_reference` | `hear.json` | MelBand RoFormer vocals → `DirectorDubLines` (director_dub custom nodes: Whisper large-v3-turbo from `/models/comfyui/whisper/large-v3-turbo`, transformers, about 1.6 GB, freed after the call) | 14 s warm, 64 s with both loads, for a 15 s cut (2026-12-17) |
 
 `comfy_tools.compare` matches app boxes with detections (IoU ≥ 0.45) and reports `two_people_in_one_box` (≥ 2
 detections mostly inside one box), `not_boxed` and `no_detection`. Detectors are a second opinion: they miss drawn
@@ -321,6 +322,12 @@ Each guard comes from a mistake a live run made; the refusal says what to do ins
 | Addressed name | `_voice_action` (`says_name`: glossary spelling/reading, both kana, title parts) | giving a line to the character whose name it says (unless `says_own_name`) |
 | Duplicate box | `_not_a_duplicate` (IoU ≥ 0.7) | adding or resizing a first-frame box onto another box's area |
 | Listen first | MCP | `leave` on a cut the session has not listened to (`framewise_listen` / `framewise_vocal_activity`) |
+| Hear before editing | MCP `tool_apply` | `retime`/`split`/`merge`/`rewrite` on a cut the session has not heard (`framewise_hear` / `framewise_listen`) |
+| The person's lines | `review_agent_lines._editable` (`by_person`: origin other than `model`, or `speaker_source='manual'`) | any action on a line the person edited (words, times or speaker); such lines are never open |
+| Spoken language | `_rewrite`, `_split(rewritten)` | a text in another script than the episode's spoken language (unless `spoken_in_other_language`) |
+| Same words | `_split`, `_merge` | split pieces that do not spell the line (unless `rewritten`); merging lines more than 1.5 s apart, over 15 s, not neighbours, or of two speakers without `character` |
+| Retime limits | `_retime` | moving an edge more than 5 s (`far`), over most of another line (`overlap_ok`), or past the episode |
+| Voice samples | `review_agent_lines._add_reference` / `_remove_reference`, MCP | adding 2–60 s that are not the character's own clean lines or overlap other speech; removing without `why`, a sample the person made without `person_agreed` (never in block mode), the last one without `last_one`; changing samples before reading `framewise_voice_refs` |
 | Not finished | MCP `framewise_finish_block` | finishing (twice at most) while prepare, evaluate or summaries can still be queued |
 | Identity from pictures | MCP `_identity_check` + `framewise_compare` | naming a first-frame box with a registered character unless the gallery shortlist offers it, the box already has it, or a forced-choice compare (the box beside references of the character and up to three look-alikes: people around the cut, the most-seen cast; `GET …/review-agent/references`, saved references then boxes the **person** labelled) picked it |
 | Look budget | MCP | a 5th look at one picture, the 121st in a block |
@@ -336,6 +343,48 @@ while one of its own lines is open (the episode-wide voice questions cover many 
 
 Undo is row by row for boxes, colours, frame reviews and candidates, and follows the revision chain for lines, so
 decisions undo newest first even when a later decision or Detect again touched the same run.
+
+## Transcript and voices (2026-12-17)
+
+The agent fixes the **automatic** transcript (Qwen3-ASR lines nobody touched) and keeps the characters' voice samples
+useful for the next transcription. Backend: `backend/app/review_agent_lines.py` (no FastAPI), dispatched from the voices
+surface of `review_agent.apply`; MCP tools in `framewise_review_mcp.py`; subtitles in `scripts/review-agent/subtitle_refs.py`.
+
+- **What it finds** (`GET /api/episodes/{id}/review-agent/transcript?cuts=`, MCP `framewise_transcript`; cut filters
+  `lines_to_fix`, `foreign_lines`): per cut the automatic lines with `not_in_spoken_language` (the episode's spoken
+  language is the script most of its lines use, `spoken_language`: Qwen3-ASR runs with no language and sometimes writes
+  Japanese speech in English or romaji; 81 such lines on the live data), `long` (> 8 s), `fragment` (< 0.35 s) and
+  `crosses_cut`. The voices packet carries the same `flags` and `starts_at`.
+- **Its ears** (`framewise_hear`): the WAV span of the lines (≤ 60 s) goes to ComfyUI `hear.json`; every line is one
+  Whisper turn, so each line is heard on its own (with phrase times), plus a whole-span pass for speech no line covers
+  (`speech_without_line`). The MCP compares the words (`same_words`, a character-level ratio), and hints at a rewrite
+  (the app line is not in the spoken language, the voice is), a split (pauses ≥ 0.25 s inside a long line) and a retime
+  (voice edges > 0.35 s off). Whisper is told the language, so it transcribes and never translates. pyannote is not in
+  that ComfyUI, so the app's lines are the turns; who speaks stays with the voice scores and the picture.
+- **Actions** (voices surface, clip seconds): `rewrite {line, text}`, `split {line, at[], texts[], speakers?, rewritten?}`
+  (`line_edit.split` once per point), `merge {lines, text?, character?}` (`line_edit.merge`, which now takes `origin`,
+  `speaker_source`, `confidence`), `retime {line, from, to}`. New revisions keep `origin='model'` (the agent's provenance
+  is the `agent_decisions` row of kind `reviewer_line_edits` and `evidence_json.reviewer`), so a later transcription may
+  still replace them and they never count as the person's. Words are kept only while the text is unchanged. Undo
+  (`agent_log.UNDO_KINDS['reviewer_line_edits']`) restores the source lines while every line the action created is
+  still current, else 409.
+- **Voice samples** (`GET|POST /api/episodes/{id}/review-agent/voice-references`, MCP `framewise_voice_refs`,
+  `framewise_voice_refs_apply`, `framewise_hear_reference`): per character each sample's seconds and ranges, who made it
+  (the person, or the reviewer from its decisions), the mean cosine to the character's other samples and the nearest other
+  character's (Community-1 embeddings already stored; `warning` at ≥ 0.65 or when the other is closer), this episode's
+  lines the voice match settled and those a later decision changed (`voice_picked_wrongly`), and `candidate_lines`. `add`
+  queues the audio worker's `voice_sample` job over the chosen lines' ranges (the sample id is the job id; the worker
+  embeds it and fails on silence or two voices); `remove` moves the WAV to `voice-references/.retired/` and deletes the
+  row. Both are `agent_decisions` of kind `reviewer_voice_refs`, undoable (add: cancel the job or delete the sample and
+  its file; remove: put the row and file back).
+- **Original subtitles** (`framewise_subtitles_search|fetch|for_cut|forget`): a DuckDuckGo HTML search plus kitsunekko's
+  Japanese folder list (DuckDuckGo sometimes answers automated requests with a bot check; the tool says so and the
+  kitsunekko results and the person's URL still work), a page's subtitle links, `.srt/.ass/.ssa/.vtt` or a `.zip` of them
+  parsed in memory (`.7z`/`.rar` are listed as not openable: no archive tool on the host). Alignment uses the srt-fix
+  skill's piecewise offset estimate against `GET /api/episodes/{id}/transcript` (SBY Episode 3 from kitsunekko: 70% of
+  captions matched, offset +0.38 s). **Nothing downloaded is written to disk**: the bytes are parsed and dropped, the
+  cues live in the MCP process until `framewise_subtitles_forget`, a focus on another episode, or the process exits
+  (`atexit`), and the call log replaces these tools' answers with `not_logged`.
 
 ## Identity needs references
 

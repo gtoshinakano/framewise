@@ -44,8 +44,12 @@ def _invalidate(conn, episode_id, start, end):
     structured_results.invalidate_transcript(conn, episode_id, start, end)
 
 
-def merge(conn, episode_id, segment_ids, text, speaker_label, character_context_id):
-    """One line spanning the sources, with the text the user settled on. Returns the new row's id."""
+def merge(conn, episode_id, segment_ids, text, speaker_label, character_context_id, *, origin='manual_edit', speaker_source=None, confidence=None):
+    """One line spanning the sources, with the text the user settled on. Returns the new row's id.
+
+    ``origin``: a person's merge is ``manual_edit``; the review agent keeps the sources' ``model`` origin (its work is
+    provenance, never the person's). ``speaker_source``/``confidence``: what a merge of different speakers records
+    (default the person's ``manual``)."""
     ids = list(dict.fromkeys(segment_ids))
     if not 2 <= len(ids) <= MAX_MERGE:
         raise LineEditError(400, f'Merge between 2 and {MAX_MERGE} lines')
@@ -64,7 +68,8 @@ def merge(conn, episode_id, segment_ids, text, speaker_label, character_context_
     start, end = min(row['start_time'] for row in rows), max(row['end_time'] for row in rows)
     new_id = str(uuid.uuid4())
     _insert(conn, first, new_id, start=start, end=end, text=text.strip(), speaker_label=speaker_label, character_context_id=character_context_id,
-            words=words, speaker_source=first['speaker_source'] if same_speaker else 'manual', confidence=first['confidence'] if same_speaker else None)
+            words=words, speaker_source=first['speaker_source'] if same_speaker else (speaker_source or 'manual'),
+            confidence=first['confidence'] if same_speaker else confidence, origin=origin)
     for row in rows:
         conn.execute('UPDATE transcript_segments SET superseded_by=? WHERE id=?', (new_id, row['id']))
     _invalidate(conn, episode_id, start, end)

@@ -8,7 +8,9 @@ to check what it is told, never to decide alone:
   (``box_refine.py`` turns the masks into boxes);
 * ``faces``: MediaPipe face landmarker on a crop (is a face visible at all, how many);
 * ``vocal_activity``: MelBand RoFormer separates the voices from music and effects, then the vocal level is measured
-  every 50 ms (where somebody speaks).
+  every 50 ms (where somebody speaks);
+* ``hear``: the agent's ears, Whisper large-v3-turbo (``models/whisper``, about 1.6 GB on the GPU, freed after each call)
+  on the separated voices, one pass per transcript line in the spoken language, with phrase times.
 
 Each workflow is a JSON file in ``workflows/`` (ComfyUI API format, ``{{name}}`` placeholders), so a new check is one more
 file and one more function. Inputs are uploaded with ``/upload/image`` under one name per process and kind, so a run
@@ -314,6 +316,28 @@ def vocal_activity(wav, *, offset=0.0, step=0.05, threshold_db=-38.0, min_second
     total = len(levels) * step
     return {'segments': merged, 'speech_share': round(voiced / total, 2) if total else 0.0,
             'peak_db': round(max(levels), 1) if levels else None, 'seconds': seconds}
+
+
+WHISPER_LANGUAGES = ('English', 'Portuguese', 'Spanish', 'French', 'German', 'Korean', 'Chinese', 'Japanese', 'Italian', 'Russian', 'Arabic')
+
+
+def hear(wav, turns, *, language='auto', pad=0.12):
+    """The ears: Whisper large-v3-turbo on the voices of ``wav`` (music and effects removed first), one pass per turn
+    ``[{start, end, speaker}]`` (seconds of the WAV) plus one over the whole span for speech no turn covers.
+
+    Returns ``{lines: [{speaker, start, end, text, words: [{text, start, end}], found_by?}], whisper, seconds}``. For
+    Japanese and Chinese the "words" are phrases. Whisper is told the language, so it transcribes and never translates;
+    on silence or music it can invent a stock phrase (ご視聴ありがとうございました, "Thank you for watching"): a heard text
+    with no voice under it is not speech."""
+    if language not in WHISPER_LANGUAGES:
+        language = 'auto'
+    name = upload(wav, f'fwrev_{os.getpid()}_hear.wav', 'audio/wav')
+    outputs, seconds = run(workflow('hear', audio=name, turns=json.dumps({'turns': turns}), language=language, pad=float(pad)))
+    texts = (outputs.get('out') or {}).get('text') or []
+    if not texts:
+        raise ComfyError('ComfyUI returned no transcription')
+    result = json.loads(texts[0])
+    return {'lines': result.get('lines') or [], 'whisper': result.get('whisper'), 'language': language, 'seconds': seconds}
 
 
 def health():

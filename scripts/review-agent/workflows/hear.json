@@ -1,0 +1,8 @@
+{
+  "_about": "Framewise review agent's ears: the voices of a span separated from music and effects (MelBand RoFormer), then Whisper large-v3-turbo (models/whisper) re-hears each transcript line on its own in the spoken language, with phrase times; speech no line covers becomes an extra line (director_dub's DirectorDubLines, the app's lines given as the turns). On the RTX ComfyUI; nothing is saved.",
+  "audio": {"class_type": "LoadAudio", "inputs": {"audio": "{{audio}}"}},
+  "model": {"class_type": "MelBandRoFormerModelLoader", "inputs": {"model_name": "MelBandRoformer_fp32.safetensors"}},
+  "split": {"class_type": "MelBandRoFormerSampler", "inputs": {"model": ["model", 0], "audio": ["audio", 0]}},
+  "lines": {"class_type": "DirectorDubLines", "inputs": {"vocals": ["split", 0], "diarization": "{{turns}}", "language": "{{language}}", "max_gap": 0.0, "max_line": 30.0, "pad": "{{pad}}"}},
+  "out": {"class_type": "PreviewAny", "inputs": {"source": ["lines", 0]}}
+}

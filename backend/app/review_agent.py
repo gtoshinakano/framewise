@@ -350,8 +350,10 @@ LEGACY_RESULTS = {'Last frame description', 'Video analysis'}
 
 def _open_lines(conn, episode_id, start, end):
     from . import cut_readiness
+    from .review_agent_lines import person_sql
+    # A line the person touched is never the agent's to settle (they left it so), so it never holds a block either.
     return [dict(row) for row in conn.execute(f"""SELECT id,start_time,end_time FROM transcript_segments WHERE episode_id=? AND superseded_by IS NULL
-        AND deleted=0 AND end_time>? AND start_time<? AND {cut_readiness.open_speaker_sql()}""", (episode_id, start, end))]
+        AND deleted=0 AND end_time>? AND start_time<? AND {cut_readiness.open_speaker_sql()} AND NOT {person_sql()}""", (episode_id, start, end))]
 
 
 def pending(conn, episode_id, cut_ids):
@@ -546,7 +548,9 @@ ACTION_ALIASES = {
                    'move_box': 'resize', 'resize_box': 'resize', 'move': 'resize', 'rename': 'name', 'label': 'name'},
     'targets': {'add': 'add_box', 'remove': 'remove_box', 'delete_box': 'remove_box', 'move': 'move_box', 'resize': 'move_box',
                 'resize_box': 'move_box', 'name': 'name_colour', 'rename': 'name_colour', 'ignore': 'ignore_colour'},
-    'voices': {'set_speaker': 'speaker', 'assign': 'speaker'},
+    'voices': {'set_speaker': 'speaker', 'assign': 'speaker', 'timing': 'retime', 'adjust': 'retime', 'move_line': 'retime', 'set_times': 'retime',
+               'split_line': 'split', 'merge_lines': 'merge', 'join': 'merge', 'text': 'rewrite', 'set_text': 'rewrite', 'fix_text': 'rewrite',
+               'translate': 'rewrite', 'transcribe': 'rewrite'},
 }
 
 
@@ -693,8 +697,9 @@ def _subtitles(conn, episode_id, start, end):
 
 
 def voices_packet(conn, cut_id):
-    from . import cut_readiness
+    from . import cut_readiness, review_agent_lines
     cut = cut_row(conn, cut_id)
+    language = review_agent_lines.spoken_language(conn, cut['episode_id'])
     names = names_by_id(conn, cut['project_id'])
     lines = current_lines(conn, cut['episode_id'], cut['start_time'], cut['end_time'])
     picture = None
@@ -730,19 +735,27 @@ def voices_packet(conn, cut_id):
             item['picture_shows_speaking'] = seen
         if line['start_time'] < cut['start_time'] - EDGE_EPS or line['end_time'] > cut['end_time'] + EDGE_EPS:
             item['crosses_cut'] = True
-        if line['speaker_source'] == 'manual':
-            item['set_by_person'] = True
-        if cut_readiness.speaker_open(line):
-            item['open'] = True
+        person = review_agent_lines.by_person(line)
+        if person:
+            item['set_by_person'] = True  # words, times and speaker stay exactly as the person left them
+        else:
+            hints = review_agent_lines.flags(line, language['language'])
+            if hints:
+                item['flags'] = hints
+            if cut_readiness.speaker_open(line):
+                item['open'] = True
         items.append(item)
     escalations = [{'id': item['id'], 'question': item['question'], 'reviewer': item['reviewer'], 'label': (item['evidence'] or {}).get('label')}
                    for item in agent_log.escalations(conn, cut['episode_id'], 'open', kind='voice')
                    if any(line_id in {line['id'] for line in lines} for line_id in voice_resolver.group_lines(conn, item))]
     return {'cut': cut['cut_index'] + 1, 'cut_id': cut_id, 'seconds': _round(cut['end_time'] - cut['start_time']), 'boxed_in_first_frame': boxed,
+            'starts_at': _round(cut['start_time'], 3), 'spoken_language': language['language'],
             'lines': items, 'open': [item['line'] for item in items if item.get('open')], 'voice_questions': escalations,
+            **({'to_check': [item['line'] for item in items if item.get('flags')]} if any(item.get('flags') for item in items) else {}),
             'subtitles': _subtitles(conn, cut['episode_id'], cut['start_time'], cut['end_time']),
             'sheet': f'/api/cuts/{cut_id}/review-agent/voices/sheet',
-            **({'you_decided_before': history} if (history := [item for item in reviewer_history(conn, cut_id) if item.startswith('Gave')]) else {})}
+            **({'you_decided_before': history} if (history := [item for item in reviewer_history(conn, cut_id)
+                                                                if item.startswith(('Gave', 'Retimed', 'Rewrote', 'Split', 'Merged'))]) else {})}
 
 
 def review_packet(conn, cut_id):
@@ -1255,14 +1268,19 @@ def says_name(conn, character_id, text):
 
 
 def _voice_action(conn, ctx, action):
-    from . import cut_readiness
+    from . import cut_readiness, review_agent_lines
     cut = ctx['cut']
     do = action['do']
+    if do in review_agent_lines.LINE_ACTIONS:
+        if 'language' not in ctx:
+            ctx['language'] = review_agent_lines.spoken_language(conn, cut['episode_id'])['language']
+        return review_agent_lines.line_action(conn, ctx, action, ctx['language'])
     _need(action, 'lines')
     lines = _line_refs(current_lines(conn, cut['episode_id'], cut['start_time'], cut['end_time']), action['lines'])
-    person = [line for line in lines if line['speaker_source'] == 'manual']
+    person = [line for line in lines if review_agent_lines.by_person(line)]
     if person:
-        raise Refused('The person set the speaker of ' + ', '.join(f'"{line["text"][:20]}"' for line in person) + '; those lines stay as they are')
+        raise Refused('The person fixed ' + ', '.join(f'"{line["text"][:20]}"' for line in person) + ' (words, times or speaker): lines the person '
+                      'touched stay exactly as they are')
     if do == 'speaker':
         _need(action, 'character')
         character_id = resolve_character(conn, cut['project_id'], cut['episode_id'], action['character'], cut=cut, action=action)
@@ -1275,7 +1293,7 @@ def _voice_action(conn, ctx, action):
     elif do == 'leave':
         character_id, source, confidence = None, cut_readiness.LEFT_UNKNOWN, None
     else:
-        raise Refused(f"Unknown voices action '{do}'; use speaker or leave")
+        raise Refused(f"Unknown voices action '{do}'; use speaker, leave, retime, split, merge or rewrite")
     made = []
     columns = voice_resolver.COLUMNS.replace(' ', '').split(',')
     for line in lines:
@@ -1566,3 +1584,6 @@ def audio_clip(conn, cut_id, start=None, end=None, pad=0.0):
         subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin', '-y', '-ss', f'{begin:.3f}', '-t', f'{finish - begin:.3f}',
                         '-i', str(source), '-vn', '-ac', '1', '-ar', '16000', str(target)], check=True, timeout=60)
         return target.read_bytes()
+
+
+from . import review_agent_lines  # noqa: E402,F401  (registers the undo of line edits and voice references)

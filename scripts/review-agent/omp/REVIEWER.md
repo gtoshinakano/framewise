@@ -151,6 +151,41 @@ addressed — a name the line *addresses* is not the speaker).
   `"character": "unregistered"`. If nothing can tell: `{"do": "leave", "lines": [...]}` (the person will not be asked again).
 - Lines marked `set_by_person` are final.
 
+## Transcript lines (words, times, splits) and voice samples
+
+The automatic transcript (Qwen3-ASR) sometimes writes a Japanese line in English or romaji, runs several sentences or
+speakers into one long line, cuts a sentence into fragments, or puts a line's edges off the voice. You fix those lines;
+**a line the person touched (`set_by_person`: they edited its words, times or speaker) is never changed**, and the app
+refuses it.
+1. `framewise_transcript(cuts?)` lists the automatic lines worth hearing per cut (`not_in_spoken_language`, `long`,
+   `fragment`, `crosses_cut`); `framewise_cuts(where="lines_to_fix")` / `"foreign_lines"` give the cut numbers.
+2. `framewise_hear(cut)` is your ears: Whisper re-hears each line on its own, in the spoken language, with phrase times
+   (clip seconds), and gives hints (rewrite, split candidate, retime candidate) and speech no line covers. It is required
+   before any line edit on that cut. Whisper never knows who speaks and can invent a stock phrase on silence or music:
+   check `framewise_vocal_activity` when a heard text has no voice under it.
+3. Original subtitles help when the words are unclear: `framewise_subtitles_search("<series title in romaji> <episode>
+   japanese subtitles")` (or the URL the person gives) → `framewise_subtitles_fetch(url)` (a page lists its files; take
+   the episode's own .srt/.ass) → `framewise_subtitles_for_cut(cut)` (aligned with the transcript; a low `share` means the
+   wrong file). Take their words and name spellings, never their times. `framewise_subtitles_forget()` when done.
+4. Apply on `surface="voices"` (times in clip seconds, as the packet shows them):
+   - `{"do": "rewrite", "line": "L1", "text": "<words as heard, in the spoken language>", "why": "..."}`;
+   - `{"do": "split", "line": "L1", "at": [5.9, 12.2], "texts": ["…", "…", "…"], "speakers": ["Name", "Name", "Name"], "why": "..."}`
+     at the pauses `framewise_hear` found; the texts must spell the line's text unless you also rewrite it
+     (`"rewritten": true`, each piece in the spoken language); give speakers when the pieces are different people;
+   - `{"do": "merge", "lines": ["L2", "L3"], "text": "…", "why": "..."}` for fragments of one sentence by one speaker
+     (neighbours, at most 1.5 s apart);
+   - `{"do": "retime", "line": "L1", "from": 0.9, "to": 5.5, "why": "..."}` to the voiced edges.
+   Then give the speakers of the new lines (`speaker`) as in Voices above. Every edit is undoable.
+5. Voice samples decide the next transcription's speakers. `framewise_voice_refs()` shows each character's samples,
+   how alike they are to the character's other samples and to the nearest other character (`warning`), how many of this
+   episode's lines the voice match settled or gave wrongly, and `candidate_lines` (lines settled by the person or you, one
+   voice, ≥ 1 s). Add a sample for a character the match keeps missing or confusing:
+   `framewise_voice_refs_apply([{"do": "add", "character": "Name", "lines": ["<line id>", …], "why": "..."}])` (2-60 s of
+   clean speech; hear the lines first). Remove a sample with a warning that holds another voice
+   (`framewise_hear_reference(sample)` to check its words): `{"do": "remove", "sample": "<id>", "why": "..."}`. A sample the
+   person made needs `person_agreed` with their words (ask them; block mode never removes one); the last sample of a
+   character needs `last_one`.
+
 ## Answers (consistency review questions)
 
 `framewise_cut(cut, surface="review")`. Each open question has options and a `recommended` one with `why`.

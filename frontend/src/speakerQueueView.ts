@@ -34,8 +34,8 @@ export function currentLines<T extends Line>(segments: T[]): T[] {
 }
 
 /** The ids the review walks through, in time order: taken once when it opens, so settled lines stay reachable with Previous. */
-export function buildQueue(segments: Line[], medium: boolean, include?: string | null): string[] {
-  return currentLines(segments).filter(line => line.id === include || wantsLook(line, medium)).map(line => line.id)
+export function buildQueue(segments: Line[], medium: boolean, include?: string | null, every = false): string[] {
+  return currentLines(segments).filter(line => every || line.id === include || wantsLook(line, medium)).map(line => line.id)
 }
 
 /** Where the review starts: the requested line, else the first queued line at or after `time`, else the first. */
@@ -125,12 +125,16 @@ export function byParent<T extends Pick<TranscriptSegment, 'parent_id' | 'start_
   return result
 }
 
-/** The part of the audio shown around a line: from the previous line's start to the next line's end, at most `reach` seconds each way. */
-export function windowAround(lines: Pick<Line, 'start_time' | 'end_time'>[], index: number, reach = 4, pad = 0.4): Span {
+/**
+ * The part of the audio shown around a line: from the start of the `around`-th line before it to the end of the `around`-th
+ * line after it (so several waves stay visible), at most `reach` seconds each way.
+ */
+export function windowAround(lines: Pick<Line, 'start_time' | 'end_time'>[], index: number, reach = 12, pad = 0.4, around = 3): Span {
   const line = lines[index]
-  const previous = lines[index - 1], next = lines[index + 1]
-  const start = Math.max(0, Math.min(line.start_time - pad, previous ? Math.max(previous.start_time, line.start_time - reach) : line.start_time - pad))
-  const end = Math.max(line.end_time + pad, next ? Math.min(next.end_time, line.end_time + reach) : line.end_time + pad)
+  const previous = lines[Math.max(0, index - around)], next = lines[Math.min(lines.length - 1, index + around)]
+  const before = index > 0 ? previous : null, after = index < lines.length - 1 ? next : null
+  const start = Math.max(0, Math.min(line.start_time - pad, before ? Math.max(before.start_time, line.start_time - reach) : line.start_time - pad))
+  const end = Math.max(line.end_time + pad, after ? Math.min(after.end_time, line.end_time + reach) : line.end_time + pad)
   return { start: Math.round(start * 100) / 100, end: Math.round(end * 100) / 100 }
 }
 

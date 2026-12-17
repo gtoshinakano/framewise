@@ -4,7 +4,9 @@
 Tools wrap three things:
 * the Framewise API (``FRAMEWISE_URL``): blocks, block status, per-cut packets and sheets, undoable actions, queueing;
 * ComfyUI on the RTX (``COMFY_URL``, ``comfy_tools.py``): people detection, tight boxes from SAM3 masks
-  (``box_refine.py``), face check, vocal activity;
+  (``box_refine.py``), face check, vocal activity, and the ears (Whisper large-v3-turbo re-hearing each transcript line);
+* original subtitles from the internet (``subtitle_refs.py``): search, fetch, align with the transcript; held in memory only
+  and never logged;
 * a vision model for ``framewise_look``/``framewise_compare`` (``FW_LOOK_URL``: the Magnitude Qwen4 proxy on chopper in
   omp/mcp.json, OpenRouter when unset; ``FW_LOOK_MODEL``), because the deciding model may be text-only: it asks a
   question about a sheet or a frame and reads the answer.
@@ -13,7 +15,10 @@ Run by OMP from the ``framewise-review`` profile (scripts/review-agent/setup-pro
 ``tool_<name>(args)`` returning a dict, and add its entry to ``TOOLS`` (name, description, JSON schema).
 Docs: docs/review-agent.md.
 """
+import atexit
 import base64
+import difflib
+import io
 import json
 import os
 import sys
@@ -22,9 +27,12 @@ import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
+import unicodedata
+import wave
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import comfy_tools  # noqa: E402
+import subtitle_refs  # noqa: E402
 
 def _env_from_repo(name):
     """A value from the repo's .env when the client did not pass it (the OpenRouter key; never printed)."""
@@ -91,8 +99,8 @@ PROTOCOL = '2025-06-18'
 # mode: None (nothing chosen), 'session' (framewise_focus: the person's episode, any cut, what they ask) or 'block'
 # (framewise_start_block: one block in the fixed phase order, run-block.sh).
 STATE = {'mode': None, 'episode': None, 'episode_name': None, 'from_cut': None, 'to_cut': None, 'run_id': None, 'cuts': {},
-         'look_cost': 0.0, 'looks': 0, 'looks_at': {}, 'refusals': {}, 'heard': set(), 'finish_refused': 0, 'compared': {},
-         'protected_seen': set(), 'last_queued': None}
+         'look_cost': 0.0, 'looks': 0, 'looks_at': {}, 'refusals': {}, 'heard': set(), 'words_heard': set(), 'finish_refused': 0, 'compared': {},
+         'protected_seen': set(), 'last_queued': None, 'refs_seen': False}
 # Budgets that keep a stuck session from circling (live run 4: 466 looks at five frames, F1 marked reviewed 15 times).
 LOOKS_PER_FRAME = int(os.environ.get('FW_LOOKS_PER_FRAME', '4'))
 LOOKS_PER_BLOCK = int(os.environ.get('FW_LOOKS_PER_BLOCK', '120'))
@@ -368,7 +376,7 @@ def tool_start_block(args):
     run = api('POST', f'/api/episodes/{episode}/review-agent/runs', {'from_cut': from_cut, 'to_cut': to_cut, 'agent': 'omp-reviewer', 'model': AGENT_MODEL})
     STATE.update(mode='block', episode=episode, from_cut=from_cut, to_cut=to_cut, run_id=run['id'], protected_seen=set(), last_queued=None)
     STATE['cuts'].pop(episode, None)
-    STATE.update(looks=0, look_cost=0.0, looks_at={}, refusals={}, heard=set(), finish_refused=0, compared={})
+    STATE.update(looks=0, look_cost=0.0, looks_at={}, refusals={}, heard=set(), words_heard=set(), finish_refused=0, compared={})
     return {'run_id': run['id'], 'block': f'{from_cut}-{to_cut}', 'status': _status(episode, from_cut, to_cut)}
 
 
@@ -689,6 +697,7 @@ def tool_vocal_activity(args):
 
 def tool_listen(args):
     STATE['heard'].add(cut_id(args))
+    STATE['words_heard'].add(cut_id(args))
     cut = cut_id(args)
     return api('POST', f'/api/cuts/{cut}/review-agent/listen', {'start': args.get('start'), 'end': args.get('end')}, timeout=240)
 
@@ -869,6 +878,11 @@ def tool_apply(args):
             actions = json.loads(actions)
         except ValueError:
             raise ToolError('actions must be a list of objects') from None
+    editing = [a for a in actions or [] if isinstance(a, dict) and str(a.get('do') or '').lower() in LINE_EDITS]
+    if surface == 'voices' and editing and cut not in STATE['words_heard'] and not args.get('dry_run'):
+        return {'refused': [{'action': action, 'reason': 'Hear the cut first: framewise_hear re-hears every line with Whisper (words in the '
+                             'spoken language, phrase times, speech no line covers). Change words, times or line boundaries only from what '
+                             'you heard (and the original subtitles, framewise_subtitles_for_cut, when you have them).'} for action in editing]}
     leaving = [a for a in actions or [] if isinstance(a, dict) and a.get('do') == 'leave']
     if surface == 'voices' and leaving and cut not in STATE['heard']:
         return {'refused': [{'action': action, 'reason': 'Listen first: run framewise_listen on this cut (and framewise_vocal_activity if '
@@ -900,8 +914,238 @@ def tool_apply(args):
     if surface == 'characters' and result['now'].get('boxes'):
         result['now']['boxes'] = [{key: box.get(key) for key in ('box', 'character', 'label', 'xyxy')} for box in result['now']['boxes']]
     if surface == 'voices':
-        result['now']['lines'] = [{key: line.get(key) for key in ('line', 'speaker', 'text')} for line in now.get('lines') or []]
+        result['now']['lines'] = [{key: line[key] for key in ('line', 'from', 'to', 'speaker', 'text', 'flags', 'set_by_person') if line.get(key) is not None}
+                                  for line in now.get('lines') or []]
     return result
+
+
+# --- the transcript: ears, voice references, original subtitles -------------------------------------------------------------
+
+# The voices surface's line edits (and the names the app also accepts for them): each needs the cut heard first.
+LINE_EDITS = {'retime', 'split', 'merge', 'rewrite', 'timing', 'adjust', 'move_line', 'set_times', 'split_line', 'merge_lines', 'join', 'text',
+              'set_text', 'fix_text', 'translate', 'transcribe'}
+HEAR_PAD = 0.4
+
+
+def _content(text):
+    return [char.lower() for char in unicodedata.normalize('NFKC', text or '') if unicodedata.category(char)[0] in 'LN']
+
+
+def _similar(a, b):
+    a, b = _content(a), _content(b)
+    if not a or not b:
+        return 0.0
+    return round(difflib.SequenceMatcher(None, a, b, autojunk=False).ratio(), 2)
+
+
+def _written_in(text, language):
+    """True when ``text`` is written in ``language``'s script (Japanese: kana or kanji; Latin-script languages: letters)."""
+    chars = [char for char in text or '' if char.isalpha()]
+    if not chars:
+        return False
+    if language == 'Japanese':
+        return any('\u3040' <= char <= '\u30ff' or '\u3400' <= char <= '\u9fff' for char in chars)
+    if language == 'Korean':
+        return any('\uac00' <= char <= '\ud7af' for char in chars)
+    if language == 'Chinese':
+        return any('\u3400' <= char <= '\u9fff' for char in chars)
+    return sum(char.isascii() for char in chars) / len(chars) > 0.5
+
+
+def tool_hear(args):
+    """The ears: Whisper (RTX ComfyUI) re-hears every line of the cut on its own, in the spoken language."""
+    cut = cut_id(args)
+    packet = api('GET', f'/api/cuts/{cut}/review-agent/voices')
+    lines = packet.get('lines') or []
+    start = args.get('start')
+    end = args.get('end')
+    start = float(start) if start is not None else min([0.0] + [line['from'] for line in lines]) - HEAR_PAD
+    end = float(end) if end is not None else max([packet['seconds']] + [line['to'] for line in lines]) + HEAR_PAD
+    start = max(start, -float(packet.get('starts_at') or 0.0))
+    if end - start > 60:
+        raise ToolError(f'At most 60 s at a time (this span is {end - start:.0f} s): give start and end in clip seconds and hear the cut in parts')
+    if end - start < 0.3:
+        raise ToolError('Give a span of at least 0.3 s')
+    language = args.get('language') or packet.get('spoken_language') or 'auto'
+    wav = api('GET', f'/api/cuts/{cut}/review-agent/audio', params={'start': round(start, 3), 'end': round(end, 3)}, raw=True)
+    turns = []
+    for line in lines:
+        a, b = max(line['from'], start), min(line['to'], end)
+        if b - a > 0.05:
+            turns.append({'start': round(a - start, 3), 'end': round(b - start, 3), 'speaker': line['line']})
+    heard = comfy_tools.hear(wav, turns, language=language)
+    joiner = '' if language in ('Japanese', 'Chinese') else ' '
+    by_line, extra = {}, []
+    for item in heard['lines']:
+        phrases = [{'text': word['text'], 'from': round(start + word['start'], 2), 'to': round(start + word['end'], 2)} for word in item.get('words') or []]
+        if item.get('found_by'):
+            if (item.get('text') or '').strip():
+                extra.append({'from': round(start + item['start'], 2), 'to': round(start + item['end'], 2), 'text': item['text'], 'near': item.get('speaker')})
+            continue
+        entry = by_line.setdefault(item['speaker'], {'text': '', 'phrases': []})
+        entry['text'] = (entry['text'] + joiner + (item.get('text') or '')).strip()
+        entry['phrases'] += phrases
+    out = []
+    for line in lines:
+        row = {'line': line['line'], 'from': line['from'], 'to': line['to'], 'app_text': line['text']}
+        for key in ('speaker', 'flags', 'set_by_person'):
+            if line.get(key):
+                row[key] = line[key]
+        found = by_line.get(line['line'])
+        if found is None:
+            row['heard'] = None  # outside the span heard, or too short
+            out.append(row)
+            continue
+        row['heard'] = found['text']
+        row['phrases'] = found['phrases']
+        row['same_words'] = _similar(line['text'], found['text'])
+        hints = []
+        if not found['text']:
+            hints.append('nothing heard: maybe no voice there (framewise_vocal_activity tells)')
+        elif row['same_words'] < 0.5:
+            hints.append('the words differ: decide which is right (the subtitles, framewise_listen, the scene)')
+        if language not in (None, 'auto') and found['text'] and not _written_in(line['text'], language) and _written_in(found['text'], language):
+            hints.append(f'the app line is not in {language} but the voice was heard in it: rewrite it as heard')
+        phrases = found['phrases']
+        if len(phrases) >= 2:
+            cuts_at = [b['from'] for a, b in zip(phrases, phrases[1:]) if b['from'] - a['to'] >= 0.25]
+            if cuts_at and ('long' in (line.get('flags') or []) or line['to'] - line['from'] > 5):
+                hints.append(f"several phrases with pauses: a split candidate at {', '.join(f'{t:.2f}' for t in cuts_at)} (check who speaks each)")
+        if phrases:
+            edges = [phrases[0]['from'], phrases[-1]['to']]
+            if abs(edges[0] - line['from']) > 0.35 or abs(edges[1] - line['to']) > 0.35:
+                row['voice_edges'] = edges
+                hints.append('the voice starts or ends away from the line\'s times: a retime candidate (Whisper times are rough, about ±0.3 s)')
+        if hints:
+            row['hints'] = hints
+        out.append(row)
+    STATE['heard'].add(cut)
+    STATE['words_heard'].add(cut)
+    return {'cut': packet['cut'], 'language': language, 'whisper': heard['whisper'], 'seconds': heard['seconds'], 'span': [round(start, 2), round(end, 2)],
+            'lines': out, **({'speech_without_line': extra} if extra else {}),
+            'note': ('Clip seconds. heard is Whisper (large-v3-turbo) on the voices alone, told the spoken language: it transcribes, never '
+                     'translates. Its words are strong evidence, not truth: on silence or music it can invent a stock phrase, and it never '
+                     'knows who speaks (voice_scores, the picture and framewise_listen do). Lines marked set_by_person are the person\'s: '
+                     'leave them exactly as they are.')}
+
+
+def _wav_seconds(data):
+    try:
+        with wave.open(io.BytesIO(data)) as handle:
+            return handle.getnframes() / float(handle.getframerate())
+    except (wave.Error, EOFError):
+        return None
+
+
+def tool_hear_reference(args):
+    """Hear one voice sample: the words in it and whether other speech is there (Whisper on the separated voices)."""
+    sample = str(args.get('sample') or '').strip()
+    if not sample:
+        raise ToolError('Give sample: a sample id from framewise_voice_refs')
+    wav = api('GET', f'/api/voice-samples/{urllib.parse.quote(sample)}/audio', raw=True)
+    seconds = _wav_seconds(wav)
+    if not seconds:
+        raise ToolError('The sample\'s audio could not be read')
+    heard = comfy_tools.hear(wav, [{'start': 0.0, 'end': round(seconds, 3), 'speaker': 'sample'}], language=args.get('language') or 'auto')
+    lines = heard['lines']
+    main = next((line for line in lines if not line.get('found_by')), None)
+    return {'sample': sample, 'seconds': round(seconds, 1), 'heard': main['text'] if main else '',
+            'phrases': [{'text': w['text'], 'from': w['start'], 'to': w['end']} for w in (main or {}).get('words') or []],
+            'note': ('A good sample is one clear voice speaking most of the time, without music, effects or a second voice. Compare the words '
+                     'with the character\'s lines; Whisper cannot tell voices apart, so listen for a second speaker with framewise_listen on '
+                     'the sample\'s ranges in its episode when unsure.')}
+
+
+def tool_transcript(args):
+    episode = episode_id(args)
+    params = {'cuts': _cut_list(args['cuts']) if args.get('cuts') else None}
+    return api('GET', f'/api/episodes/{episode}/review-agent/transcript', params=params)
+
+
+def tool_voice_refs(args):
+    episode = episode_id(args)
+    STATE['refs_seen'] = True
+    return api('GET', f'/api/episodes/{episode}/review-agent/voice-references', params={'character': args.get('character')})
+
+
+def tool_voice_refs_apply(args):
+    episode = episode_id(args)
+    actions = args.get('actions')
+    if isinstance(actions, str):
+        try:
+            actions = json.loads(actions)
+        except ValueError:
+            raise ToolError('actions must be a list of objects') from None
+    if not isinstance(actions, list) or not actions:
+        raise ToolError('Give actions: [{"do": "add", "character": "Name", "lines": ["<line id>", …], "why": "…"}] or [{"do": "remove", "sample": "<id>", "why": "…"}]')
+    if not STATE['refs_seen']:
+        raise ToolError('Read framewise_voice_refs first: it lists the samples, how each behaves and the lines that make good new ones')
+    if STATE['mode'] == 'block' and any(isinstance(a, dict) and a.get('person_agreed') for a in actions):
+        raise ToolError('Block mode has no person to ask: a sample the person made is never removed here')
+    if not STATE['run_id']:
+        _open_session(episode)
+    return api('POST', f'/api/episodes/{episode}/review-agent/voice-references',
+               {'actions': actions, 'run_id': STATE['run_id'], 'model': AGENT_MODEL, 'dry_run': bool(args.get('dry_run'))})
+
+
+def _subtitle_error(function, *values):
+    try:
+        return function(*values)
+    except subtitle_refs.SubtitleError as exc:
+        raise ToolError(str(exc)) from None
+
+
+def tool_subtitles_search(args):
+    return {**_subtitle_error(subtitle_refs.search, args.get('query')),
+            'note': ('Pick the episode\'s own file in the spoken language (Japanese for a Japanese episode); kitsunekko folders list files per '
+                     'episode. framewise_subtitles_fetch reads a page\'s links or parses a file; nothing downloaded is written to disk.')}
+
+
+def tool_subtitles_fetch(args):
+    episode = episode_id(args)
+    result = _subtitle_error(subtitle_refs.fetch, str(args.get('url') or '').strip())
+    STATE['subs_episode'] = episode
+    if result.get('refs'):
+        result['note'] = ('In memory only. Check it is this episode: framewise_subtitles_for_cut aligns it with the transcript and says how much '
+                          'matched. Call framewise_subtitles_forget when done (switching episode forgets them too).')
+    return result
+
+
+def tool_subtitles_for_cut(args):
+    episode = episode_id(args)
+    cut = cut_id(args)
+    ref = str(args.get('ref') or '').strip() or (next(iter(subtitle_refs.REFS), None) if len(subtitle_refs.REFS) == 1 else None)
+    if not ref:
+        raise ToolError(f"Give ref (one of: {', '.join(subtitle_refs.REFS) or 'none fetched yet: framewise_subtitles_fetch first'})")
+    packet = api('GET', f'/api/cuts/{cut}/review-agent/voices')
+    base = float(packet.get('starts_at') or 0.0)
+    lines = []
+    if args.get('offset') is None and (ref, episode) not in subtitle_refs.ALIGNED:
+        lines = api('GET', f'/api/episodes/{episode}/transcript')
+    state, cues = _subtitle_error(subtitle_refs.window, ref, episode, lines, base - 1.0, base + float(packet['seconds']) + 1.0, args.get('offset'))
+    if not cues:
+        return {'alignment': state, 'cues': [], 'note': state.get('note') or 'No caption falls in this cut.'}
+    rows = []
+    for line in packet.get('lines') or []:
+        a, b = base + line['from'], base + line['to']
+        over = [cue for cue in cues if min(b, cue['to']) - max(a, cue['from']) > 0.1]
+        if over:
+            text = ''.join(cue['text'] for cue in over)
+            rows.append({'line': line['line'], 'app_text': line['text'], 'subtitles': text, 'same_words': _similar(line['text'], text),
+                         **({'set_by_person': True} if line.get('set_by_person') else {})})
+    return {'cut': packet['cut'], 'alignment': state,
+            'cues': [{'from': round(cue['from'] - base, 2), 'to': round(cue['to'] - base, 2), 'text': cue['text'], **({'tag': cue['tag']} if cue.get('tag') else {})}
+                     for cue in cues], 'by_line': rows,
+            'note': ('Clip seconds. Captions are written for reading: they drop fillers and repeats, merge or split sentences, and their times '
+                     'are rough, so take their words (and spellings of names), never their times. Hear the cut before you rewrite from them.')}
+
+
+def tool_subtitles_forget(args):
+    dropped = subtitle_refs.forget(args.get('ref') or None)
+    return {'forgotten': dropped, 'still_in_memory': [item['ref'] for item in subtitle_refs.summary()]}
+
+
+atexit.register(subtitle_refs.forget)
 
 
 STEPS = {
@@ -1114,7 +1358,8 @@ def _open_session(episode, name=None):
     run = api('POST', f'/api/episodes/{episode}/review-agent/runs', {'agent': 'omp-reviewer', 'model': AGENT_MODEL})
     STATE['cuts'].pop(episode, None)
     STATE.update(mode='session', episode=episode, episode_name=name, from_cut=None, to_cut=None, run_id=run['id'], looks=0, look_cost=0.0,
-                 looks_at={}, refusals={}, heard=set(), finish_refused=0, compared={}, protected_seen=set(), last_queued=None)
+                 looks_at={}, refusals={}, heard=set(), words_heard=set(), finish_refused=0, compared={}, protected_seen=set(), last_queued=None, refs_seen=False)
+    subtitle_refs.forget()  # subtitles fetched for another episode are dropped with it
     return run['id']
 
 
@@ -1322,7 +1567,9 @@ TOOLS = [
     ('framewise_apply', tool_apply, 'Apply actions on one surface of one cut. characters: name{box,character} confirm{box} remove{box} add{xyxy,character?} '
      'resize{box,xyxy} no_characters{value}. targets: reviewed{frame} name_colour{colour,character} ignore_colour{colour} remove_box{frame,colour} '
      'recolour{frame,colour,to} move_box{frame,colour,xyxy} add_box{frame,xyxy,colour?} promote|reject|split{candidate,colour?} merge{colour,into}. '
-     'voices: speaker{lines:[L1..],character} leave{lines}. review: {question,option}. Every action takes "why". Refusals come back with a reason.',
+     'voices: speaker{lines:[L1..],character} leave{lines} retime{line,from,to} split{line,at:[s..],texts:[..],speakers?:[..],rewritten?} '
+     'merge{lines,text?,character?} rewrite{line,text} (times in clip seconds; retime/split/merge/rewrite need framewise_hear on the cut '
+     'first; lines marked set_by_person are refused). review: {question,option}. Every action takes "why". Refusals come back with a reason.',
      {**CUT, 'surface': SURFACE, 'actions': {'type': 'array', 'items': {'type': 'object'}}, 'dry_run': {'type': 'boolean'}}, ['cut', 'surface', 'actions']),
     ('framewise_queue', tool_queue_checked, 'Block mode only (use framewise_run otherwise). Queue app work for the block: prepare_cuts (boxes, recognition, Target frames, cast rules), evaluate (visual, beats, consistency), '
      'summaries (Cut summaries), detect_again (Target frames of cut/cuts again after a first-frame edit), or one of boxes, characters, recognize, '
@@ -1337,6 +1584,40 @@ TOOLS = [
     ('framewise_finish_block', tool_finish_block, 'Block mode: close the block run with a summary; returns what is left and one link per cut still needing work.',
      {'summary': {'type': 'string'}}, ['summary']),
     ('framewise_comfy_health', tool_comfy_health, 'Is ComfyUI up, and how much VRAM is free on the RTX.', {}),
+    ('framewise_transcript', tool_transcript, 'The episode\'s automatic transcript lines worth hearing again, per cut, with handles as in the cut\'s '
+     'voices packet: not_in_spoken_language (English or romaji in a Japanese episode), long (often several sentences or speakers), fragment, '
+     'crosses_cut. The person\'s lines are only counted: never touch them. Use it for "fix the transcript of episode N".',
+     {'cuts': CUTS}),
+    ('framewise_hear', tool_hear, 'Your ears (Whisper large-v3-turbo on the RTX, voices separated from music first): re-hears every transcript '
+     'line of the cut on its own, in the spoken language, and returns per line what was heard, its phrases with times, how alike the words '
+     'are, hints (rewrite, split candidate with times, retime candidate with the voice edges) and speech no line covers. Required before '
+     'retime, split, merge or rewrite on that cut. At most 60 s per call (start/end in clip seconds).',
+     {**CUT, 'start': {'type': 'number'}, 'end': {'type': 'number'},
+      'language': {'type': 'string', 'description': 'default the episode\'s spoken language (Japanese, English, …)'}}, ['cut']),
+    ('framewise_voice_refs', tool_voice_refs, 'The characters\' voice samples (the references the next transcription matches every line '
+     'against): per sample its ranges, who made it (person or reviewer), how alike it is to the character\'s other samples and to the nearest '
+     'other character (a warning when it may make the transcription swap two voices); per character how many of this episode\'s lines the '
+     'voice match settled and how many it gave wrongly (a later decision changed them), and candidate_lines for a new sample.',
+     {'character': {'type': 'string', 'description': 'only this character'}}),
+    ('framewise_hear_reference', tool_hear_reference, 'Hear one voice sample (Whisper on its separated voices): the words in it, to check it is '
+     'speech of the right line and not music or noise.', {'sample': {'type': 'string'}, 'language': {'type': 'string'}}, ['sample']),
+    ('framewise_voice_refs_apply', tool_voice_refs_apply, 'Keep voice samples useful: add{character, lines:[line ids of their own clean lines] or '
+     'ranges:[[from,to] episode seconds], why} queues a sample (2-60 s of one clear voice; the audio worker embeds it and fails on none or two '
+     'voices); remove{sample, why} removes one that holds another voice or sounds like another character (a sample the PERSON made needs '
+     'person_agreed with their words; the last sample of a character needs last_one). Undoable. dry_run checks only.',
+     {'actions': {'type': 'array', 'items': {'type': 'object'}}, 'dry_run': {'type': 'boolean'}}, ['actions']),
+    ('framewise_subtitles_search', tool_subtitles_search, 'Search the internet for the episode\'s original subtitles (a web search and '
+     'kitsunekko\'s Japanese subtitle folders). Query with the series title in romaji or English, the episode number and the language.',
+     {'query': {'type': 'string'}}, ['query']),
+    ('framewise_subtitles_fetch', tool_subtitles_fetch, 'Read a URL (from the search, or one the person gives): a page returns its links to '
+     'subtitle files; a .srt/.ass/.vtt file or a .zip of them is parsed into references (ref ids). Held in memory only, never written to disk.',
+     {'url': {'type': 'string'}}, ['url']),
+    ('framewise_subtitles_for_cut', tool_subtitles_for_cut, 'The fetched subtitles over one cut, aligned with the transcript automatically '
+     '(alignment says how much matched: a low share means the wrong file), per line beside the app\'s text. offset (seconds to add to the '
+     'file\'s times) overrides the alignment.',
+     {**CUT, 'ref': {'type': 'string'}, 'offset': {'type': 'number'}}, ['cut']),
+    ('framewise_subtitles_forget', tool_subtitles_forget, 'Drop fetched subtitles from memory (all without ref). Call it when the transcript work '
+     'with them is done.', {'ref': {'type': 'string'}}),
 ]
 def tool_list():
     tools = []
@@ -1353,6 +1634,7 @@ def tool_list():
     return tools
 
 
+UNLOGGED = ('framewise_subtitles_fetch', 'framewise_subtitles_for_cut', 'framewise_subtitles_search')
 LOG_DIR = os.environ.get('FW_REVIEW_LOG_DIR') or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'runs')
 LOG_PATH = os.path.join(LOG_DIR, f"calls-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.jsonl")
 
@@ -1361,6 +1643,8 @@ def log_call(name, args, started, ok, value):
     """One line per tool call (what the agent asked, how long, the answer cut short) to follow and audit a run."""
     try:
         os.makedirs(LOG_DIR, exist_ok=True)
+        if name in UNLOGGED and ok:  # downloaded subtitle text stays out of files (it lives only in memory)
+            value = {'not_logged': 'subtitle text', 'keys': sorted(value) if isinstance(value, dict) else None}
         text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
         with open(LOG_PATH, 'a', encoding='utf-8') as handle:
             handle.write(json.dumps({'at': time.strftime('%H:%M:%S'), 'tool': name, 'args': args, 'seconds': round(time.time() - started, 1),
@@ -1412,8 +1696,10 @@ def main():
                                      'serverInfo': {'name': 'framewise-review', 'version': '1.0.0'},
                                      'instructions': ('Framewise review agent tools. When the person names an episode, call framewise_focus first; '
                                                       'then framewise_cuts / framewise_pending to check, framewise_run to queue a step on chosen '
-                                                      'cuts, framewise_cut + framewise_apply for one cut\'s boxes, Target frames, speakers and '
-                                                      'answers. Block mode (framewise_start_block) only when asked to make a block ready.')})
+                                                      'cuts, framewise_cut + framewise_apply for one cut\'s boxes, Target frames, speakers, '
+                                                      'transcript lines (framewise_transcript, framewise_hear first) and answers; '
+                                                      'framewise_voice_refs for voice samples; framewise_subtitles_* for original subtitles. '
+                                                      'Block mode (framewise_start_block) only when asked to make a block ready.')})
             elif method == 'tools/list':
                 respond(message_id, {'tools': tool_list()})
             elif method == 'tools/call':
