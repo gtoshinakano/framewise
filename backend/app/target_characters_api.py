@@ -125,12 +125,21 @@ def queue_episode(episode_id: str, from_cut: int | None = None, to_cut: int | No
 
 # --- editing ---------------------------------------------------------------------------------------------------
 
-def _editable_run(conn, run_id):
+def _editable_run(conn, run_id, changed=True):
+    """The run to edit. ``changed`` says the edit changes who is where on the target frames (a name, a person kept or
+    ignored, a box added, removed or given to another person): the keyframe analysis and what is built on it are stale. A
+    moved box, a reviewed frame, a rejected candidate or a name confirmed as it was change nobody: nothing is stale
+    (2026-12-19, user)."""
     run = conn.execute('SELECT * FROM target_detection_runs WHERE id=?', (run_id,)).fetchone()
     if not run:
         raise HTTPException(404, 'Detection run not found')
-    structured_results.invalidate_detections(conn, run['cut_id'], target=True, reason='Target frame edits changed')
+    if changed:
+        _people_changed(conn, run)
     return run
+
+
+def _people_changed(conn, run):
+    structured_results.invalidate_detections(conn, run['cut_id'], target=True, reason='Target frame edits changed')
 
 
 @router.put('/api/cuts/{cut_id}/target-cast')
@@ -189,8 +198,9 @@ def label_slot(run_id: str, slot: int, body: TargetSlotLabel):
 
 def label_slot_in(conn, run_id: str, slot: int, body: TargetSlotLabel):
     """``label_slot`` in the caller's write transaction (the review agent logs its edit in the same one)."""
-    run = _editable_run(conn, run_id)
-    if not conn.execute('SELECT 1 FROM target_slots WHERE run_id=? AND slot=?', (run_id, slot)).fetchone():
+    run = _editable_run(conn, run_id, changed=False)
+    current = conn.execute('SELECT character_context_id FROM target_slots WHERE run_id=? AND slot=?', (run_id, slot)).fetchone()
+    if not current:
         raise HTTPException(404, 'Slot not found')
     character_id = body.character_context_id
     if character_id and not conn.execute('''SELECT 1 FROM context_items ci JOIN cuts c ON c.id=? JOIN episodes e ON e.id=c.episode_id
@@ -198,6 +208,8 @@ def label_slot_in(conn, run_id: str, slot: int, body: TargetSlotLabel):
         raise HTTPException(400, 'Character not found in this project')
     conn.execute("UPDATE target_slots SET character_context_id=?,label_source='manual' WHERE run_id=? AND slot=?",
                  (character_id, run_id, slot))
+    if current['character_context_id'] != character_id:  # confirming the name it had changes nobody
+        _people_changed(conn, run)
     from . import character_decisions
     episode = conn.execute('SELECT episode_id FROM cuts WHERE id=?', (run['cut_id'],)).fetchone()
     if episode:
@@ -214,11 +226,12 @@ def ignore_slot(run_id: str, slot: int, body: SlotIgnored):
 
 def ignore_slot_in(conn, run_id: str, slot: int, body: SlotIgnored):
     """``ignore_slot`` in the caller's write transaction (the review agent logs its edit in the same one)."""
-    run = _editable_run(conn, run_id)
+    run = _editable_run(conn, run_id, changed=False)
     source = _slots(conn, run_id).get(slot)
     if not source:
         raise HTTPException(404, 'Slot not found')
     if bool(source['ignored']) != body.ignored:
+        _people_changed(conn, run)
         boxes = [target_reviews.box_row(row) for row in conn.execute('SELECT * FROM target_detections WHERE run_id=? AND slot=?', (run_id, slot))]
         conn.execute('UPDATE target_slots SET ignored=? WHERE run_id=? AND slot=?', (body.ignored, run_id, slot))
         target_reviews.record(conn, run, 'ignore' if body.ignored else 'restore', boxes if body.ignored else (),
@@ -359,7 +372,7 @@ def move_box(detection_id: str, body: TargetBoxUpdate):
 def move_box_in(conn, detection_id: str, body: TargetBoxUpdate):
     """``move_box`` in the caller's write transaction (the review agent logs its edit in the same one)."""
     row = _box_row(conn, detection_id)
-    run = _editable_run(conn, row['run_id'])
+    run = _editable_run(conn, row['run_id'], changed=False)  # a moved or resized box is still the same person
     _check_box(_frame(run, row['frame_ordinal']), body.box)
     conn.execute("UPDATE target_detections SET box_json=?,source='manual' WHERE id=?", (json.dumps(list(body.box)), detection_id))
     target_reviews.record(conn, run, 'move', [target_reviews.box_row(row)], [target_reviews.box_row(_box_row(conn, detection_id))])
@@ -421,7 +434,7 @@ def review_frame(run_id: str, ordinal: int, body: FrameReview):
 
 def review_frame_in(conn, run_id: str, ordinal: int, body: FrameReview):
     """``review_frame`` in the caller's write transaction (the review agent logs its edit in the same one)."""
-    run = _editable_run(conn, run_id)
+    run = _editable_run(conn, run_id, changed=False)  # approving a frame (or taking it back) changes nobody
     _frame(run, ordinal)
     target_reviews.update_frames(conn, run, {ordinal}, reviewed=body.reviewed)
     if not body.reviewed:
@@ -479,7 +492,7 @@ def decide_candidate(run_id: str, candidate_id: str, body: CandidateDecision):
 
 def decide_candidate_in(conn, run_id: str, candidate_id: str, body: CandidateDecision):
     """``decide_candidate`` in the caller's write transaction (the review agent logs its edit in the same one)."""
-    run = _editable_run(conn, run_id)
+    run = _editable_run(conn, run_id, changed=body.action != 'reject')  # a rejected candidate adds nobody
     candidates = json.loads(run['candidates_json'])
     candidate = next((item for item in candidates if item['id'] == candidate_id), None)
     if not candidate:

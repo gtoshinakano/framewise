@@ -147,10 +147,10 @@ class ReferenceTimingTest(unittest.TestCase):
     def test_the_live_failure_now_lands_the_staging_exactly_on_its_second(self):
         self.assertEqual(sequence_prompt.reference_landing(0.209, 2.044), 'edge')
         # Attempt 1 and 3 of the failed job, with the sentences the model now gets back.
-        first = self.errors([0.1, 0.2, 0.42, 2.04])
+        # A hand edit still gets the sentences; a model's answer is folded by the app instead (FoldTest below).
+        first = self.errors([0.1, 0.2, 0.42, 2.04], generated=False)
         self.assertIn('beat 1 ends at 0.1 s, but the shot starts at 0 s and a beat lasts more than 0.2 s: end beat 1 after 0.2 s, or fold this moment into a neighbouring beat', first)
-        self.assertNotIn('beat 2', first)  # 0.2 is the reference's second, rounded: the app puts it on 0.209
-        third = self.errors([0.2, 0.4, 0.5, 2.04])
+        third = self.errors([0.209, 0.4, 0.5, 2.04], generated=False)
         self.assertIn('beat 2 ends at 0.4 s, but the previous beat ends at 0.209 s on the reference frame and a beat lasts more than 0.2 s: end beat 2 after 0.409 s', third)
         self.assertNotIn('beat 1', third)
         self.assertNotIn('beat 3', third)
@@ -162,7 +162,12 @@ class ReferenceTimingTest(unittest.TestCase):
         self.assertIn('The staging at 00:00.209 matches <Picture 3>', rows['00:00.000-00:00.209'])  # the beat that arrives there
         self.assertNotIn('<Picture 3>', rows['00:00.209-00:00.420'] + rows['00:00.420-00:02.044'] + rows['00:02.044-00:05.000'])
         self.assertIn('At 00:00.420, <Subject 1> (S1) says', rows['00:00.420-00:02.044'])  # speech keeps its own second
-        self.assertIn('3 beats are too many for 2.044 s; write at most 2', self.errors([0.21, 0.42, 2.04], reference=None))
+        self.assertIn('3 beats are too many for 2.044 s; write at most 2', self.errors([0.21, 0.42, 2.04], reference=None, generated=False))
+        # The model's own answers of that job now pass: the app folds the beats that were too short.
+        for ends in ([0.1, 0.2, 0.42, 2.04], [0.2, 0.4, 0.5, 2.04]):
+            folded = self.validate(ends)
+            self.assertEqual(folded['beats'][0]['end'], 0.209)
+            self.assertTrue(folded['app_repairs'])
 
     def test_only_a_rounded_end_is_moved_and_a_missing_edge_sends_the_director_back(self):
         self.assertEqual([beat['end'] for beat in self.validate([0.25, 2.04])['beats']], [0.209, 2.044])  # 41 ms: about one frame
@@ -178,7 +183,7 @@ class ReferenceTimingTest(unittest.TestCase):
         self.assertEqual(sequence_prompt.reference_landing(0.15, 2.044), 'opening')
         rows = self.rows(self.validate([0.42, 2.04], reference=opening))  # no edge demanded, no extra beat
         self.assertIn('The staging at 00:00.150 matches <Picture 3>', rows['00:00.000-00:00.420'])
-        self.assertIn('3 beats are too many for 2.044 s; write at most 2', self.errors([0.42, 1.0, 2.04], reference=opening))
+        self.assertIn('3 beats are too many for 2.044 s; write at most 2', self.errors([0.42, 1.0, 2.04], reference=opening, generated=False))
         end = {**LIVE, 'at': 1.95}
         self.assertEqual(sequence_prompt.reference_landing(1.95, 2.044), 'end')
         rows = self.rows(self.validate([0.42, 2.04], reference=end))

@@ -5,7 +5,7 @@ A run is one ``batch_runs`` row for one stage, started by the person from the Ru
 * **prepare**, once per episode: media, hard cuts, the missed-cut check, transcription and speakers, the burned-in subtitles
   (optional, off unless asked for), line splits, voices, first-frame boxes and recognition, target frames, the cast
   resolver. Only this run's voice resolver may open questions, so an unknown voice is asked once.
-* **prepare_cuts**: boxes, target frames and the cast resolver for the cuts whose boundaries or first-frame boxes changed
+* **prepare_cuts**: boxes, target frames and the cast resolver for the cuts whose boundaries changed (a first-frame box edit never makes Target frames stale, D38)
   after Prepare (``stage_targets`` ``prepare_cuts``).
 * **evaluate**, after Prepare: visual analysis, performance beats and the consistency review, each on its target cuts
   (``stage_targets`` ``evaluate``: missing or stale, inputs settled, no open inbox item). Cuts that wait for the person are

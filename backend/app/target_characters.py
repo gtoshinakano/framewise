@@ -34,7 +34,6 @@ WORKFLOW = 'target_frames_v1'
 FRAME_WIDTH = 1280
 MAX_BOXES = target_tracking.MAX_SLOTS  # one box per colour: no smaller per-frame cap
 REVIEW_VERSION = 1
-OPENING_IOU = .7  # a first-frame box that moved less than this (and kept its character) leaves the Target frames current
 
 
 def is_target_job(payload):
@@ -77,60 +76,16 @@ def frame_capacity(slots=(), locked=False):
 
 def opening_signature(boxes):
     """What a run took from the first frame: each first-frame box with its place and name. Detection mirrors them into the
-    opening frame and starts its colours from them, so a run built from other boxes must be detected again."""
+    opening frame and starts its colours from them. Kept in the run's record only: a later first-frame edit never makes
+    the run stale (2026-12-19, user); detecting the cut again on request follows the new boxes."""
     rows = sorted([str(box['id']), str(box['box_json']), box['character_context_id'] or ''] for box in boxes)
     return hashlib.sha256(json.dumps(rows).encode()).hexdigest()[:16]
 
 
-def current_opening(cut_id, conn=None):
-    """The first-frame boxes of the cut's latest detection run (``anime_bulk.cut_evidence``'s choice)."""
-    run = db.one("""SELECT id,frames_json FROM character_detection_runs WHERE cut_id=? ORDER BY rowid DESC LIMIT 1""", (cut_id,), conn=conn)
-    if not run or not any(frame.get('position') == 'first' for frame in json.loads(run['frames_json'] or '[]')):
-        return []
-    return db.all_rows("""SELECT id,box_json,character_context_id FROM character_detections WHERE run_id=? AND position='first'
-        ORDER BY rowid""", (run['id'],), conn=conn)
-
-
 def opening_layout(boxes):
-    """The first-frame boxes as places and characters, without their ids: a re-detection that finds the same people in
-    the same places has the same layout."""
+    """The first-frame boxes as places and characters, without their ids (the run's record, like ``opening_signature``)."""
     return sorted([[round(float(value), 1) for value in json.loads(box['box_json'])[:4]], box['character_context_id'] or '']
                   for box in boxes)
-
-
-def same_layout(old, new):
-    """Whether two opening layouts hold the same people: as many boxes, each paired with one of the same character
-    that overlaps it by at least ``OPENING_IOU``."""
-    if len(old) != len(new):
-        return False
-    free = [list(item) for item in new]
-    for box, character in old:
-        match = next((item for item in free if item[1] == character and target_tracking.iou(box, item[0]) >= OPENING_IOU), None)
-        if match is None:
-            return False
-        free.remove(match)
-    return True
-
-
-def opening_changed(run, cut_id, conn=None):
-    """Whether the first-frame boxes really changed since ``run`` was detected: a box added, removed, moved or given
-    another character. New ids for the same boxes (the cut's first frame detected again) are no change."""
-    try:
-        provenance = json.loads(run['input_json'] or '{}')
-    except (TypeError, ValueError):
-        return False
-    if not isinstance(provenance, dict) or 'opening_boxes' not in provenance:
-        return False
-    boxes = current_opening(cut_id, conn)
-    if 'opening_layout' in provenance:
-        return not same_layout(provenance['opening_layout'], opening_layout(boxes))
-    if sorted(provenance['opening_boxes']) == sorted(box['id'] for box in boxes):
-        return bool(provenance.get('opening')) and provenance['opening'] != opening_signature(boxes)
-    # Older runs stored only the ids: compare with those boxes as they are stored now.
-    ids = provenance['opening_boxes']
-    old = db.all_rows(f"SELECT id,box_json,character_context_id FROM character_detections WHERE id IN ({','.join('?' for _ in ids)})",
-                      tuple(ids), conn=conn) if ids else []
-    return len(old) != len(ids) or not same_layout(opening_layout(old), opening_layout(boxes))
 
 
 def state(cut_id, conn=None):
@@ -156,8 +111,8 @@ def state(cut_id, conn=None):
         stale_reason = 'Cut timing or target frame selection changed' if stale else None
         if not stale and uncovered(run['frames_json'], selection):
             stale, stale_reason = True, 'Frames were added; detect again'
-        if not stale and opening_changed(run, cut_id, conn):
-            stale, stale_reason = True, 'First-frame boxes changed; detect again'
+        # A first-frame box edit never makes the run stale (2026-12-19, user): the target frames keep their own people, and a
+        # stale run would take the keyframe analysis down with it. Detecting again on request still follows the new opening.
         if not stale and bool(run['cast_locked']) != locked:
             stale_reason = 'Opening cast setting changed'
         result['run'] = {
@@ -444,8 +399,7 @@ def gather(conn, job, payload):
     existing = run_for(cut_id, key, conn) if key else None
     slots, boxes, removed, rejected = [], [], {}, {}
     if existing:
-        existing = {**{key: existing[key] for key in ('id', 'frames_json', 'cut_start', 'cut_end', 'cast_locked', 'review_version')},
-                    'opening_changed': opening_changed(existing, cut_id, conn)}
+        existing = {key: existing[key] for key in ('id', 'frames_json', 'cut_start', 'cut_end', 'cast_locked', 'review_version')}
         slots = db.all_rows('SELECT * FROM target_slots WHERE run_id=? ORDER BY slot', (existing['id'],), conn=conn)
         boxes = db.all_rows('SELECT * FROM target_detections WHERE run_id=? ORDER BY rowid', (existing['id'],), conn=conn)
         removed, rejected = target_reviews.decisions(conn, existing['id'])
@@ -497,7 +451,7 @@ def process(job_id, owner, runtime):
             raise RuntimeError('No target frames could be evaluated for this cut')
         existing = data['existing']
         if payload.get('only_missing') and existing and existing['review_version'] == REVIEW_VERSION and bool(existing['cast_locked']) == data['locked'] \
-                and not uncovered(existing['frames_json'], result) and not existing.get('opening_changed'):
+                and not uncovered(existing['frames_json'], result):  # first-frame edits leave a run current (2026-12-19)
             with inputs.publish(invalidate=False) as conn:
                 anime_bulk.finish(conn, job, 'Skipped · Target detections are current')
             return

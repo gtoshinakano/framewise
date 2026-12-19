@@ -315,6 +315,17 @@ def recent_jobs(conn, sequence_id, limit=60):
     return [dict(row) for row in rows]
 
 
+def shot_failures(conn, sequence_id):
+    """The newest failed job of each shot: ``{shot_key: {job_id, error, finished_at}}`` (cancelled jobs are not failures)."""
+    rows = conn.execute("""SELECT id,error,finished_at,json_extract(payload_json,'$.shot_key') AS shot_key FROM jobs
+        WHERE pipeline='sequence' AND status='failed' AND json_extract(payload_json,'$.sequence_id')=? AND json_extract(payload_json,'$.step')='shot'
+        ORDER BY rowid DESC""", (sequence_id,))
+    failures = {}
+    for row in rows:
+        failures.setdefault(row['shot_key'], {'job_id': row['id'], 'error': row['error'] or '', 'finished_at': row['finished_at']})
+    return failures
+
+
 def insert_job(conn, sequence, payload):
     from . import worker
     return worker.insert_job(conn, sequence['episode_id'], 'sequence', {'sequence_id': sequence['id'], **payload})

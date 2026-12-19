@@ -206,8 +206,28 @@ def visual_fingerprint(conn, job):
     # The visual prompts use only the cut and the marked people. They are also told the subtitle strip, but a subtitle
     # run is audio-side work and never restarts or stales a picture result. Fresh neighboring results and transcript
     # content stay available to text jobs.
+    # Only who is on the frames restarts a running picture job (2026-12-19, user): a name confirmed as it was, a moved or
+    # resized box, a reviewed target frame or a character's edited notes would throw a finished GPU result away for nothing.
     cut = {key: context['cut'].get(key) for key in ('id', 'start_time', 'end_time', 'analysis_enabled', 'no_characters')}
-    return fingerprint({'cut': cut, 'detections': context.get('character_detections'),
-                        'context_items': context['context_items'], 'references': item['character_references'],
+    return fingerprint({'cut': cut, 'detections': _first_frame_people(context.get('character_detections')),
+                        'context_items': [[entry.get('id'), entry.get('kind'), entry.get('title')] for entry in context['context_items']],
+                        'references': item['character_references'],
                         'base_ids': {stage: item['base_result_ids'].get(stage) for stage in item['stages']},
-                        'selection': item['selection_key'], 'target_run': item['target_run']})
+                        'selection': item['selection_key'], 'target_run': _target_people(item['target_run'])})
+
+
+def _first_frame_people(detections):
+    """The first-frame boxes as who is in them, per frame: no places, sources or match details."""
+    if not detections:
+        return None
+    return {'run_id': detections.get('run_id'),
+            'people': sorted([box.get('position') or '', box.get('character_context_id') or ''] for box in detections.get('detections') or [])}
+
+
+def _target_people(run):
+    """The Target frames run as who is on which frame: its people (slots) and the frames each appears on."""
+    if not run:
+        return None
+    slots = sorted([slot['slot'], slot.get('character_context_id') or '', bool(slot.get('ignored'))] for slot in run.get('slots') or [])
+    return {'id': run['id'], 'slots': slots,
+            'on_frames': sorted({(box['frame_ordinal'], box['slot']) for box in run.get('detections') or []})}

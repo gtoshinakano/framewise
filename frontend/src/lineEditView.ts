@@ -41,6 +41,49 @@ export function clampEdge(edge: 'start' | 'end', value: number, line: Span, boun
   return round(Math.min(bounds.end, Math.max(value, line.start + MIN_LINE)))
 }
 
+/** How much one press of "make the line bigger" (or smaller) moves each edge. */
+export const GROW_STEP = 0.1
+export const GROW_STEP_FAST = 0.25
+
+/** The span with each edge moved out by `by` seconds (in, when negative); never before 0 nor shorter than MIN_LINE. */
+export function widenSpan(span: Span, by: number): Span {
+  const start = round(Math.max(0, span.start - by)), end = round(span.end + by)
+  if (end - start >= MIN_LINE) return { start, end }
+  const middle = (span.start + span.end) / 2
+  return { start: round(Math.max(0, middle - MIN_LINE / 2)), end: round(Math.max(0, middle - MIN_LINE / 2) + MIN_LINE) }
+}
+
+/** The whole line dragged by `delta` seconds: its length kept, held inside `bounds`. */
+export function moveSpan(span: Span, delta: number, bounds: Span): Span {
+  const length = span.end - span.start
+  const lowest = bounds.start - span.start, highest = bounds.end - span.end
+  const shift = highest < lowest ? 0 : Math.max(lowest, Math.min(highest, delta))
+  const start = round(span.start + shift)
+  return { start, end: round(start + length) }
+}
+
+/**
+ * The text offset that matches an episode time inside a line (the inverse of `splitTime`): between the two words around it
+ * when the word times still spell the text, else the time's share of the text. Used to open a line for a split at the playhead.
+ */
+export function caretAt(line: Pick<TranscriptSegment, 'start_time' | 'end_time' | 'words_json' | 'text'>, time: number): number {
+  const text = line.text
+  const words = wordsOf(line)
+  const squash = (value: string) => value.replace(/\s+/g, '')
+  if (words && squash(words.map(word => String(word[2])).join('')) === squash(text)) {
+    let cursor = 0
+    for (const [, end, word] of words) {
+      const token = String(word).trim()
+      const at = token ? text.indexOf(token, cursor) : -1
+      if (at < 0) break
+      cursor = at + token.length
+      if (end >= time) return cursor
+    }
+  }
+  const share = line.end_time > line.start_time ? (time - line.start_time) / (line.end_time - line.start_time) : 0.5
+  return Math.round(Math.max(0, Math.min(1, share)) * text.length)
+}
+
 /** A new line at the playhead, one second long and always inside the cut. */
 export function newLineSpan(cut: Pick<Cut, 'start_time' | 'end_time'>, playhead: number): Span {
   const length = Math.min(NEW_LINE_SECONDS, cut.end_time - cut.start_time)

@@ -86,6 +86,8 @@ export type ShotResult = {
   id: string; content: ShotDirection; prompt: string | null; check: ShotCheck | null
   derived: { references?: ShotReference[]; dialogue?: ShotDialogue[]; voices?: ShotVoice[]; still_prompt?: string; audio_file?: string }
   origin: string; model_id: string | null; job_id: string | null; parent_id: string | null; created_at: string; instruction: string | null; completed_by_app: string | null
+  /** What the app fixed in the director's answer itself instead of asking again (folded beats, "cut" → "shot"). */
+  app_repairs?: string[] | null
   generation_seconds: number | null; model_variant: string | null; decode_tokens_per_second: number | null
   /** Whose words `instruction` are: the user's (remembered by every later rewrite) or a suggestion of the automatic review (used once). Absent on older versions. */
   instruction_source?: 'user' | 'review' | null
@@ -134,6 +136,15 @@ export type SequenceShot = {
   /** The speakers heard in the shot, named as its voices name them. */
   speakers: string[]
   result: ShotResult | null; stale: StaleReason[]; job: 'queued' | 'running' | null
+  /** Why the last attempt left no prompt (newer than the current result); null while queued, running or written since. */
+  failure?: ShotFailure | null
+}
+/** A shot job that failed: `check` the director's answers broke the app's rules (`problems`), the other kinds a missing prerequisite. */
+export type ShotFailure = {
+  job_id: string; kind: 'check' | 'dialogue' | 'context' | 'plan' | 'bible' | 'error'; hint: string; error: string; problems: string[]
+  finished_at: string | null
+  /** True when an older prompt of this shot is still there; the failed attempt was a rewrite. */
+  kept_previous: boolean
 }
 export type SequenceResult<T> = { id: string; content: T; origin: string; model_id: string | null; job_id: string | null; parent_id: string | null; created_at: string; completed_by_app: string | null; generation_seconds?: number | null; stale_reason?: string | null }
 export type Bible = {

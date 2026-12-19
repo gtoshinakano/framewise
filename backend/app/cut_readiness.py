@@ -4,15 +4,19 @@ Read-only and free of FastAPI, so the inference worker can ask it too (``keyfram
 cut when the job says ``beats: when_ready``). Evaluate (``batch_runs``) runs a step only for cuts whose inputs pass:
 
 - visual analysis (first frame, keyframes) needs settled first-frame boxes and settled target frames;
-- performance beats also need a current visual analysis;
+- performance beats need a current visual analysis;
 - the consistency review also needs beats built from the current keyframes.
+
+Box labels, target frames and their inbox questions hold only the visual analysis (and the target frames). Unconfirmed
+labels and target frames nobody approved never hold the beats or the consistency review (2026-12-19, user): they are
+right most of the time, and the person fixes a wrong one when they see it.
 
 A box label is settled when a person or an agent set it, or when the gallery match is strong (the label is the top
 candidate, its score at least ``STRONG_SCORE`` and ahead of the next character by ``STRONG_LEAD``). Speech holds a cut only
 through a visible question: an open voice question in the inbox (raised once, by Prepare's voice resolver: HARNESS.md D37).
 Line state alone never holds a cut, so a re-transcription or a later speaker attribution cannot hold or flag anything
-again. An open inbox item (for the person or for Claude) holds its cut from the step it is about onward (``INBOX_HOLDS``,
-HARNESS.md D32): a box, person or target-frame question visual analysis and after, a voice beats and after. Each failed check
+again. An open inbox item (for the person or for Claude) holds the steps of its cut it is about (``INBOX_HOLDS``,
+HARNESS.md D32): a box, person or target-frame question the visual analysis only, a voice beats and after. Each failed check
 gives a short reason that the Run Multiple dialog shows the person.
 
 ``speaker_open``/``open_speaker_sql`` say whether a line's speaker is undecided (no character unless the person left it so,
@@ -27,9 +31,9 @@ LEFT_UNKNOWN = 'left_unknown'
 DECIDED_SPEAKERS = ('manual', 'agent', LEFT_UNKNOWN)
 MAX_REASONS = 3
 STEPS = ('target_frames', 'visual', 'beats', 'consistency')
-# Escalation kind -> (the first step it holds, how the hand-off names it)
-INBOX_HOLDS = {'box_label': ('visual', 'box names'), 'new_person': ('visual', 'an unknown person'),
-               'target_frame': ('visual', 'target frames'), 'voice': ('beats', 'an unknown voice')}
+# Escalation kind -> (the steps it holds, how the hand-off names it)
+INBOX_HOLDS = {'box_label': (('visual',), 'box names'), 'new_person': (('visual',), 'an unknown person'),
+               'target_frame': (('visual',), 'target frames'), 'voice': (('beats', 'consistency'), 'an unknown voice')}
 
 
 def _loads(text, default):
@@ -191,8 +195,8 @@ def inbox(conn, episode_id, cuts):
 
 
 def _inbox_reasons(kinds, step):
-    return [f'inbox: {label}' for kind, (first, label) in sorted(INBOX_HOLDS.items())
-            if kind in (kinds or ()) and STEPS.index(first) <= STEPS.index(step)]
+    return [f'inbox: {label}' for kind, (steps, label) in sorted(INBOX_HOLDS.items())
+            if kind in (kinds or ()) and step in steps]
 
 
 def for_cut(conn, episode, cut, inbox_kinds=None):
@@ -210,8 +214,9 @@ def for_cut(conn, episode, cut, inbox_kinds=None):
     beats = _beats(conn, cut, keyframes, video)
     held_target = _inbox_reasons(inbox_kinds, 'target_frames') + boxes
     held_visual = _inbox_reasons(inbox_kinds, 'visual') + boxes + targets
-    held_beats = _inbox_reasons(inbox_kinds, 'beats') + boxes + targets + visual
-    held_consistency = _inbox_reasons(inbox_kinds, 'consistency') + boxes + targets + visual + beats
+    # Unconfirmed box labels and target frames nobody approved hold the picture analysis only (see the module doc).
+    held_beats = _inbox_reasons(inbox_kinds, 'beats') + visual
+    held_consistency = _inbox_reasons(inbox_kinds, 'consistency') + visual + beats
     return {'boxes': not boxes, 'target_frames': not targets, 'visual': not visual, 'beats_current': not beats,
             'inbox': sorted(inbox_kinds or ()), 'may_target_frames': not held_target,
             'may_visual': not held_visual, 'may_beats': not held_beats, 'may_consistency': not held_consistency,

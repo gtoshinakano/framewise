@@ -116,3 +116,24 @@ test('speaker confidence: only medium and low lines nobody confirmed get a chip,
   assert.equal(medium.blocking, false)
   assert.equal(medium.label, 'check')
 })
+
+import { caretAt, moveSpan, widenSpan } from '../src/lineEditView.ts'
+
+test('widening moves both edges, never before zero nor below the shortest line', () => {
+  assert.deepEqual(widenSpan({ start: 10, end: 12 }, 0.1), { start: 9.9, end: 12.1 })
+  assert.deepEqual(widenSpan({ start: 0.05, end: 1 }, 0.1), { start: 0, end: 1.1 })
+  assert.deepEqual(widenSpan({ start: 10, end: 10.2 }, -0.1), { start: 10.05, end: 10.15 })
+})
+
+test('moving keeps the length and stays inside the bounds', () => {
+  assert.deepEqual(moveSpan({ start: 10, end: 12 }, 1.5, { start: 5, end: 20 }), { start: 11.5, end: 13.5 })
+  assert.deepEqual(moveSpan({ start: 10, end: 12 }, 30, { start: 5, end: 20 }), { start: 18, end: 20 })
+  assert.deepEqual(moveSpan({ start: 10, end: 12 }, -30, { start: 5, end: 20 }), { start: 5, end: 7 })
+  assert.deepEqual(moveSpan({ start: 10, end: 30 }, 2, { start: 5, end: 20 }), { start: 10, end: 30 })
+})
+
+test('the caret for a time falls after the word that ends there, else at the time share', () => {
+  const words = JSON.stringify([[10, 11, 'hello'], [11, 12, 'there'], [12, 13, 'friend']])
+  assert.equal(caretAt({ start_time: 10, end_time: 13, text: 'hello there friend', words_json: words }, 11.5), 11)
+  assert.equal(caretAt({ start_time: 10, end_time: 14, text: 'abcd', words_json: null }, 12), 2)
+})

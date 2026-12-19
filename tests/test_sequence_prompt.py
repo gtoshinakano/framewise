@@ -275,6 +275,14 @@ class RenderTest(unittest.TestCase):
         validate('Mai and Sakuta share the midground, Mai screen-left and Sakuta screen-right.')
         with self.assertRaisesRegex(ValueError, 'gives no screen position'):
             validate('Mai Sakurajima stands in the foreground facing the camera.')
+        # 2026-12-18: "centered" is a screen position; the old check missed it and failed every single-person shot three times.
+        for placement in ('Mai Sakurajima is in the foreground, centered, lying on her back.', 'Mai Sakurajima lies in the foreground, centred on the pillow.',
+                          'Mai Sakurajima stands in the foreground in the middle of the frame.'):
+            validate(placement)
+        # The last resort after every attempt was rejected keeps a usable answer whose placement wording is the only problem.
+        content = answer()
+        content['still']['placement'] = 'Mai Sakurajima stands in the foreground facing the camera.'
+        direction.validate_shot(content, shot(), BIBLE, ROSTER, SCENARIO, DIALOGUE, generated=True, lenient=True)
         validate('The platform is empty.')  # nobody placed, nothing to require
         for rule in ('who is in the foreground, who is in the midground (only when three or more people stand at different depths) and who is in the background',
                      'CLOTHES IN THE STILL', 'the only source of a character\'s clothes', 'WHO IS IN THE STILL', 'GAZE IN THE STILL', pose_detail.GAZE_RULE):
@@ -411,3 +419,63 @@ class PlanTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class RepairTest(unittest.TestCase):
+    """A model's answer is repaired where the app can do it without guessing, so no attempt is spent on it (2026-12-18)."""
+
+    def validate(self, change, generated=True):
+        content = answer()
+        change(content)
+        return direction.validate_shot(content, shot(), BIBLE, ROSTER, SCENARIO, DIALOGUE, generated=generated)
+
+    def test_beats_closer_than_a_beat_are_folded_into_their_neighbours_keeping_every_action(self):
+        def close(content):
+            first, second = content['beats']
+            content['beats'] = [{'end': 0.1, 'action': 'Mai lifts her head.'}, {'end': 4.0, 'action': first['action']},
+                                {'end': 4.1, 'action': 'Sakuta blinks.'}, {'end': 8.0, 'action': second['action']}]
+        normal = self.validate(close)
+        self.assertEqual([beat['end'] for beat in normal['beats']], [4.0, 8.0])
+        self.assertTrue(normal['beats'][0]['action'].startswith('Mai lifts her head; then '))
+        self.assertTrue(normal['beats'][1]['action'].startswith('Sakuta blinks; then '))
+        self.assertEqual(len(normal['app_repairs']), 2)
+        with self.assertRaisesRegex(ValueError, 'a beat lasts more than'):
+            self.validate(close, generated=False)  # a hand edit is the user's own timing
+
+    def test_a_last_beat_too_close_to_the_one_before_takes_that_beat_in(self):
+        normal = self.validate(lambda c: c.update(beats=[{'end': 4.0, 'action': 'Mai waves.'}, {'end': 7.9, 'action': 'Mai smiles.'}, {'end': 8.0, 'action': 'Sakuta nods.'}]))
+        self.assertEqual([beat['end'] for beat in normal['beats']], [4.0, 8.0])
+        self.assertEqual(normal['beats'][1]['action'], 'Mai smiles; then Sakuta nods.')
+
+    def test_more_beats_than_the_shot_holds_fold_the_shortest(self):
+        ends = [0.5, 1.0, 1.6, 2.4, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+        normal = self.validate(lambda c: c.update(beats=[{'end': end, 'action': f'Mai moves {number}.'} for number, end in enumerate(ends, 1)]))
+        self.assertEqual(len(normal['beats']), sequence_prompt.beat_limit(8.0))
+        self.assertEqual(normal['beats'][-1]['end'], 8.0)
+        self.assertIn('Mai moves 1', normal['beats'][0]['action'])
+
+    def test_cut_in_a_continuity_note_becomes_shot(self):
+        normal = self.validate(lambda c: c.update(continuity={'from_previous': 'Cut from the platform.', 'to_next': 'Hold until the cut to Sakuta; the cuts match.'}))
+        self.assertEqual(normal['continuity'], {'from_previous': 'Shot from the platform.', 'to_next': 'Hold until the shot to Sakuta; the shots match.'})
+        with self.assertRaisesRegex(ValueError, 'contains the word "cut"'):
+            self.validate(lambda c: c.update(continuity={'from_previous': '', 'to_next': 'Hold until the cut.'}), generated=False)
+        with self.assertRaisesRegex(ValueError, 'summary contains the word "cut"'):
+            self.validate(lambda c: c.update(summary='A cut.'))  # only the continuity note is repaired
+
+    def test_a_clean_answer_carries_no_repairs(self):
+        self.assertNotIn('app_repairs', self.validate(lambda c: None))
+
+
+class FailureViewTest(unittest.TestCase):
+    def test_a_failed_attempt_newer_than_the_prompt_says_why_with_each_rule(self):
+        from app import sequence_view
+        failure = {'job_id': 'j', 'finished_at': '2026-12-18 18:16:21',
+                   'error': 'Local model returned an invalid analysis after 3 attempts: (1) continuity.to_next contains the word "cut" (2) still.placement gives no screen position'}
+        view = sequence_view.failure_view(failure, None, None)
+        self.assertEqual((view['kind'], view['kept_previous']), ('check', False))
+        self.assertEqual(view['problems'], ['continuity.to_next contains the word "cut"', 'still.placement gives no screen position'])
+        self.assertTrue(sequence_view.failure_view(failure, {'created_at': '2026-12-18 16:45:41'}, None)['kept_previous'])
+        self.assertIsNone(sequence_view.failure_view(failure, {'created_at': '2026-12-18 18:20:00'}, None))  # written since
+        self.assertIsNone(sequence_view.failure_view(failure, None, 'queued'))  # being written again
+        other = sequence_view.failure_view({**failure, 'error': 'Review the dialogue first: open the Dialogue tab'}, None, None)
+        self.assertEqual((other['kind'], other['problems']), ('dialogue', []))

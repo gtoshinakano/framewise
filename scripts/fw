@@ -681,7 +681,7 @@ EVALUATE_STEPS = ('visual', 'beats', 'consistency')
 STAGE_HELP = {
     'prepare': 'once per episode: media, hard cuts, missed-cut check, transcription and speakers, line splits, voices, boxes and '
                'recognition, target frames on every cut, the cast resolver (--subtitles L also reads the burned-in subtitles); then it stops',
-    'prepare-cuts': 'boxes, recognition and target frames for cuts whose boundaries or first-frame boxes changed after Prepare',
+    'prepare-cuts': 'boxes, recognition and target frames for cuts whose boundaries changed after Prepare',
     'evaluate': 'visual analysis, performance beats and the consistency review, each only for its target cuts; cuts waiting for you are skipped and listed',
     'results': '"Your answers" and Cut summaries for their target cuts, when the Autopilot profile turns them on',
 }
@@ -1031,7 +1031,7 @@ def cmd_autopilot(api, args):
     """Replaced by the stages (HARNESS.md D31, D37)."""
     print('fw autopilot was replaced by the stages you start yourself (docs/autopilot/HARNESS.md D31, D37; Run Multiple in the editor):\n'
           '  fw prepare EP                once: cuts, audio, boxes, recognition, target frames, then stop (--subtitles L reads them too)\n'
-          '  fw prepare-cuts EP           cuts whose boundaries or first-frame boxes changed\n'
+          '  fw prepare-cuts EP           cuts whose boundaries changed\n'
           '  fw evaluate EP               visual analysis, beats, consistency for the target cuts\n'
           '  fw results EP                answers and Cut summaries (when the profile turns them on)\n'
           '  fw targets EP                what each of them would run on now (add --dry-run to any of them)', file=sys.stderr)

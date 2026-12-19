@@ -15,7 +15,7 @@ carries the steps out one after another (`backend/app/batch_runs.py`, the editor
 scripts/fw prepare EP --dry-run                  # what it would do: each step done / will run / off, with its cuts
 scripts/fw prepare EP                            # run it
 scripts/fw prepare EP --subtitles Japanese       # also read the burned-in subtitles (optional; nothing waits for them)
-scripts/fw prepare-cuts EP --dry-run             # later: cuts whose boundaries or first-frame boxes changed
+scripts/fw prepare-cuts EP --dry-run             # later: cuts whose boundaries changed
 scripts/fw prepare-cuts EP                       # boxes + recognition, target frames, then the cast resolver, for those cuts only
 ```
 

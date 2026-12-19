@@ -145,6 +145,23 @@ class JobTest(unittest.TestCase):
             row = conn.execute('SELECT character_context_id,label_source FROM character_detections WHERE id=?', (detection_id,)).fetchone()
         return tuple(row) if row else None
 
+    def test_confirming_or_resizing_a_first_frame_box_stales_nothing_and_renaming_stales_only_the_texts(self):
+        """2026-12-19 (user): the keyframes and beats never go stale for a first-frame box; a confirm or a resize changes nothing."""
+        with db.connect() as conn:
+            for kind, title in (('keyframe_analysis', 'Keyframe analysis'), ('performance_beats', 'Performance beats'),
+                                ('consistency_summary', 'Consistency summary')):
+                conn.execute("""INSERT INTO analysis_results(id,cut_id,kind,title,content,origin,settings_json)
+                    VALUES (?,'c3','cut_description',?,'{}','model',?)""", (f'c3-{kind}', title, json.dumps({'structured_type': kind})))
+            conn.execute("INSERT INTO analysis_results(id,cut_id,kind,title,content,origin) VALUES ('c3-summary','c3','text','Cut summary','x','model')")
+
+        def stale():
+            return {row['id'] for row in db.all_rows("SELECT id FROM analysis_results WHERE cut_id='c3' AND stale_reason IS NOT NULL")}
+        self.assertEqual(self.client.put('/api/character-detections/d-auto', json={'character_context_id': MAI}).status_code, 200)
+        self.assertEqual(self.client.put('/api/character-detections/d-auto/box', json={'box': [610, 110, 890, 590]}).status_code, 200)
+        self.assertEqual(stale(), set())
+        self.assertEqual(self.client.put('/api/character-detections/d-auto', json={'character_context_id': RIO}).status_code, 200)
+        self.assertEqual(stale(), {'c3-consistency_summary', 'c3-summary'})
+
     def test_names_removes_groups_and_asks_then_undo(self):
         result = self.run_job()
         self.assertEqual(self.label('d-name'), (SAKUTA, 'agent'))

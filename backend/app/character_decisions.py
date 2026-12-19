@@ -948,8 +948,8 @@ def create_character(conn, detection_id, request, *, character_id=None, describe
     conn.execute("INSERT INTO context_items (id,project_id,episode_id,kind,title,content,is_main) VALUES (?,?,?,'character',?,?,?)",
                  (character_id, row['project_id'], row['episode_id'] if request['episode_only'] else None, title, request['content'], int(request['is_main'])))
     conn.execute("UPDATE character_detections SET character_context_id=?,label_source='manual',match_reason=NULL,match_model_id=NULL,match_model_revision=NULL,gallery_status=NULL,gallery_note=NULL WHERE id=?", (character_id, detection_id))
+    # A character that did not exist is in no other cut's results: only this cut's box changed (2026-12-19).
     structured_results.opening_box_edited(conn, row['run_id'], row['position'])
-    structured_results.invalidate_context(conn, row['project_id'], row['episode_id'] if request['episode_only'] else None)
     if not describe:
         return {'character': dict(conn.execute('SELECT * FROM context_items WHERE id=?', (character_id,)).fetchone()), 'job_id': None}
     from . import visual_models

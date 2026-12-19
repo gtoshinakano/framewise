@@ -81,13 +81,20 @@ def invalidate_text(conn, cut_id, evidence):
     invalidate_sequence_reviews(conn, [cut_id], reason)
 
 
-def invalidate_detections(conn, cut_id, *, target=False, reason=None):
+def invalidate_detections(conn, cut_id, *, target=False, reason=None, pictures=None):
     """Existing analyses of changed people remain available with a stale reason.
 
     The first-frame description is never one of them: only a change of the cut's boundaries makes it stale
-    (``invalidate_cut_timing``), not a box, a name or a re-detection."""
+    (``invalidate_cut_timing``), not a box, a name or a re-detection.
+
+    First-frame boxes (``target`` False) reach the text steps only through the consistency review and the Cut summary,
+    which read them directly: a change of them never makes the keyframe analysis or the beats stale (2026-12-19, user),
+    since the keyframes have their own people (the target frames) and are right most of the time. A change of the target
+    frames makes the keyframe analysis and everything after it stale. ``pictures`` True does that for any change (the
+    cut's character setting)."""
     reason = reason or ('Target frame detections changed' if target else 'First-frame detections changed')
-    types = ('keyframe_analysis', 'performance_beats', 'consistency_summary')
+    pictures = target if pictures is None else pictures
+    types = ('keyframe_analysis', 'performance_beats', 'consistency_summary') if pictures else ('consistency_summary',)
     marks = ','.join('?' for _ in types)
     conn.execute(f"""UPDATE analysis_results SET stale_reason=? WHERE cut_id=? AND superseded_by IS NULL
         AND (json_extract(settings_json,'$.structured_type') IN ({marks}) OR title='Cut summary')""", (reason, cut_id, *types))
@@ -95,8 +102,11 @@ def invalidate_detections(conn, cut_id, *, target=False, reason=None):
     invalidate_sequence_reviews(conn, [cut_id], reason)
 
 
-def opening_box_edited(conn, run_id, position):
-    if position != 'first':
+def opening_box_edited(conn, run_id, position, *, changed=True):
+    """A person or an agent changed who is on the cut's first frame: a box added or removed, or a label changed.
+
+    ``changed`` False (a label confirmed as it was, a box moved or resized) makes nothing stale (2026-12-19, user)."""
+    if position != 'first' or not changed:
         return
     row = conn.execute("""SELECT c.id FROM character_detection_runs r JOIN cuts c ON c.id=r.cut_id
         WHERE r.id=? AND r.cut_start=c.start_time AND r.cut_end=c.end_time

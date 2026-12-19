@@ -169,8 +169,9 @@ def inputs(conn, job):
 
 
 def invalidate(conn, job):
-    from .structured_results import invalidate_context
-    invalidate_context(conn, job['project_id'], job['context_episode_id'], 'Character details changed')
+    """The appended description marks nothing stale (2026-12-19, user): it runs right after a character is made from a box,
+    and staling every cut of the project for it cost far more than it gave. The person's own edits of a character still do
+    (``character_registration``)."""
 
 
 def finish(conn, job_id, episode_id, stage):

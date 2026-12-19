@@ -1,11 +1,14 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react'
-import { clampEdge, percentIn, stamp, timeAt, type Span } from './lineEditView'
+import { clampEdge, moveSpan, percentIn, stamp, timeAt, type Span } from './lineEditView'
 import { layerScale, type WaveLayers } from './vocalsView'
 
 /** One line drawn over the waveform. */
 export type Band = { id: string; span: Span; color: string; selected: boolean; label: string }
-/** The two draggable edges of the line being timed, and where they may go. */
-export type Handles = { span: Span; bounds: Span; onCommit: (edge: 'start' | 'end', value: number) => void | Promise<void> }
+/**
+ * The two draggable edges of the line being timed, and where they may go. `id` is its band, which can be dragged as a whole
+ * when `onMove` is given (the length stays).
+ */
+export type Handles = { id?: string; span: Span; bounds: Span; onCommit: (edge: 'start' | 'end', value: number) => void | Promise<void>; onMove?: (span: Span) => void | Promise<void> }
 
 type Props = {
   /** The stretch of audio shown, and the cut inside it. */
@@ -43,7 +46,9 @@ export function CutWaveform({ view, cut, bars, voices, layers = 'both', gaps = [
     const rect = box.current?.getBoundingClientRect()
     return rect && rect.width > 0 ? (event.clientX - rect.left) / rect.width : 0
   }
-  const span = handles && drag ? { ...handles.span, [drag.edge]: drag.value } as Span : handles?.span
+  // Dragging the whole band: where the pointer went down, the span then, and the span now (moved once past a few pixels).
+  const [moving, setMoving] = useState<{ x: number; base: Span; span: Span; moved: boolean } | null>(null)
+  const span = handles && moving?.moved ? moving.span : handles && drag ? { ...handles.span, [drag.edge]: drag.value } as Span : handles?.span
   const hasVoices = !!voices?.length
   const shown: WaveLayers = hasVoices ? layers : 'original'
   const scale = layerScale(shown, bars, voices)
@@ -101,9 +106,33 @@ export function CutWaveform({ view, cut, bars, voices, layers = 'both', gaps = [
     {startPercent > 0 && <div className="pointer-events-none absolute inset-y-0 left-0 bg-[#0b0e14]/60" style={{ width: `${startPercent}%` }} />}
     {endPercent < 100 && <div className="pointer-events-none absolute inset-y-0 right-0 bg-[#0b0e14]/60" style={{ width: `${100 - endPercent}%` }} />}
     {bands.map(band => {
-      const left = percentIn(view, band.span.start), right = percentIn(view, band.span.end)
-      return <div key={band.id} title={band.label} onPointerDown={event => { if (event.button !== 0) return; event.stopPropagation(); onSelectBand(band.id, event.shiftKey); onSeek(timeAt(view, fraction(event))) }}
-        className={`absolute inset-y-0 cursor-pointer ${band.selected ? 'z-[2]' : 'z-[1]'}`}
+      const movable = !!handles?.onMove && handles.id === band.id
+      const place = movable && moving?.moved ? moving.span : band.span
+      const left = percentIn(view, place.start), right = percentIn(view, place.end)
+      return <div key={band.id} title={movable ? `${band.label}\nDrag to move the whole line.` : band.label}
+        onPointerDown={event => {
+          if (event.button !== 0) return
+          event.stopPropagation(); onSelectBand(band.id, event.shiftKey); onSeek(timeAt(view, fraction(event)))
+          if (!movable || event.shiftKey || !handles) return
+          event.currentTarget.setPointerCapture(event.pointerId)
+          setMoving({ x: event.clientX, base: handles.span, span: handles.span, moved: false })
+        }}
+        onPointerMove={event => {
+          if (!moving || !handles) return
+          const moved = moving.moved || Math.abs(event.clientX - moving.x) > 3
+          if (!moved) return
+          const rect = box.current?.getBoundingClientRect()
+          const delta = rect && rect.width > 0 ? (event.clientX - moving.x) / rect.width * (view.end - view.start) : 0
+          setMoving({ ...moving, moved, span: moveSpan(moving.base, delta, handles.bounds) })
+        }}
+        onPointerUp={() => {
+          const done = moving
+          if (!done) return
+          if (!done.moved || !handles?.onMove || (done.span.start === done.base.start && done.span.end === done.base.end)) { setMoving(null); return }
+          void Promise.resolve(handles.onMove(done.span)).finally(() => setMoving(null))
+        }}
+        onPointerCancel={() => setMoving(null)}
+        className={`absolute inset-y-0 ${movable ? moving?.moved ? 'cursor-grabbing' : 'cursor-grab' : 'cursor-pointer'} ${band.selected ? 'z-[2]' : 'z-[1]'}`}
         style={{ left: `${left}%`, width: `${Math.max(0.3, right - left)}%`, background: `${band.color}${band.selected ? '55' : '26'}`, borderBottom: `3px solid ${band.color}`, boxShadow: band.selected ? `inset 0 0 0 1px ${band.color}` : undefined }} />
     })}
     {[{ at: startPercent, text: 'Cut start' }, { at: endPercent, text: 'Cut end' }].map(mark => <div key={mark.text} className="pointer-events-none absolute inset-y-0 z-[3] border-l border-dashed border-[#f2c879]" style={{ left: `${mark.at}%` }}>

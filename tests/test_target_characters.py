@@ -348,13 +348,18 @@ class TargetCharactersTest(unittest.TestCase):
         self.assertEqual(db.one('SELECT stage FROM jobs WHERE id=?', (job_id,))['stage'], 'Skipped · Target detections are current')
         self.assertEqual(self.client.post('/api/episodes/e/target-detection?only_missing=false').json()['queued'], 2)
 
-    def test_a_first_frame_box_edit_makes_the_run_stale_and_only_missing_detects_it_again(self):
+    def test_a_first_frame_box_edit_leaves_the_run_current_and_only_a_request_for_the_cut_detects_again(self):
+        """2026-12-19 (user): a first-frame edit never makes the target frames (and with them the keyframes) stale."""
         run = self.detected()
         self.assertFalse(run['stale'])
         self.assertEqual(self.client.put('/api/character-detections/fd-c1-0', json={'character_context_id': None}).status_code, 200)
         run = self.state()['run']
-        self.assertEqual((run['stale'], run['stale_reason']), (True, 'First-frame boxes changed; detect again'))
+        self.assertEqual((run['stale'], run['stale_reason']), (False, None))
         self.client.post('/api/episodes/e/target-detection')
+        job_id, owner = worker.claim_job(('character_detect',))
+        target_characters.process(job_id, owner, Runtime({}))
+        self.assertEqual(db.one('SELECT stage FROM jobs WHERE id=?', (job_id,))['stage'], 'Skipped · Target detections are current')
+        self.client.post('/api/cuts/c1/target-detection')
         job_id, owner = worker.claim_job(('character_detect',))
         with patch.object(target_characters, '_extract_frames', side_effect=RuntimeError('detects again')):
             try:
@@ -390,27 +395,35 @@ class TargetCharactersTest(unittest.TestCase):
         self.redetect_first_frame([(A, 'ctx', 'manual'), ([66, 5, 115, 76], None, None)])
         self.assertFalse(self.state()['run']['stale'])
 
-    def test_a_moved_added_or_renamed_first_frame_box_makes_the_target_frames_stale(self):
+    def test_a_moved_added_or_renamed_first_frame_box_leaves_the_target_frames_current(self):
         for people in ([(A, 'ctx', 'manual'), (C, None, None)], [(A, 'ctx', 'manual'), (B, None, None), (C, None, None)],
                        [(A, 'ctx2', 'manual'), (B, None, None)]):
             with self.subTest(people=people):
-                self.detected()
-                self.redetect_first_frame(people)
-                self.assertEqual(self.state()['run']['stale_reason'], 'First-frame boxes changed; detect again')
-                self.tearDown()
-                self.setUp()
+                try:
+                    self.detected()
+                    self.redetect_first_frame(people)
+                    run = self.state()['run']
+                    self.assertEqual((run['stale'], run['stale_reason']), (False, None))
+                finally:
+                    self.tearDown()
+                    self.setUp()
 
-    def test_runs_that_stored_only_the_box_ids_compare_those_boxes_too(self):
+    def test_reviewing_moving_and_confirming_target_frames_stale_nothing_but_renaming_does(self):
+        """2026-12-19 (user): only a change of who is on the target frames makes the keyframe analysis stale."""
         run = self.detected()
         with db.connect() as conn:
-            provenance = json.loads(conn.execute('SELECT input_json FROM target_detection_runs WHERE id=?', (run['id'],)).fetchone()['input_json'])
-            provenance.pop('opening_layout')
-            conn.execute('UPDATE target_detection_runs SET input_json=? WHERE id=?', (json.dumps(provenance), run['id']))
-        self.redetect_first_frame([(A, 'ctx', 'manual'), (B, None, None)])
-        self.assertFalse(self.state()['run']['stale'])
-        with db.connect() as conn:
-            conn.execute("UPDATE character_detections SET character_context_id='ctx2' WHERE id='again-0'")
-        self.assertTrue(self.state()['run']['stale'])
+            conn.execute("""INSERT INTO analysis_results(id,cut_id,kind,title,content,origin,settings_json)
+                VALUES ('k1','c1','cut_description','Keyframe analysis','{}','model',?)""", (json.dumps({'structured_type': 'keyframe_analysis'}),))
+        stale = lambda: db.one("SELECT stale_reason FROM analysis_results WHERE id='k1'")['stale_reason']
+        box = max(run['detections'], key=lambda item: item['frame_ordinal'])  # not the first frame's mirror
+        self.assertEqual(self.client.put(f"/api/target-runs/{run['id']}/frames/{box['frame_ordinal']}/reviewed", json={'reviewed': True}).status_code, 200)
+        moved = [value + 1 for value in box['box'][:2]] + [value - 1 for value in box['box'][2:4]]
+        self.assertEqual(self.client.put(f"/api/target-detections/{box['id']}/box", json={'box': moved}).status_code, 200)
+        slot = next(item for item in run['slots'] if item['slot'] == box['slot'])
+        self.assertEqual(self.client.put(f"/api/target-slots/{run['id']}/{slot['slot']}", json={'character_context_id': slot['character_context_id']}).status_code, 200)
+        self.assertIsNone(stale())
+        self.assertEqual(self.client.put(f"/api/target-slots/{run['id']}/{slot['slot']}", json={'character_context_id': 'ctx2'}).status_code, 200)
+        self.assertEqual(stale(), 'Target frame edits changed')
 
     def test_labelling_a_slot_labels_every_box_of_that_colour(self):
         run = self.detected()

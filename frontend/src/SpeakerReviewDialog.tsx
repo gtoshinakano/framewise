@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowLeft, ArrowRight, Check, Pause, Play, RotateCcw, UserX, X } from 'lucide-react'
+import { ArrowLeft, ArrowRight, Check, FoldHorizontal, Pause, Play, RotateCcw, UnfoldHorizontal, UserX, X } from 'lucide-react'
 import { api, mediaUrl, type Cut, type TranscriptSegment, type Waveform } from './api'
 import { CharacterGrid } from './CharacterGrid'
 import { useCharacterPictures } from './CharacterSelect'
 import { CutWaveform } from './CutWaveform'
 import { IconButton, Switch } from './EditorUi'
 import { usePref } from './layoutPrefs'
-import { contiguousRange, speakerColor, speakerConfidence, stamp, type Span } from './lineEditView'
+import { contiguousRange, GROW_STEP, GROW_STEP_FAST, speakerColor, speakerConfidence, stamp, type Span } from './lineEditView'
 import { chosenCharacter, useCharacters } from './runCache'
 import {
   buildQueue, byParent, currentLines, cutAt, gridOrder, lineCounts, nextWaiting, openOfVoice, remapQueue, resolveLine,
@@ -41,6 +41,36 @@ type Props = {
 
 const PAD = 0.25
 const frameUrl = (cut: Cut, time: number) => `/api/cuts/${cut.id}/boundary-preview-frame?time=${time.toFixed(3)}`
+const prefetched = new Set<string>()
+function prefetchFrame(url: string) {
+  if (prefetched.has(url)) return
+  prefetched.add(url)
+  if (prefetched.size > 200) prefetched.delete(prefetched.values().next().value!)
+  new Image().src = url
+}
+
+/**
+ * The picture at the line. Moving fast between lines keeps the last picture on screen until the next one has loaded, instead
+ * of a black box for every step.
+ */
+function FramePreview({ src, alt }: { src: string | null; alt: string }) {
+  const [shown, setShown] = useState(src)
+  useEffect(() => {
+    if (!src || src === shown) return
+    let current = true
+    const image = new Image()
+    const done = () => { if (current) setShown(src) }
+    image.onload = done; image.onerror = done
+    image.src = src
+    if (image.complete) done()
+    return () => { current = false }
+  }, [src])
+  return <div className="relative aspect-video overflow-hidden rounded-xl border border-[#303540] bg-black">
+    {shown ? <img src={shown} alt={alt} className="h-full w-full object-contain" /> : <div className="muted grid h-full place-items-center text-xs">No cut here</div>}
+    {src && src !== shown && <span className="absolute right-1.5 top-1.5 rounded bg-black/70 px-1.5 text-[10px] text-[#aeb5c1]">Loading…</span>}
+  </div>
+}
+
 const typing = (target: EventTarget | null) => { const element = target as HTMLElement | null; return !!element && (element.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(element.tagName)) }
 
 /**
@@ -82,7 +112,8 @@ export function SpeakerReviewDialog({ episodeId, projectId, transcript, cuts, wa
   }, [transcript.length > 0, medium, every])
 
   const line = queue[index] ? resolve(queue[index]) : null
-  useEffect(() => { onLine(line?.id ?? null) }, [line?.id])
+  // The address follows after a short pause: it re-renders the editor behind the dialog, too much for every quick step.
+  useEffect(() => { const timer = window.setTimeout(() => onLine(line?.id ?? null), 400); return () => window.clearTimeout(timer) }, [line?.id])
   const at = line ? lines.findIndex(item => item.id === line.id) : -1
   const view = useMemo<Span>(() => at >= 0 ? windowAround(lines, at) : { start: 0, end: 1 }, [lines, at])
   const shown = useMemo(() => lines.filter(item => item.start_time < view.end && item.end_time > view.start), [lines, view])
@@ -123,6 +154,8 @@ export function SpeakerReviewDialog({ episodeId, projectId, transcript, cuts, wa
 
   const edits = useLineEdits({ episodeId, lines: shown, view, bounds, names, onChanged, onReplaced: replace })
   const { draft, setDraft, setSelected, live } = edits
+  const grow = (by: number) => { if (line) edits.grow(line, by) }
+  const lineSpan = line ? edits.spanOf(line) : null
 
   // Playback.
   const audioAvailable = hasAudio && !preparing
@@ -146,19 +179,27 @@ export function SpeakerReviewDialog({ episodeId, projectId, transcript, cuts, wa
     const key = queue[index] ?? ''
     if (!line || arrived.current === key) return
     arrived.current = key
-    setDraft(null); setSelected([line.id])
+    // A click on another line's words moves here and opens it for editing in the same step: that draft stays.
+    setDraft(current => current?.kind === 'edit' && current.id === line.id ? current : null); setSelected([line.id])
     if (autoplay && audioAvailable) playLine(); else { player.stop(); player.seek(line.start_time, null) }
   }, [index, queue[index], !!line])
-  // The next waiting line's waveform and frame are fetched ahead, so moving on shows them at once.
+  // The lines around this one (and the next waiting one) have their waveform and frame fetched ahead, so stepping either way
+  // shows them at once. A short pause first, so holding an arrow key does not fire a request for every line it passes.
   useEffect(() => {
-    const following = every ? (index + 1 < queue.length ? index + 1 : null) : nextWaiting(queue.length, index, position => { const item = resolve(queue[position]); return !!item && wantsLook(item, medium) })
-    const item = following === null ? null : resolve(queue[following])
-    if (!item) return
-    const position = lines.findIndex(entry => entry.id === item.id)
-    if (position >= 0 && audioAvailable) void loadPeaks(episodeId, windowAround(lines, position), vocals.version)
-    const target = cutAt(cuts, (item.start_time + item.end_time) / 2)
-    if (target) new Image().src = frameUrl(target, (item.start_time + item.end_time) / 2)
-  }, [index, queue])
+    const timer = window.setTimeout(() => {
+      const following = every ? null : nextWaiting(queue.length, index, position => { const item = resolve(queue[position]); return !!item && wantsLook(item, medium) })
+      const positions = [...new Set([index + 1, index - 1, index + 2, following].filter((position): position is number => position !== null && position >= 0 && position < queue.length && position !== index))]
+      for (const queued of positions) {
+        const item = resolve(queue[queued])
+        if (!item) continue
+        const position = lines.findIndex(entry => entry.id === item.id)
+        if (position >= 0 && audioAvailable) void loadPeaks(episodeId, windowAround(lines, position), vocals.version)
+        const target = cutAt(cuts, (item.start_time + item.end_time) / 2)
+        if (target) prefetchFrame(frameUrl(target, (item.start_time + item.end_time) / 2))
+      }
+    }, 120)
+    return () => window.clearTimeout(timer)
+  }, [index, queue, every, medium, audioAvailable, vocals.version])
 
   // A click on another line (graph or list) moves the review there, so any line can be checked or retimed.
   const focusLine = (id: string) => {
@@ -243,8 +284,8 @@ export function SpeakerReviewDialog({ episodeId, projectId, transcript, cuts, wa
   const tiles = useMemo(() => gridOrder(characters, suggested, counts), [characters, suggested, counts])
 
   // Keyboard. Ignored while typing, with Ctrl/Alt/Cmd held, on repeat, and while another dialog sits on top.
-  const keys = useRef({ tiles, assign, confirmGuess, leave, newCard, playLine, playFromPlayhead, next, go, index, edit: edits.edit, line, draft, onClose, player, setDraft })
-  keys.current = { tiles, assign, confirmGuess, leave, newCard, playLine, playFromPlayhead, next, go, index, edit: edits.edit, line, draft, onClose, player, setDraft }
+  const keys = useRef({ tiles, assign, confirmGuess, leave, newCard, playLine, playFromPlayhead, next, go, index, edit: edits.edit, line, draft, onClose, player, setDraft, grow })
+  keys.current = { tiles, assign, confirmGuess, leave, newCard, playLine, playFromPlayhead, next, go, index, edit: edits.edit, line, draft, onClose, player, setDraft, grow }
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       const k = keys.current
@@ -254,6 +295,9 @@ export function SpeakerReviewDialog({ episodeId, projectId, transcript, cuts, wa
       const act = (run: () => void) => { event.preventDefault(); run() }
       if (key === 'Escape') return act(() => k.draft ? k.setDraft(null) : k.onClose())
       if (k.draft) return
+      // + / − make the line longer or shorter at both ends (Shift: bigger steps). By code, so Shift and the keypad map too.
+      if (event.code === 'Equal' || event.code === 'NumpadAdd') return act(() => k.grow(event.shiftKey ? GROW_STEP_FAST : GROW_STEP))
+      if (event.code === 'Minus' || event.code === 'NumpadSubtract') return act(() => k.grow(-(event.shiftKey ? GROW_STEP_FAST : GROW_STEP)))
       if (key === ' ') return act(() => k.player.playing ? k.player.pause() : event.shiftKey ? k.playFromPlayhead() : k.playLine())
       if (key === 'ArrowLeft' || key === '[') return act(() => k.go(k.index - 1))
       if (key === 'ArrowRight' || key === ']') return act(() => k.go(k.index + 1))
@@ -294,7 +338,7 @@ export function SpeakerReviewDialog({ episodeId, projectId, transcript, cuts, wa
       {!line ? <div className="muted grid flex-1 place-items-center p-10 text-center text-sm">{!transcript.length ? 'Loading the transcript…' : queue.length ? 'This line was deleted or replaced. Use Previous or Next.' : 'Every line has a speaker. Switch on “Include check lines” to go through the unsure guesses too.'}</div>
         : <div className="scrollbar grid min-h-0 flex-1 grid-cols-1 gap-3 overflow-y-auto p-4 lg:grid-cols-[minmax(18rem,26rem)_1fr]">
           <section className="flex min-w-0 flex-col gap-2">
-            <div className="aspect-video overflow-hidden rounded-xl border border-[#303540] bg-black">{cut ? <img key={`${cut.id}:${middle.toFixed(3)}`} src={frameUrl(cut, middle)} alt={`The picture at ${stamp(middle)}`} className="h-full w-full object-contain" /> : <div className="muted grid h-full place-items-center text-xs">No cut here</div>}</div>
+            <FramePreview src={cut ? frameUrl(cut, middle) : null} alt={`The picture at ${stamp(middle)}`} />
             <div className="rounded-xl border hairline bg-[#1b202a] p-3" style={{ borderLeft: `3px solid ${speakerColor(speaker)}` }}>
               <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
                 <span className="font-bold uppercase tracking-wide" style={{ color: speakerColor(speaker) }}>{speaker}</span>
@@ -303,20 +347,22 @@ export function SpeakerReviewDialog({ episodeId, projectId, transcript, cuts, wa
                 {line.speaker_source === 'left_unknown' && <span className="muted">left as it is</span>}
                 <span className="flex-1" />
                 {cut && <button type="button" className="text-[#bca7ff] underline-offset-2 hover:underline" onClick={() => onOpenCut(cut)} title="Open this cut's analysis">Cut {cut.cut_index + 1}</button>}
-                <span className="muted tabular-nums">{stamp(line.start_time)}–{stamp(line.end_time)}</span>
+                <span className="muted tabular-nums">{stamp(lineSpan!.start)}–{stamp(lineSpan!.end)}</span>
               </div>
-              <p className="mt-1.5 break-words text-[15px] leading-6">{line.text}</p>
+              <p className="mt-1.5 cursor-text break-words text-[15px] leading-6" title="Click to edit the words" onClick={() => { if (!draft) edits.edit(line) }}>{line.text}</p>
               <div className="mt-2 flex flex-wrap items-center gap-1.5">
                 <IconButton icon={player.playing ? Pause : Play} label={player.playing ? 'Pause' : 'Play the line'} shortcut="Space" size="sm" tone="primary" disabled={!audioAvailable} onClick={() => player.playing ? player.pause() : playLine()} />
                 <IconButton icon={RotateCcw} label="Replay the line" shortcut="R" size="sm" disabled={!audioAvailable} onClick={playLine} />
                 <IconButton icon={Play} text="Playhead" label="Play from the playhead to the end of the waveform (click the waveform to move it)" shortcut="Shift+Space" size="sm" disabled={!audioAvailable} onClick={() => player.playing ? player.pause() : playFromPlayhead()} />
                 <span className="muted text-[10px] tabular-nums" title="Playhead (episode time)">{stamp(playhead)}</span>
+                <IconButton icon={UnfoldHorizontal} label="Make the line longer at both ends" shortcut="+" title={`Make the line longer: ${GROW_STEP} s earlier and later (+, Shift for ${GROW_STEP_FAST} s)`} size="sm" disabled={busy || !!draft} onClick={() => grow(GROW_STEP)} />
+                <IconButton icon={FoldHorizontal} label="Make the line shorter at both ends" shortcut="−" title={`Make the line shorter: ${GROW_STEP} s at each end (−, Shift for ${GROW_STEP_FAST} s)`} size="sm" disabled={busy || !!draft} onClick={() => grow(-GROW_STEP)} />
                 <span className="flex-1" />
                 {line.character_context_id && <IconButton icon={Check} text="Confirm" label={`Confirm ${speaker} as the speaker`} shortcut="Enter" size="sm" disabled={disabled} onClick={() => void confirmGuess()} />}
                 <IconButton icon={UserX} text="Leave" label="Keep the speaker as it is and never ask about this line again" shortcut="L" size="sm" disabled={disabled} onClick={leave} />
               </div>
             </div>
-            <p className="muted text-[10px] leading-4">Keys: <b>1–9, 0</b> and the letters on the faces pick the speaker (Shift: the whole voice) · <b>Space</b> play/pause the line · <b>Shift+Space</b> play from the playhead · <b>R</b> replay · <b>Enter</b> confirm the guess · <b>L</b> leave · <b>U</b> new Unregistered card · <b>E</b> edit the text · <b>← →</b> previous/next line (click any line to jump to it) · <b>Esc</b> close</p>
+            <p className="muted text-[10px] leading-4">Keys: <b>1–9, 0</b> and the letters on the faces pick the speaker (Shift: the whole voice) · <b>Space</b> play/pause the line · <b>Shift+Space</b> play from the playhead · <b>R</b> replay · <b>Enter</b> confirm the guess · <b>L</b> leave · <b>U</b> new Unregistered card · <b>E</b> or a click on the words: edit them (<b>Enter</b> saves) · <b>+ / −</b> make the line longer/shorter · <b>← →</b> previous/next line (click any line to jump to it) · <b>Esc</b> close</p>
           </section>
           <section className="flex min-h-[18rem] min-w-0 flex-col gap-2">
             <div className="flex items-center gap-2">
@@ -328,9 +374,9 @@ export function SpeakerReviewDialog({ episodeId, projectId, transcript, cuts, wa
               onGap={(gap, add) => add ? edits.add(playhead, gap) : player.playFrom(gap.start, gap.end)}
               onSeek={to => player.seek(to, view.end)} onSelectBand={(id, additive) => { if (id === '__draft') return; if (additive && live.length) setSelected(contiguousRange(order, live[0], id)); else if (queue.some(entry => resolve(entry)?.id === id) && id !== line?.id) focusLine(id); else setSelected([id]) }} />
             <TranscriptLines cut={cut ?? bounds} lines={shown} characters={characters} names={names} selected={live} onSelect={setSelected} onOpen={target => { if (target.id !== line?.id) focusLine(target.id) }} draft={draft} onDraft={setDraft} busy={busy || edits.working} time={player.time}
-              onEdit={edits.edit} onSave={() => void edits.save()} onCancel={() => setDraft(null)} onDelete={() => void edits.remove()} onSplit={caret => void edits.split(caret)} canSplit={edits.canSplit} onMerge={edits.merge} onAdd={() => edits.add(playhead)}
+              onEdit={edits.edit} onSave={() => void edits.save()} onCancel={() => setDraft(null)} onDelete={() => void edits.remove()} onRemove={target => void edits.remove(target)} onSplit={caret => void edits.split(caret)} canSplit={edits.canSplit} onMerge={edits.merge} onAdd={() => edits.add(playhead)}
               onAssign={(target, id, leftUnknown) => void putSpeaker(target, id, leftUnknown)} onConfirm={targets => void api(`/episodes/${encodeURIComponent(episodeId)}/transcript/confirm-speakers`, { method: 'POST', body: JSON.stringify({ segment_ids: targets.map(item => item.id) }) }).then(onChanged, err => toast({ tone: 'error', message: (err as Error).message }))}
-              hint={edits.mixedSpeakers ? 'These lines have different speakers: pick who speaks the merged line.' : 'The line and its neighbours. Drag the edges on the waveform to retime the selected line; double-click a line to edit or split it; drag across lines to merge.'} />
+              hint={edits.mixedSpeakers ? 'These lines have different speakers: pick who speaks the merged line.' : 'The line and its neighbours. On the waveform drag the selected line, or its edges, to retime it; click a line\'s words to edit them (Enter saves); drag across lines to merge.'} />
           </section>
           <section className="lg:col-span-2" aria-label="Characters">
             <CharacterGrid tiles={tiles} pictures={pictures} current={line.character_context_id} disabled={disabled} onPick={pick} newCardTitle={nextCardTitle(characters)} onNewCard={makeCard} />

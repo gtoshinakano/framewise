@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, type KeyboardEvent, type PointerEvent, type
 import { Check, Merge, Plus, Scissors, Trash2, UserRoundSearch, X } from 'lucide-react'
 import type { ContextItem, Cut, TranscriptSegment } from './api'
 import { IconButton } from './EditorUi'
-import { contiguousRange, crossing, speakerColor, speakerConfidence, stamp } from './lineEditView'
+import { caretAt, contiguousRange, crossing, speakerColor, speakerConfidence, stamp } from './lineEditView'
 import { CharacterOptions } from './CharacterOptions'
 import { NEW_CARD } from './unregisteredView'
 
@@ -48,8 +48,11 @@ type Props = {
   onEdit: (line: TranscriptSegment) => void
   onSave: () => void
   onCancel: () => void
+  /** Deletes the line being edited. */
   onDelete: () => void
-  /** `caret` is the textarea's cursor offset. */
+  /** Deletes a line straight from its row (an Undo toast brings it back); without it the row offers no delete. */
+  onRemove?: (line: TranscriptSegment) => void
+  /** `caret` is the text field's cursor offset. */
   onSplit: (caret: number) => void
   canSplit: boolean
   onMerge: () => void
@@ -68,9 +71,24 @@ type Props = {
 type Item = { type: 'line'; line: TranscriptSegment } | { type: 'draft' }
 
 const INTERACTIVE = 'select,button,textarea,input,a'
+const TEXT = '[data-line-text]'
 
-export function TranscriptLines({ cut, lines, characters, names, selected, onSelect, onOpen, draft, onDraft, busy, time, onEdit, onSave, onCancel, onDelete, onSplit, canSplit, onMerge, onAdd, onAssign, newCard, onConfirm, onIdentify, hint }: Props) {
-  const area = useRef<HTMLTextAreaElement>(null)
+export function TranscriptLines({ cut, lines, characters, names, selected, onSelect, onOpen, draft, onDraft, busy, time, onEdit, onSave, onCancel, onDelete, onRemove, onSplit, canSplit, onMerge, onAdd, onAssign, newCard, onConfirm, onIdentify, hint }: Props) {
+  const area = useRef<HTMLInputElement>(null)
+  // Where to put the text cursor when the next draft opens (the row's Split button opens the line at the playhead).
+  const caret = useRef<{ id: string; at: number } | null>(null)
+  useEffect(() => {
+    const wanted = caret.current
+    if (!draft || draft.kind !== 'edit' || !area.current) return
+    area.current.focus()
+    if (wanted && wanted.id === draft.id) area.current.setSelectionRange(wanted.at, wanted.at)
+    caret.current = null
+  }, [draft?.kind, draft?.id])
+  function openToSplit(line: TranscriptSegment) {
+    const inside = time > line.start_time && time < line.end_time
+    caret.current = { id: line.id, at: inside ? caretAt(line, time) : Math.round(line.text.length / 2) }
+    onEdit(line)
+  }
   const anchor = useRef<string | null>(null)
   const dragging = useRef(false)
   const moved = useRef(false)
@@ -112,9 +130,11 @@ export function TranscriptLines({ cut, lines, characters, names, selected, onSel
   function enter(id: string) {
     if (dragging.current && anchor.current) { moved.current = true; onSelect(contiguousRange(order, anchor.current, id)) }
   }
+  // A plain click (no drag, no Shift): on the words it opens the line for editing; elsewhere the speaker review moves to it.
   function release(event: PointerEvent, line: TranscriptSegment) {
-    if (!onOpen || event.button !== 0 || event.shiftKey || moved.current || !dragging.current || (event.target as HTMLElement).closest(INTERACTIVE)) return
-    onOpen(line)
+    if (event.button !== 0 || event.shiftKey || moved.current || !dragging.current || (event.target as HTMLElement).closest(INTERACTIVE)) return
+    onOpen?.(line)
+    if ((event.target as HTMLElement).closest(TEXT)) onEdit(line)
   }
   function rowKey(event: KeyboardEvent, line: TranscriptSegment) {
     if (event.target !== event.currentTarget) return
@@ -139,9 +159,10 @@ export function TranscriptLines({ cut, lines, characters, names, selected, onSel
     const color = speakerColor(draft.character_context_id ? names.get(draft.character_context_id) || draft.speaker_label : draft.speaker_label || 'Unknown speaker')
     const valid = !!draft.text.trim() && draft.end > draft.start
     const title = draft.kind === 'new' ? 'New line' : draft.kind === 'merge' ? `Merged line from ${draft.ids.length} lines` : 'Editing'
-    const onKey = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    const onKey = (event: KeyboardEvent<HTMLInputElement>) => {
+      if (event.nativeEvent.isComposing) return
       if (event.key === 'Escape') { event.preventDefault(); onCancel() }
-      else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); if (valid && !busy) onSave() }
+      else if (event.key === 'Enter') { event.preventDefault(); if (valid && !busy && draftDirty(draft)) onSave() }
     }
     return <li key="draft" className="rounded-md border border-[#7a4a57] bg-[#1d171c] p-2" style={{ borderLeftColor: color, borderLeftWidth: 3 }}>
       <div className="mb-1 flex items-center gap-1.5">
@@ -149,18 +170,17 @@ export function TranscriptLines({ cut, lines, characters, names, selected, onSel
         <span className="muted shrink-0 text-[10px] tabular-nums">{stamp(draft.start)}–{stamp(draft.end)}</span>
         {speakerSelect(draft.character_context_id, 'Who speaks this line?', id => onDraft({ ...draft, character_context_id: id }), !draft.character_context_id)}
       </div>
-      <textarea ref={area} autoFocus aria-label="Line text" className="field min-h-[3.25rem] w-full resize-y !py-1.5 text-[12px] leading-[1.45]" maxLength={20000} value={draft.text} disabled={busy}
-        placeholder={draft.kind === 'new' ? 'What is said here? Drag the handles on the waveform to time it.' : undefined}
-        onChange={event => onDraft({ ...draft, text: event.target.value })} onKeyDown={onKey} />
-      <div className="mt-1.5 flex items-center gap-1">
+      <div className="flex items-center gap-1">
+        <input ref={area} type="text" autoFocus aria-label="Line text" className="field min-w-0 flex-1 !py-1 text-[12px]" maxLength={20000} value={draft.text} disabled={busy}
+          placeholder={draft.kind === 'new' ? 'What is said here? Drag the handles on the waveform to time it.' : undefined}
+          onChange={event => onDraft({ ...draft, text: event.target.value })} onKeyDown={onKey} />
         {draft.kind === 'edit' && <IconButton icon={Scissors} label="Split at the cursor" size="sm" disabled={busy || !canSplit} onClick={() => onSplit(area.current?.selectionStart ?? 0)}
           title={canSplit ? 'Split the line at the text cursor' : 'Save the new timing before splitting'} />}
-        <IconButton icon={Check} label="Save" shortcut="Ctrl+Enter" size="sm" tone="primary" disabled={busy || !valid || !draftDirty(draft)} onClick={onSave} />
+        <IconButton icon={Check} label="Save" shortcut="Enter" size="sm" tone="primary" disabled={busy || !valid || !draftDirty(draft)} onClick={onSave} />
         {draft.kind === 'edit' && <IconButton icon={Trash2} label="Delete this line" size="sm" tone="danger" disabled={busy} onClick={onDelete} />}
         <IconButton icon={X} label="Cancel" shortcut="Esc" size="sm" disabled={busy} onClick={onCancel} />
-        <span className="flex-1" />
-        {draft.kind === 'merge' && <span className="muted text-[10px]">Not saved yet</span>}
       </div>
+      {draft.kind === 'merge' && <p className="muted mt-1 text-[10px]">Not saved yet</p>}
     </li>
   }
 
@@ -189,13 +209,18 @@ export function TranscriptLines({ cut, lines, characters, names, selected, onSel
         const sure = speakerConfidence(line, names)
         return <li key={line.id} data-line={line.id} role="option" aria-selected={isSelected} tabIndex={0} className="flex select-none items-start gap-1.5 outline-none focus-visible:[&>div]:ring-1 focus-visible:[&>div]:ring-[#c3aeff]"
           onPointerDown={event => press(event, line.id)} onPointerEnter={() => enter(line.id)} onPointerUp={event => release(event, line)} onKeyDown={event => rowKey(event, line)} onDoubleClick={event => { if (!(event.target as HTMLElement).closest(INTERACTIVE)) onEdit(line) }}
-          title="Double-click to edit">
+          title="Click the words to edit them">
           <div style={{ borderLeftColor: color }} className={`min-w-0 flex-1 cursor-pointer rounded-md border-l-[3px] px-2 py-1 text-left ${isSelected ? 'bg-[#3a3058] ring-1 ring-[#8f78d8]' : active ? 'bg-[#322a48]' : 'bg-[#232a35] hover:bg-[#2a3140]'}`}>
             <span className="flex items-center gap-1.5"><span style={{ color }} className="block min-w-0 truncate text-[10px] font-bold uppercase tracking-wide">{speaker}</span>
               {side && <span className="shrink-0 rounded border border-[#6d5526] px-1 text-[9px] text-[#f0c979]" title={`${stamp(line.start_time)}–${stamp(line.end_time)}`}>{side === 'before' ? 'starts before cut' : side === 'after' ? 'continues after cut' : 'spans the cut'}</span>}
               {sure && <button type="button" disabled={busy || !line.character_context_id} onClick={() => onConfirm([line])} className={`shrink-0 rounded border px-1 text-[9px] ${sure.blocking ? 'border-[#8a6a2a] bg-[#3a2c12] text-[#f5c678]' : 'border-[#4a4a3a] text-[#c9bd8a]'}`} title={`${sure.detail}. Click to confirm the speaker as it is.`}>{sure.label} · confirm</button>}
-              <span className="muted ml-auto shrink-0 text-[9px] tabular-nums">{stamp(line.start_time)}–{stamp(line.end_time)}</span></span>
-            <span className="block break-words text-[12px] leading-[1.45]">{line.text}</span>
+              <span className="muted ml-auto shrink-0 text-[9px] tabular-nums">{stamp(line.start_time)}–{stamp(line.end_time)}</span>
+              <span className="-my-0.5 flex shrink-0 items-center">
+                <IconButton icon={Scissors} label="Split this line" title="Split: opens the words with the cursor at the playhead (or the middle); move it and press the scissors again" size="sm" className="!h-5 !w-5" disabled={busy || !!draft} onClick={() => openToSplit(line)} />
+                <IconButton icon={Check} label="Save" title="Nothing to save: click the words to edit them, then Enter saves" size="sm" className="!h-5 !w-5" disabled />
+                {onRemove && <IconButton icon={Trash2} label="Delete this line" title="Delete this line (Undo in the message that follows)" size="sm" tone="danger" className="!h-5 !w-5" disabled={busy} onClick={() => onRemove(line)} />}
+              </span></span>
+            <span data-line-text className="block cursor-text break-words text-[12px] leading-[1.45]">{line.text}</span>
           </div>
           {speakerSelect(line.character_context_id, assigned ? `Character speaking "${line.text.slice(0, 48)}"` : 'Who speaks this line?', id => onAssign(line, id), !line.character_context_id,
             line.speaker_source !== 'left_unknown' && (!line.character_context_id || sure?.blocking) ? () => onAssign(line, line.character_context_id, true) : undefined)}

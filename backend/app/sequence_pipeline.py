@@ -143,7 +143,8 @@ def ask(job, owner, payload, step, build, response_format, validator, label, fal
     """One director call. Returns ``(answer, model, settings, input)``.
 
     ``fallback`` is used when every attempt was rejected by the validator; it returns the answer to
-    save instead, so a step that the app can complete by calculation never fails on form. ``images`` are
+    save instead, so a step that the app can complete by calculation never fails on form. A fallback
+    that returns None has nothing usable, and the step fails with the validator's error. ``images`` are
     ``(caption, jpeg)`` pairs sent after the input (the caller checked that the endpoint can see) and
     ``system_extra`` is appended to the step's system prompt for this call.
     """
@@ -166,6 +167,8 @@ def ask(job, owner, payload, step, build, response_format, validator, label, fal
         if fallback is None or 'returned an invalid analysis' not in str(exc):
             raise
         output, repaired = fallback(), str(exc)[-600:]
+        if output is None:
+            raise
         model = local_text_runtime.model_id_for(usage.get('model_variant')) if provider == 'local' else config.get('openrouter_model')
     local = provider == 'local'
     settings = {'provider': provider, 'model_revision': local_text_runtime.revision_for(usage.get('model_variant')) if local else None,
@@ -540,9 +543,22 @@ def run_shot(job, owner, payload, sequence, snapshot):
             attached = [*attached, *shown]
             requests = [{**request, 'reference_frame': {**request['reference_frame'], 'picture_attached': True}} for request in requests]
             note += direction.REFERENCE_PICTURE_NOTE
+    seen = {}
+
+    def validate(answer, lenient=False):
+        seen['answer'] = answer
+        return direction.validate_shot(answer, shot, bible, roster, scenario, dialogue, generated=True, reference=reference, hidden=state.get('hidden') or (), lenient=lenient)
+
+    def last_resort():
+        # Every attempt failed a check: keep the last answer when only the wording of the still's placement was wrong.
+        try:
+            return validate(seen['answer'], lenient=True) if 'answer' in seen else None
+        except ValueError:
+            return None
+
     output, model, settings, user_input = ask(job, owner, payload, 'shot', requests.__getitem__, direction.shot_format(shot, roster, dialogue, reference=bool(reference)),
-                                              lambda answer: direction.validate_shot(answer, shot, bible, roster, scenario, dialogue, generated=True, reference=reference, hidden=state.get('hidden') or ()),
-                                              f"Shot {shot['index']}", images=attached, system_extra=note)
+                                              validate, f"Shot {shot['index']}", images=attached, system_extra=note, fallback=last_resort)
+    repairs = output.pop('app_repairs', None)
     camera = evidence.still_camera(ctx['results'].get(shot['cut_id'], {}))
     if camera:
         output['still']['camera_look'] = camera
@@ -550,7 +566,7 @@ def run_shot(job, owner, payload, sequence, snapshot):
     settings.update(check=verdict, derived=derived, hashes=evidence.shot_hashes(ctx, bible, shot), instruction=instruction or None,
                     instruction_source=('review' if from_review else 'user') if instruction else None, earlier_instructions=len(earlier) or None,
                     trigger=payload.get('trigger'), reference_frame_source=reference_source, reference_picture=picture, opening_picture=opening,
-                    hidden_in_still=state.get('hidden') or None)
+                    hidden_in_still=state.get('hidden') or None, app_repairs=repairs)
     with snapshot.publish() as conn:
         store.save(conn, sequence['id'], 'shot', output, shot_key=shot['key'], rendered=prompt, model_id=model, job_id=job['id'], prompt=direction.SHOT_SYSTEM + note,
                    settings=result_settings(settings, snapshot), context=user_input)

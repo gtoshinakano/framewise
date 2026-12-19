@@ -1676,7 +1676,7 @@ def set_cut_no_characters(cut_id: str, body: NoCharactersInput):
             raise HTTPException(404, 'Cut not found')
         conn.execute('UPDATE cuts SET no_characters=? WHERE id=?', (int(body.no_characters), cut_id))
         if bool(cut['no_characters']) != body.no_characters:
-            structured_results.invalidate_detections(conn, cut_id, reason='The cut’s character setting changed')
+            structured_results.invalidate_detections(conn, cut_id, reason='The cut’s character setting changed', pictures=True)
         detect_pending = worker.pending_jobs(conn, cut['episode_id'], ('character_detect',), [cut_id])
     if body.no_characters and not detect_pending:
         from . import anime_bulk
@@ -1800,7 +1800,7 @@ def row_episode(conn, run_id=None, detection_id=None):
 def label_character_detection(detection_id: str, body: CharacterDetectionLabelInput):
     with db.connect() as conn:
         conn.execute('BEGIN IMMEDIATE')
-        row = conn.execute('''SELECT d.id,d.run_id,d.position,e.project_id FROM character_detections d
+        row = conn.execute('''SELECT d.id,d.run_id,d.position,d.character_context_id,e.project_id FROM character_detections d
                               JOIN character_detection_runs r ON r.id=d.run_id JOIN cuts c ON c.id=r.cut_id
                               JOIN episodes e ON e.id=c.episode_id WHERE d.id=?''', (detection_id,)).fetchone()
         if not row:
@@ -1810,7 +1810,8 @@ def label_character_detection(detection_id: str, body: CharacterDetectionLabelIn
         if conn.execute('SELECT 1 FROM character_image_references WHERE detection_id=?', (detection_id,)).fetchone():
             raise HTTPException(409, 'Remove the saved reference before changing this label')
         conn.execute("UPDATE character_detections SET character_context_id=?,label_source=?,match_reason=NULL,match_model_id=NULL,match_model_revision=NULL,gallery_status=NULL,gallery_note=NULL WHERE id=?", (body.character_context_id, 'manual', detection_id))
-        structured_results.opening_box_edited(conn, row['run_id'], row['position'])
+        # Confirming the name the box already had changes nobody on the frame: nothing is stale (2026-12-19).
+        structured_results.opening_box_edited(conn, row['run_id'], row['position'], changed=row['character_context_id'] != body.character_context_id)
         agent_log.note_override(conn, 'character_detections', detection_id, now={'character_context_id': body.character_context_id})
         character_decisions.close_settled(conn, row_episode(conn, row['run_id']))
     return {'ok': True}
@@ -2068,7 +2069,8 @@ def resize_character_detection(detection_id: str, body: CharacterDetectionBoxUpd
             raise HTTPException(400, 'Box must fit inside the frame')
         conn.execute('UPDATE character_detections SET box_json=?,gallery_status=NULL,gallery_note=NULL WHERE id=?', (json.dumps(body.box), detection_id))
         conn.execute('DELETE FROM character_detection_embeddings WHERE detection_id=?', (detection_id,))
-        structured_results.opening_box_edited(conn, row['run_id'], row['position'])
+        # A moved or resized box is still the same person: nothing built on the cut is stale (2026-12-19).
+        structured_results.opening_box_edited(conn, row['run_id'], row['position'], changed=False)
     return {'ok': True}
 
 

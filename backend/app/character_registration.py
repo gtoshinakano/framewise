@@ -162,8 +162,7 @@ def insert_character(conn, project_id, character_id, body, title, scope):
     if not body.detection_id:
         conn.execute("INSERT INTO context_items(id,project_id,episode_id,kind,title,content,is_main) VALUES(?,?,?,'character',?,?,?)",
                      (character_id, project_id, scope, title, body.content, body.is_main))
-        structured_results.invalidate_context(conn, project_id, scope)
-        return None
+        return None  # a new character is in no existing result: nothing is stale (2026-12-19)
     detection_id = str(body.detection_id)
     episode_id = character_decisions_episode(conn, project_id, detection_id)
     if scope is not None and scope != episode_id:

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { api, type Cut, type TranscriptSegment, type Waveform } from './api'
 import type { Band, Handles } from './CutWaveform'
-import { binsFor, mergeText, newLineSpan, overviewBars, speakerColor, splitTime, type Span } from './lineEditView'
+import { binsFor, mergeText, newLineSpan, overviewBars, speakerColor, splitTime, widenSpan, type Span } from './lineEditView'
 import { useToast } from './Toasts'
 import { draftDirty, type Draft } from './TranscriptLines'
 
@@ -17,6 +17,8 @@ const PEAKS_KEPT = 80
 const NO_SPANS: Span[] = []
 type Peaks = { peaks: number[]; vocals: number[] | null; ranges: Span[] }
 const peakCache = new Map<string, Promise<Peaks>>()
+// The windows whose peaks already arrived, so a window seen before draws its detail on the first render (no overview flash).
+const peakValues = new Map<string, Peaks>()
 
 /**
  * The detailed peaks of exactly `view`, from the 16 kHz audio, and of the voice track over the same bins when `vocals` names
@@ -27,10 +29,10 @@ export function loadPeaks(episodeId: string, view: Span, vocals: string | null =
   const known = peakCache.get(key)
   if (known) { peakCache.delete(key); peakCache.set(key, known); return known }
   const request = api<{ peaks: number[]; vocals?: number[] | null; ranges?: Span[] }>(`/episodes/${encodeURIComponent(episodeId)}/waveform-range?start=${view.start}&end=${view.end}&bins=${binsFor(view)}${vocals ? '&vocals=true' : ''}`)
-    .then(result => ({ peaks: result.peaks, vocals: result.vocals ?? null, ranges: result.ranges ?? [] }))
+    .then(result => { const value = { peaks: result.peaks, vocals: result.vocals ?? null, ranges: result.ranges ?? [] }; peakValues.set(key, value); return value })
     .catch(() => { peakCache.delete(key); return { peaks: [] as number[], vocals: null, ranges: [] as Span[] } })
   peakCache.set(key, request)
-  while (peakCache.size > PEAKS_KEPT) peakCache.delete(peakCache.keys().next().value!)
+  while (peakCache.size > PEAKS_KEPT) { const oldest = peakCache.keys().next().value!; peakCache.delete(oldest); peakValues.delete(oldest) }
   return request
 }
 
@@ -44,7 +46,7 @@ export function useWaveformPeaks(episodeId: string, view: Span, available: boole
     void loadPeaks(episodeId, view, vocals).then(peaks => { if (current) setFine({ key, peaks }) })
     return () => { current = false }
   }, [available, episodeId, key])
-  const here = fine?.key === key ? fine.peaks : null
+  const here = fine?.key === key ? fine.peaks : available ? peakValues.get(key) ?? null : null
   const fineHere = here?.peaks ?? null
   const bars = useMemo(() => fineHere?.length ? fineHere : overviewBars(waveform, view, 100), [fineHere, waveform, view])
   // OP, ED and repeated stretches (audio ranges): transcription leaves them out, so their singing is never a missed line.
@@ -132,16 +134,77 @@ export function useLineEdits({ episodeId, lines, view, bounds, names, onChanged,
     catch (err) { toast({ message: (err as Error).message, tone: 'error' }); return null }
     finally { setWorking(false) }
   }
-  async function commitTiming(line: TranscriptSegment, edge: 'start' | 'end', value: number) {
-    const result = await request<TranscriptSegment>(`/transcript-segments/${encodeURIComponent(line.id)}`, 'PUT', { ...bodyOf(line), [edge === 'start' ? 'start_time' : 'end_time']: value })
-    if (result) { setSelected([result.id]); replaced([line], [result]) }
+  // Timing saves run one after another, and each follows the revisions the earlier ones wrote (`revised`, old id → new line),
+  // so a quick second change never writes to a line that was already replaced before the transcript reloads.
+  const revised = useRef(new Map<string, TranscriptSegment>())
+  const latest = (line: TranscriptSegment) => { let item = line; for (let hop = 0; hop < 32 && revised.current.has(item.id); hop++) item = revised.current.get(item.id)!; return item }
+  const latestId = (id: string) => { let key = id; for (let hop = 0; hop < 32 && revised.current.has(key); hop++) key = revised.current.get(key)!.id; return key }
+  const chain = useRef<Promise<unknown>>(Promise.resolve())
+  // A timing not saved yet (or saving): drawn on the graph at once. Keyed by the line it was made on.
+  const [preview, setPreview] = useState<{ id: string; span: Span } | null>(null)
+  function commitSpan(line: TranscriptSegment, span: Span) {
+    const run = chain.current.then(async () => {
+      const target = latest(line)
+      if (target.start_time === span.start && target.end_time === span.end) return
+      const result = await request<TranscriptSegment>(`/transcript-segments/${encodeURIComponent(target.id)}`, 'PUT', { ...bodyOf(target), start_time: span.start, end_time: span.end })
+      if (!result) { setPreview(null); return }
+      revised.current.set(target.id, result)
+      setSelected(current => current.includes(target.id) || current.includes(line.id) ? [result.id] : current)
+      replaced([target], [result])
+    })
+    chain.current = run.catch(() => {})
+    return run
   }
+  async function commitTiming(line: TranscriptSegment, edge: 'start' | 'end', value: number) {
+    const target = latest(line)
+    await commitSpan(line, { start: target.start_time, end: target.end_time, [edge]: value } as Span)
+  }
+
+  // Making a line bigger (or smaller) by key or button: every press shows at once, one save after a short pause.
+  const growing = useRef<{ line: TranscriptSegment; span: Span; timer: number } | null>(null)
+  function flushGrow() {
+    const pending = growing.current
+    if (!pending) return
+    window.clearTimeout(pending.timer)
+    growing.current = null
+    void commitSpan(pending.line, pending.span)
+  }
+  const flushLatest = useRef(flushGrow); flushLatest.current = flushGrow
+  useEffect(() => () => flushLatest.current(), [])
+  function grow(line: TranscriptSegment, by: number) {
+    if (draft) {
+      if (draft.kind === 'merge') return
+      const span = widenSpan({ start: draft.start, end: draft.end }, by)
+      setDraft({ ...draft, ...span })
+      return
+    }
+    const target = latest(line)
+    if (growing.current && latest(growing.current.line).id !== target.id) flushGrow()
+    const base = growing.current?.span ?? (preview && latestId(preview.id) === target.id ? preview.span : { start: target.start_time, end: target.end_time })
+    const span = widenSpan(base, by)
+    window.clearTimeout(growing.current?.timer)
+    growing.current = { line: target, span, timer: window.setTimeout(() => flushLatest.current(), 450) }
+    setPreview({ id: target.id, span })
+  }
+  /** The whole line moved to `span` (dragged on the graph). */
+  function move(line: TranscriptSegment, span: Span) {
+    setPreview({ id: latest(line).id, span })
+    return commitSpan(line, span)
+  }
+  // The preview leaves once the lines shown carry it (or nothing waits any more).
+  useEffect(() => {
+    if (!preview || growing.current) return
+    const id = latestId(preview.id)
+    const shown = lines.find(line => line.id === id)
+    if (shown && shown.start_time === preview.span.start && shown.end_time === preview.span.end) setPreview(null)
+  }, [lines, preview])
+  const spanOf = (line: TranscriptSegment): Span => preview && latestId(preview.id) === latest(line).id ? preview.span : { start: line.start_time, end: line.end_time }
 
   // What is being timed: the open draft, else the one selected line.
   const single = !draft && live.length === 1 ? lines.find(line => line.id === live[0]) || null : null
   const handles: Handles | null = draft
-    ? draft.kind === 'merge' ? null : { span: { start: draft.start, end: draft.end }, bounds: draft.kind === 'new' ? boundSpan : view, onCommit: (edge, value) => setDraft({ ...draft, [edge]: value }) }
-    : single ? { span: { start: single.start_time, end: single.end_time }, bounds: view, onCommit: (edge, value) => commitTiming(single, edge, value) } : null
+    ? draft.kind === 'merge' ? null : { id: draft.kind === 'edit' ? draft.id! : '__draft', span: { start: draft.start, end: draft.end }, bounds: draft.kind === 'new' ? boundSpan : view, onCommit: (edge, value) => setDraft({ ...draft, [edge]: value }), onMove: span => setDraft({ ...draft, ...span }) }
+    : single ? { id: single.id, span: spanOf(single), bounds: view, onCommit: (edge, value) => commitTiming(single, edge, value), onMove: span => move(single, span) } : null
 
   const bands = useMemo<Band[]>(() => {
     const result: Band[] = []
@@ -149,14 +212,14 @@ export function useLineEdits({ episodeId, lines, view, bounds, names, onChanged,
       if (draft?.kind === 'merge' && draft.ids.includes(line.id)) continue
       const editing = draft?.kind === 'edit' && draft.id === line.id
       const name = (line.character_context_id && names.get(line.character_context_id)) || line.speaker_label || 'Unknown speaker'
-      result.push({ id: line.id, span: editing ? { start: draft.start, end: draft.end } : { start: line.start_time, end: line.end_time }, color: speakerColor(name), selected: editing || live.includes(line.id), label: `${name}: ${line.text}` })
+      result.push({ id: line.id, span: editing ? { start: draft.start, end: draft.end } : spanOf(line), color: speakerColor(name), selected: editing || live.includes(line.id), label: `${name}: ${line.text}` })
     }
     if (draft && draft.kind !== 'edit') {
       const name = (draft.character_context_id && names.get(draft.character_context_id)) || draft.speaker_label || 'Unknown speaker'
       result.push({ id: '__draft', span: { start: draft.start, end: draft.end }, color: speakerColor(name), selected: true, label: draft.kind === 'new' ? 'New line' : 'Merged line' })
     }
     return result
-  }, [lines, live, draft, names])
+  }, [lines, live, draft, names, preview])
   const playable = draft ? { start: draft.start, end: draft.end } : live.length ? (() => { const picked = lines.filter(line => live.includes(line.id)); return { start: Math.min(...picked.map(line => line.start_time)), end: Math.max(...picked.map(line => line.end_time)) } })() : null
 
   function edit(line: TranscriptSegment) {
@@ -197,11 +260,17 @@ export function useLineEdits({ episodeId, lines, view, bounds, names, onChanged,
     const result = await request<TranscriptSegment[]>(`/transcript-segments/${encodeURIComponent(line.id)}/split`, 'POST', { at, left: { text: draft.text.slice(0, caret).trim() }, right: { text: draft.text.slice(caret).trim() } })
     if (result) { setDraft(null); setSelected([result[0].id]); replaced([line], result) }
   }
-  async function remove() {
-    const line = draft?.kind === 'edit' ? lines.find(item => item.id === draft.id) : null
-    if (!line) return
+  /** Deletes `target` (any line shown), else the line being edited; an Undo toast posts it back. */
+  async function remove(target?: TranscriptSegment) {
+    const first = target ? latest(target) : draft?.kind === 'edit' ? lines.find(item => item.id === draft.id) : null
+    if (!first) return
+    // A longer/shorter step still waiting for this line would write to a deleted line: drop it.
+    if (growing.current && latest(growing.current.line).id === first.id) { window.clearTimeout(growing.current.timer); growing.current = null; setPreview(null) }
+    await chain.current
+    const line = latest(first)
     if (await request(`/transcript-segments/${encodeURIComponent(line.id)}`, 'DELETE') === null) return
-    setDraft(null); setSelected([]); replaced([line], [])
+    setDraft(current => !current || (current.kind === 'edit' && current.id === line.id) || (current.kind === 'merge' && current.ids.includes(line.id)) ? null : current)
+    setSelected(current => current.filter(id => id !== line.id && id !== target?.id)); replaced([line], [])
     const undo = async () => { const back = await request<TranscriptSegment>(`/episodes/${encodeURIComponent(episodeId)}/transcript`, 'POST', bodyOf(line)); if (back) replaced([], [back]) }
     toast({ message: 'Line deleted.', tone: 'success', action: { label: 'Undo', run: () => void undo() } })
   }
@@ -211,5 +280,5 @@ export function useLineEdits({ episodeId, lines, view, bounds, names, onChanged,
   const picked = draft?.kind === 'merge' ? lines.filter(item => draft.ids.includes(item.id)) : []
   const mixedSpeakers = picked.some(item => item.character_context_id !== picked[0].character_context_id || item.speaker_label !== picked[0].speaker_label)
 
-  return { selected, setSelected, live, draft, setDraft, working, handles, bands, playable, canSplit, mixedSpeakers, edit, add, merge, save, split, remove }
+  return { selected, setSelected, live, draft, setDraft, working, handles, bands, playable, canSplit, mixedSpeakers, edit, add, merge, save, split, remove, grow, spanOf }
 }

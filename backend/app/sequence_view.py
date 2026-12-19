@@ -4,6 +4,8 @@ Everything is assembled from current data on every read: the cuts as they are no
 plan, shots and review, and for each shot whether what it was written from has changed since
 (``stale``). The download for other apps (contract ``sequence-v2``) is ``sequence_package``.
 """
+import re
+
 from . import db, sequence_compile, sequence_evidence as evidence, sequence_prompt, sequence_store as store, sequence_timeline, text_diff
 
 REQUEST_CHARS = 1000
@@ -120,7 +122,7 @@ def shot_result(row):
             'instruction': settings.get('instruction'), 'instruction_source': settings.get('instruction_source'), 'trigger': settings.get('trigger'),
             'reference_frame_source': settings.get('reference_frame_source'), 'reference_picture': settings.get('reference_picture'),
             'opening_picture': settings.get('opening_picture'), 'hidden_in_still': settings.get('hidden_in_still'),
-            'completed_by_app': settings.get('completed_by_app'),
+            'completed_by_app': settings.get('completed_by_app'), 'app_repairs': settings.get('app_repairs'),
             'assistant_summary': (settings.get('assistant_edit') or {}).get('summary')}
 
 
@@ -188,13 +190,42 @@ def result_view(row):
             'usage': settings.get('usage'), 'generation_seconds': settings.get('summary_generation_seconds')}
 
 
-def shot_views(current, pending=()):
-    """Planned shots with their written direction, staleness and queue state."""
+FAILURE_KINDS = (
+    ('returned an invalid analysis', 'check',
+     'The director answered, but every attempt broke one of the app\'s rules below, so nothing was saved. Writing it again sends the same '
+     'evidence; if it fails the same way, add an instruction that answers the rule, or ask the Assistant to write the shot.'),
+    ('Review the dialogue first', 'dialogue', 'The dialogue was not confirmed when this shot was due. Save the dialogue on the Dialogue tab, then write the shot.'),
+    ('fit the text model', 'context', 'The text server reported no room for this shot\'s evidence. Check the text engine, then write the shot again.'),
+    ('no longer part of the plan', 'plan', 'The plan changed while this shot waited.'),
+    ('Write the sequence bible first', 'bible', 'The bible was missing when this shot was due. Direct the sequence first.'),
+)
+
+
+def failure_view(failure, row, waiting):
+    """Why a shot's last attempt left no prompt: the failed job newer than the shot's current result, with a plain hint.
+
+    None while the shot is queued or running, or when a newer result was saved after the failure.
+    """
+    if not failure or waiting:
+        return None
+    if row and (row['created_at'] or '') >= (failure['finished_at'] or ''):
+        return None
+    error = failure['error']
+    kind, hint = next(((kind, hint) for needle, kind, hint in FAILURE_KINDS if needle in error), ('error', 'The step failed. Write the shot again; the error says what went wrong.'))
+    rules = error.split(' attempts: ', 1)[1] if kind == 'check' and ' attempts: ' in error else None
+    problems = [part.strip() for part in re.split(r'\(\d+\)\s*', rules) if part.strip()] if rules else []
+    return {'job_id': failure['job_id'], 'kind': kind, 'hint': hint, 'error': error, 'problems': problems,
+            'finished_at': failure['finished_at'], 'kept_previous': bool(row)}
+
+
+def shot_views(current, pending=(), failures=None):
+    """Planned shots with their written direction, staleness, queue state and, when the last attempt failed, why."""
     waiting = {job['shot_key']: job['status'] for job in pending if job.get('step') == 'shot'}
     views = []
     for shot in current['shots'] or []:
         row = current['shot_rows'].get(shot['key'])
         views.append({**shot, 'result': shot_result(row), 'stale': stale_reasons(current, shot, row), 'job': waiting.get(shot['key']),
+                      'failure': failure_view((failures or {}).get(shot['key']), row, waiting.get(shot['key'])),
                       'speakers': sequence_prompt.speakers(evidence.shot_dialogue(shot, current['bible'] or {}))})
     return views
 
@@ -248,8 +279,9 @@ def detail(sequence_id):
         jobs = store.recent_jobs(conn, sequence_id)
         compilation = compilation_view(conn, sequence, current, pending)
         following = next_cut_view(conn, sequence, current['cuts'])
+        failures = store.shot_failures(conn, sequence_id)
     cuts, timeline = current['cuts'], current['timeline']
-    shots = shot_views(current, pending)
+    shots = shot_views(current, pending, failures)
     return {'sequence': sequence_view(sequence, cuts, current['changed']),
             'cuts': [{'id': cut['id'], 'number': cut['number'], 't0': cut['t0'], 't1': cut['t1'], 'start_time': cut['start_time'], 'end_time': cut['end_time'],
                       'ready': cut['number'] not in current['missing']} for cut in timeline['cuts']] if timeline else [],

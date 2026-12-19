@@ -243,9 +243,7 @@ export function TargetFrames({ cutId, selection, error, projectId, detections, o
       {data?.job?.status === 'failed' && <p role="alert" className="flex items-start gap-2 rounded-lg border border-[#63363e] bg-[#2b191f] px-3 py-2 text-xs text-[#ffb6bc]"><XCircle size={14} className="mt-0.5 shrink-0" aria-hidden />{data.job.error || 'Detection failed.'}</p>}
       {run?.stale && <StaleNote reason={run.stale_reason === 'Frames were added; detect again'
         ? 'You added frames since these people were found. Detect again to find them on the new frames; your boxes and names on the other frames stay.'
-        : run.stale_reason === 'First-frame boxes changed; detect again'
-          ? 'The first-frame boxes changed since these people were found. Detect again: your boxes and names here stay as anchors.'
-          : "The cut's timing or evaluation changed since these people were found. Detect characters again; evaluating different frames removes them."} />}
+        : "The cut's timing or evaluation changed since these people were found. Detect characters again; evaluating different frames removes them."} />}
       {!run && !active && data && <p className="muted rounded-lg border border-dashed hairline px-3 py-3 text-center text-xs">No people found on these frames yet. Press Detect characters. The first frame's boxes set the order and the colours.</p>}
       {live && <div className="space-y-1.5 rounded-lg border hairline p-2" role="group" aria-label="People in this cut">
         <div className="flex flex-wrap items-center justify-between gap-2"><strong className="text-xs text-[#d5dbe5]">People · {visibleSlots.length}</strong>

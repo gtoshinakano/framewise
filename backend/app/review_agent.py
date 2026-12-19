@@ -403,7 +403,7 @@ def duplicate_colours(conn, cut_id):
 
 
 def _stale_target_runs(conn, cuts):
-    """Cuts whose Target-frames run an edit made out of date (first-frame boxes changed, frames added): detect again."""
+    """Cuts whose Target-frames run an edit made out of date (frames added; first-frame boxes never do, D38): detect again."""
     from . import target_characters
     found = []
     for cut in cuts:
@@ -869,7 +869,7 @@ def undo_edits(conn, decision):
         if snapshot(conn, table, target) != after:
             raise agent_log.UndoConflict('Changed since the agent edited it; undo would overwrite that change')
         conn.execute('UPDATE cuts SET no_characters=? WHERE id=?', (before['no_characters'], target))
-        structured_results.invalidate_detections(conn, target, reason='The cut’s character setting changed')
+        structured_results.invalidate_detections(conn, target, reason='The cut’s character setting changed', pictures=True)
         return
     if table == 'target_detection_runs':
         run = conn.execute('SELECT cut_id,frames_json,candidates_json FROM target_detection_runs WHERE id=?', (target,)).fetchone()
@@ -1029,7 +1029,7 @@ def _character_action(conn, ctx, action):
             raise Refused(f"Later frames show people ({', '.join(f'{k}: {v}' for k, v in later.items())}): a dark or empty first frame is not an "
                           "empty cut. Leave No characters off and name the people on the Target frames (surface targets).")
         conn.execute('UPDATE cuts SET no_characters=? WHERE id=?', (int(value), cut['id']))
-        structured_results.invalidate_detections(conn, cut['id'], reason='The cut’s character setting changed')
+        structured_results.invalidate_detections(conn, cut['id'], reason='The cut’s character setting changed', pictures=True)
         return _log(conn, ctx, kind=KIND_EDITS, table='cuts', target=cut['id'], before=before, after=snapshot(conn, 'cuts', cut['id']),
                     summary=f"Turned No characters {'on' if value else 'off'} for cut {cut['cut_index'] + 1}", why=action.get('why'))
     data, frame, boxes = first_frame(conn, cut['id'])
@@ -1088,7 +1088,7 @@ def _character_action(conn, ctx, action):
         before = snapshot(conn, 'character_detection_runs', data['id'])
         conn.execute('UPDATE character_detections SET box_json=?,gallery_status=NULL,gallery_note=NULL WHERE id=?', (json.dumps(new), box['id']))
         conn.execute('DELETE FROM character_detection_embeddings WHERE detection_id=?', (box['id'],))
-        structured_results.opening_box_edited(conn, data['id'], 'first')
+        structured_results.opening_box_edited(conn, data['id'], 'first', changed=False)  # the same person: nothing is stale
         return _log(conn, ctx, kind=KIND_EDITS, table='character_detection_runs', target=data['id'], before=before,
                     after=snapshot(conn, 'character_detection_runs', data['id']), why=action.get('why'), summary=f'Moved first-frame box {label}')
     raise Refused(f"Unknown characters action '{do}'; use name, confirm, remove, add, resize or no_characters")

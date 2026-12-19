@@ -309,7 +309,11 @@ BANNED = (
     (re.compile(r'\b\d{2}:\d{2}(?:\.\d+)?\b'), 'contains a timecode; the app writes the times'),
 )
 DEPTH = re.compile(r'\b(?:fore|mid|back)ground\b|\bmid-ground\b|\bmiddle ground\b', re.IGNORECASE)
-SCREEN_SIDE = re.compile(r'\b(?:left|right|cent(?:re|er))\b', re.IGNORECASE)
+# "centered", "centred", "central" and "middle of the frame" are screen positions too: the plain \bcenter\b missed
+# "centered", the word the model writes for a single person, and rejected correct answers three times per shot.
+SCREEN_SIDE = re.compile(r'\b(?:left|right|cent(?:re|red|er|ered|ral|rally)|middle)\b', re.IGNORECASE)
+# The app's own repair of a continuity note: it speaks of shots, and "cut" there always means the shot change.
+CUT_WORD = re.compile(r'\b(cut)(s?)\b', re.IGNORECASE)
 
 
 def _object(properties, required=None):
@@ -839,6 +843,59 @@ def _snap_to_reference(beats, at, errors):
     return [*beats[:position], {**beats[position], 'end': at}, *beats[position + 1:]], moved
 
 
+def _join_actions(first, second):
+    first = first.rstrip().rstrip('.;,')
+    return f'{first}; then {second}' if first else second
+
+
+def _fold_beats(raw, duration, gap, limit, keep=None):
+    """Fold beats the app would reject on timing into their neighbours: ``(beats, notes)``.
+
+    A beat that ends no more than ``gap`` after the one before it (a change faster than a beat) joins the next beat,
+    and while there are more than ``limit`` beats the shortest joins its neighbour; the actions are kept, in order, so
+    nothing the director wrote is lost. The last beat (it ends at the shot's length) and the reference keyframe's edge
+    ``keep`` never move. Only a model's answer is folded; an answer with a malformed beat is left to the validator.
+    """
+    if not raw or any(not isinstance(beat, dict) or not _seconds(beat.get('end')) or not _str(beat.get('action')) or beat['end'] > duration + 0.5 for beat in raw):
+        return raw, []
+    beats = [{'end': float(beat['end']), 'action': _str(beat['action']), 'number': number} for number, beat in enumerate(raw, 1)]
+    if abs(beats[-1]['end'] - duration) <= SHOT_END_SLACK:
+        beats[-1]['end'] = duration  # as the validator reads it
+    fixed = lambda index, items: index == len(items) - 1 or (keep is not None and abs(items[index]['end'] - keep) < 0.0005)
+    notes, kept, carried = [], [], None
+    for index, beat in enumerate(beats):
+        beat = dict(beat)
+        if carried:
+            beat['action'] = _join_actions(carried['action'], beat['action'])
+            carried = None
+        start = kept[-1]['end'] if kept else 0.0
+        if beat['end'] > start + gap:
+            kept.append(beat)
+            continue
+        if not fixed(index, beats):
+            notes.append(f"beat {beat['number']} (ending at {beat['end']:g} s, no more than {gap:g} s after the one before) was folded into the next beat")
+            carried = beat
+            continue
+        # The last beat or the reference edge stays: the beats before it give way.
+        while kept and beat['end'] <= kept[-1]['end'] + gap and not (keep is not None and abs(kept[-1]['end'] - keep) < 0.0005):
+            folded = kept.pop()
+            notes.append(f"beat {folded['number']} (ending at {folded['end']:g} s) was folded into beat {beat['number']}, which keeps its end")
+            beat['action'] = _join_actions(folded['action'], beat['action'])
+        kept.append(beat)
+    while len(kept) > limit:
+        starts = [0.0, *(beat['end'] for beat in kept[:-1])]
+        movable = [(kept[index]['end'] - starts[index], index) for index in range(len(kept) - 1) if not fixed(index, kept)]
+        if not movable:
+            break
+        _, index = min(movable)
+        folded = kept.pop(index)
+        notes.append(f"beat {folded['number']} was folded into the next beat: the shot holds at most {limit} beats")
+        kept[index]['action'] = _join_actions(folded['action'], kept[index]['action'])
+    if not notes:
+        return raw, []
+    return [{'end': beat['end'], 'action': beat['action']} for beat in kept], notes
+
+
 def _covers(ranges, duration):
     """True when time ranges together cover ``[0, duration]``."""
     reach = 0.0
@@ -903,7 +960,7 @@ def _voices(output, shot, dialogue, subjects, errors):
     return voices
 
 
-def validate_shot(output, shot, bible, roster, scenario, dialogue, generated=False, reference=None, hidden=()):
+def validate_shot(output, shot, bible, roster, scenario, dialogue, generated=False, reference=None, hidden=(), lenient=False):
     """Check and normalise one shot's direction, render it and apply the H3 format rules.
 
     ``roster`` are the named characters of the covered cuts and ``dialogue`` the resolved lines of the
@@ -914,6 +971,12 @@ def validate_shot(output, shot, bible, roster, scenario, dialogue, generated=Fal
     ``output`` is never read; a model's answer with a reference must describe it in ``reference_line``.
     A model's still never dresses a character with a sheet, never looks into the camera outside a point-of-view
     shot and never describes the people in ``hidden`` (``sequence_evidence.opening_visibility``).
+
+    A model's answer is repaired where the app can do it without guessing, instead of spending another attempt:
+    beats closer than a beat apart (or more than the shot holds) are folded into their neighbours and "cut" in a
+    continuity note becomes "shot". The repairs come back in ``content['app_repairs']`` (the caller moves them to
+    the result's settings). ``lenient`` (the last resort after every attempt was rejected) leaves out the wording
+    checks of the still's placement (``SOFT_CHECKS``), so a usable prompt is saved with a note instead of thrown away.
     """
     if not isinstance(output, dict):
         _fail(['The answer must be one JSON object'])
@@ -956,6 +1019,10 @@ def validate_shot(output, shot, bible, roster, scenario, dialogue, generated=Fal
     snapped = None
     if generated and landing == 'edge':
         raw, snapped = _snap_to_reference(raw, reference['at'], errors)
+    repairs = []
+    if generated:
+        raw, repairs = _fold_beats(raw, duration, gap, sequence_prompt.beat_limit(duration, reference_edge=landing == 'edge'),
+                                   keep=reference['at'] if landing == 'edge' else None)
     for number, beat in enumerate(raw, 1):
         end = beat.get('end') if isinstance(beat, dict) else None
         if not _seconds(end) or not _str(beat.get('action')):
@@ -993,6 +1060,11 @@ def validate_shot(output, shot, bible, roster, scenario, dialogue, generated=Fal
     content['voices'] = _voices(output, shot, dialogue, content['subjects'], errors)
     continuity = output.get('continuity') if isinstance(output.get('continuity'), dict) else {}
     content['continuity'] = {key: _str(continuity.get(key)) for key in ('from_previous', 'to_next')}
+    if generated:
+        for key, value in content['continuity'].items():
+            if CUT_WORD.search(value):
+                content['continuity'][key] = CUT_WORD.sub(lambda match: ('Shot' if match.group(1)[0].isupper() else 'shot') + match.group(2), value)
+                repairs.append(f'"cut" in continuity.{key} was changed to "shot"')
     content['open_questions'] = _strings(output.get('open_questions'), 8)
     if scenario and not content['scenario_anchors']:
         errors.append('"scenario_anchors" is empty: give 3 to 5 visible features of the place, because the shot receives its scenario picture')
@@ -1011,7 +1083,7 @@ def validate_shot(output, shot, bible, roster, scenario, dialogue, generated=Fal
         found = h3_prompt.style_words(value)
         if found:
             errors.append(f'{field} {h3_prompt.style_error(found)}; call the result "the video" or "the shot"')
-    if generated and content['still']['placement']:
+    if generated and content['still']['placement'] and not lenient:
         errors.extend(_layer_problems(content['still']['placement'], content['subjects'], roster))
     if generated:
         errors.extend(_still_problems(content['still'], roster, hidden))
@@ -1020,6 +1092,8 @@ def validate_shot(output, shot, bible, roster, scenario, dialogue, generated=Fal
     _, verdict, _ = sequence_prompt.build(shot, content, bible, roster, scenario, dialogue)
     if not verdict['ok']:
         _fail([error.replace('detailed_description has', 'shot_line, framing_lock, light and beats together have') for error in verdict['errors']])
+    if repairs:
+        content['app_repairs'] = repairs
     return content
 
 

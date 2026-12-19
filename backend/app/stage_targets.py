@@ -7,7 +7,7 @@ Read-only and free of FastAPI. An episode goes through these stages, each starte
   ``batch_runs`` (this module reports them). It is done once a Run Multiple Prepare finished (or, before D37, an agent run
   with purpose ``prepare``); after that it never runs again and only ``prepare_cuts`` touches its work.
 * **prepare_cuts**: cuts whose boundaries changed after Prepare (no first-frame detection of their current boundaries) and
-  cuts whose Target frames run is missing or stale (selection changed, frames added, first-frame boxes changed).
+  cuts whose Target frames run is missing or stale (selection changed, frames added; a first-frame box edit never makes it stale, D38).
 * **evaluate**: visual analysis, beats and the consistency review, each for its *targets*: a result missing or stale, and
   the cut's inputs settled with no open inbox item (``cut_readiness``, ``progress.held`` of ``review_report``).
 * **results**: "Your answers" (the M4 agent) and Cut summaries, only when the profile turns them on (``fw results``).

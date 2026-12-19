@@ -45,13 +45,13 @@ export function rulerStep(duration: number) {
 }
 
 export type Tone = 'good' | 'busy' | 'warn' | 'bad' | 'idle'
-export type ShotStatus = { key: 'writing' | 'queued' | 'missing' | 'errors' | 'stale' | 'ready'; label: string; tone: Tone }
+export type ShotStatus = { key: 'writing' | 'queued' | 'missing' | 'failed' | 'errors' | 'stale' | 'ready'; label: string; tone: Tone }
 
 /** What a shot needs next, most urgent first: a running job, a missing prompt, format errors, stale inputs. */
 export function shotStatus(shot: SequenceShot): ShotStatus {
   if (shot.job === 'running') return { key: 'writing', label: 'Writing', tone: 'busy' }
   if (shot.job === 'queued') return { key: 'queued', label: 'Queued', tone: 'busy' }
-  if (!shot.result) return { key: 'missing', label: 'Not written', tone: 'idle' }
+  if (!shot.result) return shot.failure ? { key: 'failed', label: 'Failed', tone: 'bad' } : { key: 'missing', label: 'Not written', tone: 'idle' }
   if (!shot.result.check?.ok) return { key: 'errors', label: 'Format errors', tone: 'bad' }
   if (shot.stale.length) return { key: 'stale', label: 'Stale', tone: 'warn' }
   return { key: 'ready', label: 'Ready', tone: 'good' }
@@ -71,7 +71,12 @@ export function staleText(reasons: StaleReason[]) {
 }
 
 /** ``stale``: written shots whose inputs changed and that nothing is writing now (what Write stale shots queues). */
-export type Progress = { shots: number; written: number; ready: number; needWriting: number; stale: number; running: number; queued: number; step: string | null }
+/** A shot whose last attempt failed and that has no usable prompt (none, stale or failing the format check): what "Retry failed shots" writes. */
+export function needsRetry(shot: SequenceShot) {
+  return !!shot.failure && !shot.job && (!shot.result || shot.stale.length > 0 || !shot.result.check?.ok)
+}
+
+export type Progress = { shots: number; written: number; ready: number; needWriting: number; stale: number; failed: number; running: number; queued: number; step: string | null }
 
 export function progress(detail: SequenceDetail): Progress {
   const statuses = detail.shots.map(shotStatus)
@@ -79,7 +84,8 @@ export function progress(detail: SequenceDetail): Progress {
   const current = active.find(job => job.status === 'running') || active[0]
   return {
     shots: detail.shots.length, written: detail.shots.filter(shot => shot.result).length, ready: statuses.filter(status => status.key === 'ready').length,
-    needWriting: statuses.filter(status => status.key === 'missing' || status.key === 'errors' || status.key === 'stale').length,
+    needWriting: statuses.filter(status => status.key === 'missing' || status.key === 'failed' || status.key === 'errors' || status.key === 'stale').length,
+    failed: detail.shots.filter(needsRetry).length,
     stale: detail.shots.filter(shot => shot.result && shot.stale.length > 0 && !shot.job).length,
     running: active.filter(job => job.status === 'running').length, queued: active.filter(job => job.status === 'queued').length,
     step: current ? current.step : null,
@@ -101,6 +107,7 @@ export function stage(detail: SequenceDetail): { key: Stage; hint: string } {
   if (detail.missing.length) return { key: 'analyse', hint: `Cut${detail.missing.length > 1 ? 's' : ''} ${detail.missing.join(', ')} need complete first-frame analysis, keyframes and performance beats before directing.` }
   if (detail.sequence.cuts_changed || detail.plan_problems.length) return { key: 'redirect', hint: detail.plan_problems[0] || 'The cuts changed since this sequence was directed. Direct it again.' }
   if (!detail.bible || !detail.plan) return { key: 'direct', hint: 'Direct the sequence: the director writes the bible and the shot plan, then waits for you.' }
+  if (counts.failed) return { key: 'write', hint: `${counts.failed} shot${counts.failed > 1 ? 's' : ''} failed to write: open ${counts.failed > 1 ? 'them' : 'it'} on the Shots tab to see why. Retrying writes only ${counts.failed > 1 ? 'those' : 'that one'}; nothing else turns stale.` }
   if (counts.needWriting) return { key: 'write', hint: counts.written ? `${counts.needWriting} shot${counts.needWriting > 1 ? 's' : ''} need writing.` : 'Review the bible and the plan, then write the shot prompts.' }
   return { key: 'ready', hint: 'Every shot has a current prompt. The sequence is ready to download.' }
 }

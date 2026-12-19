@@ -41,7 +41,19 @@ test('the stage follows the two-click flow', () => {
   assert.equal(stage(detail({ sequence: { cuts_changed: false, cuts_missing: true } })).key, 'recreate')
   assert.equal(stage(detail()).key, 'ready')
   assert.deepEqual(progress(detail({ shots: [shot(1), shot(2, { result: null })], jobs: [{ status: 'queued', step: 'shot' }] })),
-    { shots: 2, written: 1, ready: 1, needWriting: 1, stale: 0, running: 0, queued: 1, step: 'shot' })
+    { shots: 2, written: 1, ready: 1, needWriting: 1, stale: 0, failed: 0, running: 0, queued: 1, step: 'shot' })
+})
+
+test('a shot whose last attempt failed says so, counts once and leads the stage hint', () => {
+  const failure = { job_id: 'j', kind: 'check', hint: 'h', error: 'e', problems: ['p'], finished_at: null, kept_previous: false }
+  const failed = shot(2, { result: null, failure })
+  assert.equal(shotStatus(failed).key, 'failed')
+  assert.equal(shotStatus({ ...failed, job: 'queued' }).key, 'queued')
+  const counts = progress(detail({ shots: [shot(1), failed, shot(3, { result: null })] }))
+  assert.deepEqual([counts.failed, counts.needWriting], [1, 2])
+  assert.match(stage(detail({ shots: [shot(1), failed] })).hint, /^1 shot failed to write/)
+  // An earlier prompt that is still current needs no retry; the failure is only shown.
+  assert.equal(progress(detail({ shots: [shot(1, { failure: { ...failure, kept_previous: true } })] })).failed, 0)
 })
 
 test('only written, stale shots that nothing is writing count for Write stale shots', () => {

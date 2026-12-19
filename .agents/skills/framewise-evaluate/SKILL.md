@@ -16,9 +16,10 @@ scripts/fw evaluate EP [RANGE]                    # visual → beats → consist
 scripts/fw evaluate EP [RANGE] --only visual      # one step only (visual | beats | consistency); --only visual queues no beats
 ```
 
-**A target** is a cut whose result is missing or stale *and* whose inputs are settled: first-frame boxes named or
-strongly matched, target frames reviewed, the earlier result current, and **no open inbox item** on the cut (box, person
-and target-frame questions hold visual and after; a voice question holds beats and after). Line state alone never holds a
+**A target** is a cut whose result is missing or stale *and* whose inputs are settled: for visual analysis, first-frame
+boxes named or strongly matched and target frames reviewed; for every step, the earlier result current and **no open inbox
+item** on the cut that holds the step (box, person and target-frame questions hold visual only; a voice question holds beats
+and the consistency review). Unconfirmed labels and unreviewed target frames never hold beats or the consistency review. Line state alone never holds a
 cut: speakers hold only through the voice questions Prepare asked once. A cut already evaluated and current is never a
 target. A cut the person fixed becomes a target on its own because the fix made its results stale. Held cuts are listed
 with their reasons and a link each; they are never queued, and the rest of the episode is evaluated anyway.

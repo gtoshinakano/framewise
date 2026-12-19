@@ -5,7 +5,7 @@ import json
 import unittest
 
 import tests.test_analysis as analysis_tests
-from app import db, structured_results
+from app import analysis_context, db, structured_results
 
 KINDS = ('initial_frame', 'keyframe_analysis', 'performance_beats', 'consistency_summary')
 
@@ -42,11 +42,59 @@ class StaleRulesTest(unittest.TestCase):
     def test_first_frame_box_edits_never_stale_the_first_frame_description(self):
         self.results()
         with db.connect() as conn:
-            structured_results.invalidate_detections(conn, 'c1')
-        self.assertEqual(set(self.stale()), {'c1-keyframe_analysis', 'c1-performance_beats', 'c1-consistency_summary', 'c1-summary'})
-        with db.connect() as conn:
             structured_results.invalidate_cut_timing(conn, ['c1'])
         self.assertEqual(self.stale()['c1-initial_frame'], 'Cut timing changed')
+
+    def test_first_frame_people_stale_only_the_texts_that_read_the_boxes(self):
+        """2026-12-19 (user): keyframes and beats keep their state when the first frame's people change."""
+        self.results()
+        with db.connect() as conn:
+            structured_results.invalidate_detections(conn, 'c1')
+        self.assertEqual(set(self.stale()), {'c1-consistency_summary', 'c1-summary'})
+
+    def test_target_frames_and_the_character_setting_stale_the_keyframes_and_after(self):
+        everything = {'c1-keyframe_analysis', 'c1-performance_beats', 'c1-consistency_summary', 'c1-summary'}
+        for call in (lambda conn: structured_results.invalidate_detections(conn, 'c1', target=True),
+                     lambda conn: structured_results.invalidate_detections(conn, 'c1', reason='The cut’s character setting changed', pictures=True)):
+            with self.subTest():
+                with db.connect() as conn:
+                    conn.execute('DELETE FROM analysis_results')
+                self.results()
+                with db.connect() as conn:
+                    call(conn)
+                self.assertEqual(set(self.stale()), everything)
+
+    def test_a_running_picture_job_restarts_only_when_who_is_on_the_frames_changes(self):
+        """2026-12-19 (user): a confirmed name, a moved box, a reviewed frame or edited notes keep a running GPU job's result."""
+        def item(label='ann', source='auto', box=(1, 1, 9, 9), notes='', slot_label='ann', target_box=(2, 2, 8, 8), reviewed=False):
+            return {'stages': ['initial_frame', 'keyframe_analysis'], 'base_result_ids': {}, 'character_references': [], 'selection_key': 'k',
+                    'context': {'cut': {'id': 'c1', 'start_time': 0, 'end_time': 2},
+                                'character_detections': {'run_id': 'r1', 'detections': [
+                                    {'id': 'd1', 'position': 'first', 'box': list(box), 'character_context_id': label, 'label_source': source}]},
+                                'context_items': [{'id': 'ann', 'kind': 'character', 'title': 'Ann', 'content': notes}]},
+                    'target_run': {'id': 't1', 'review_version': 2 if reviewed else 1,
+                                   'frames': [{'ordinal': 4, 'review': {'reviewed': reviewed}}],
+                                   'slots': [{'slot': 1, 'character_context_id': slot_label, 'label_source': 'manual' if reviewed else 'auto', 'ignored': False}],
+                                   'detections': [{'id': 'x1', 'frame_ordinal': 4, 'slot': 1, 'box': list(target_box), 'source': 'manual' if reviewed else 'auto'}]}}
+        stamp = lambda **changes: analysis_context.visual_fingerprint(None, {'gathered': item(**changes)})
+        same = [{'source': 'manual'}, {'box': (2, 2, 8, 8)}, {'notes': 'New details.'}, {'target_box': (3, 3, 7, 7)}, {'reviewed': True}]
+        for change in same:
+            with self.subTest(change=change):
+                self.assertEqual(stamp(**change), stamp())
+        for change in ({'label': 'bob'}, {'slot_label': 'bob'}):
+            with self.subTest(change=change):
+                self.assertNotEqual(stamp(**change), stamp())
+
+    def test_a_confirmed_or_moved_first_frame_box_stales_nothing(self):
+        self.results()
+        with db.connect() as conn:
+            conn.execute("""INSERT INTO character_detection_runs(id,cut_id,cut_start,cut_end,frames_json,model_id)
+                SELECT 'r1',id,start_time,end_time,'[]','m' FROM cuts WHERE id='c1'""")
+            structured_results.opening_box_edited(conn, 'r1', 'first', changed=False)
+        self.assertEqual(self.stale(), {})
+        with db.connect() as conn:
+            structured_results.opening_box_edited(conn, 'r1', 'first')
+        self.assertEqual(set(self.stale()), {'c1-consistency_summary', 'c1-summary'})
 
     def test_marks_the_rules_forbid_are_cleared_once(self):
         self.results('Episode subtitles changed')

@@ -52,7 +52,7 @@ FILTERS = {
                           lambda r: _state(r, 'keyframes') in ('missing', 'stale')),
     'keyframes_stale': ('a keyframe selection exists, but for other boundaries', lambda r: _state(r, 'keyframes') == 'stale'),
     'target_frames_missing': ('Target frames never detected', lambda r: _state(r, 'target_frames') == 'missing'),
-    'target_frames_stale': ('Target frames out of date (cut, frames or first-frame boxes changed): detect again',
+    'target_frames_stale': ('Target frames out of date (cut or frames changed): detect again',
                             lambda r: _state(r, 'target_frames') == 'stale'),
     'target_frames_review': ('Target frames with flagged frames or unnamed colours',
                              lambda r: bool((r.get('target_frames') or {}).get('review') or (r.get('target_frames') or {}).get('unnamed'))),

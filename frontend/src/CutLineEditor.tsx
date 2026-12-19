@@ -114,8 +114,8 @@ export function CutLineEditor({ cut, waveform, transcript, hasAudio, preparing, 
       <span className="muted truncate text-[10px] tabular-nums" title="The part of the audio shown above">{stamp(view.start)} → {stamp(view.end)}</span>
     </div>
     <TranscriptLines cut={cut} lines={lines} characters={characters} names={names} selected={live} onSelect={setSelected} draft={draft} onDraft={setDraft} busy={busy || edits.working} time={playhead}
-      onEdit={edits.edit} onSave={() => void edits.save()} onCancel={() => setDraft(null)} onDelete={() => void edits.remove()} onSplit={caret => void edits.split(caret)} canSplit={edits.canSplit} onMerge={edits.merge} onAdd={() => edits.add(playhead)} onAssign={onAssign} newCard={newCard} onConfirm={onConfirm}
+      onEdit={edits.edit} onSave={() => void edits.save()} onCancel={() => setDraft(null)} onDelete={() => void edits.remove()} onRemove={line => void edits.remove(line)} onSplit={caret => void edits.split(caret)} canSplit={edits.canSplit} onMerge={edits.merge} onAdd={() => edits.add(playhead)} onAssign={onAssign} newCard={newCard} onConfirm={onConfirm}
       onIdentify={() => requestSpeakerReview(live[0] ?? lines.find(speakerOpen)?.id ?? null)}
-      hint={edits.mixedSpeakers ? 'These lines have different speakers: pick who speaks the merged line.' : 'Click a line to see its range above; double-click to edit; drag across lines to select several. Lines may extend beyond the cut.'} />
+      hint={edits.mixedSpeakers ? 'These lines have different speakers: pick who speaks the merged line.' : 'Click a line to see its range above (drag it there to move it); click its words to edit them, Enter saves; drag across lines to select several. Lines may extend beyond the cut.'} />
   </div>
 }

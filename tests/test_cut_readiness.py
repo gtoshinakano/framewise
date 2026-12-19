@@ -63,6 +63,20 @@ class CutReadinessTest(unittest.TestCase):
         ready = self.ready()
         self.assertTrue(ready['may_visual'] and ready['may_beats'] and ready['may_consistency'])
 
+    def test_unconfirmed_labels_and_unapproved_target_frames_never_hold_beats_or_the_review(self):
+        """2026-12-19 (user): they are right most of the time; the person fixes a wrong one when they see it."""
+        self.sql("INSERT INTO character_detections(id,run_id,position,box_json) VALUES ('d2','r1','first','{}')")
+        self.sql("UPDATE target_detection_runs SET frames_json=? WHERE id='t1'", (json.dumps([{'ordinal': 1, 'review': {'flags': {}}}, {'ordinal': 40, 'review': {'flags': {'low_match': [1]}}}]),))
+        self.sql("INSERT INTO target_slots(run_id,slot,origin,character_context_id) VALUES ('t1',1,'opening','ann')")
+        self.sql("INSERT INTO target_detections(id,run_id,frame_ordinal,slot,box_json) VALUES ('x1','t1',1,1,'{}'),('x40','t1',40,1,'{}')")
+        with db.connect() as conn:
+            for kind in ('box_label', 'new_person', 'target_frame'):
+                agent_log.escalate(conn, episode_id='e', kind=kind, group_key=f'{kind}:c1', question='?', cut_ids=['c1'])
+        ready = self.ready()
+        self.assertFalse(ready['may_visual'])
+        self.assertTrue(ready['may_beats'] and ready['may_consistency'])
+        self.assertEqual((ready['held']['beats'], ready['held']['consistency']), ([], []))
+
     def test_a_strong_gallery_match_counts_as_settled(self):
         self.sql("UPDATE character_detections SET candidates_json=? WHERE id='d1'", (json.dumps([{'character_id': 'ann', 'score': 0.96}, {'character_id': 'bob', 'score': 0.85}]),))
         self.assertTrue(self.ready()['may_beats'])
@@ -154,7 +168,7 @@ class CutReadinessTest(unittest.TestCase):
     def test_the_review_report_lists_the_held_cuts_per_step(self):
         held = TestClient(app).get('/api/episodes/e/review').json()['progress']['held']
         self.assertEqual([item['cut'] for item in held['visual']], [1])
-        self.assertEqual([item['cut'] for item in held['beats']], [1])  # c2's low line alone holds nothing (D37)
+        self.assertEqual(held['beats'], [])  # c1's unconfirmed label holds the visual step only; c2's low line nothing (D37)
         self.assertEqual(held['target_frames'][0]['reasons'], ['box 1 label not confirmed (Ann 0.97, lead 0.04)'])
 
     def test_keyframes_queue_beats_only_as_the_job_asks(self):

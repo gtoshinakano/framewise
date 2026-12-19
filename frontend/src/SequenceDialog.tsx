@@ -12,7 +12,7 @@ import { CopyButton, copyText } from './Markdown'
 import { outfitsOf } from './outfitView'
 import { StaleChip } from './RunUi'
 import { sequenceApi, shotFrameUrl, type Bible, type BoundaryChoice, type Delivery, type RunStep, type SequenceBoundary, type SequenceDetail, type SequenceShot, type ShotDialogue, type ShotHistory, type ReferenceLanding, type ShotKeyframes, type ShotReference } from './sequenceApi'
-import { boundaryChoices, changeAt, changeSize, clock, deciderLabel, DELIVERIES, deliveryLabel, edgeTags, hasOwnVoices, issueInstruction, issuesFor, progress, promptSections, referenceChange, referenceLabel, referenceLanding, referenceNote, revisionLabel, shotStatus, speakerRanges, stage, staleText, timecode, timecodeSegments, versionNote, type Tone } from './sequenceView'
+import { boundaryChoices, changeAt, changeSize, clock, deciderLabel, DELIVERIES, deliveryLabel, edgeTags, hasOwnVoices, issueInstruction, issuesFor, needsRetry, progress, promptSections, referenceChange, referenceLabel, referenceLanding, referenceNote, revisionLabel, shotStatus, speakerRanges, stage, staleText, timecode, timecodeSegments, versionNote, type Tone } from './sequenceView'
 
 type Tab = 'dialogue' | 'direction' | 'shots' | 'assistant'
 const TONES: Record<Tone, string> = { good: 'bg-[#173a2b] text-[#9ff0c8]', busy: 'bg-[#2b2442] text-[#d6c8ff]', warn: 'bg-[#4a3a17] text-[#ffd59a]', bad: 'bg-[#3d2025] text-[#ffaaa7]', idle: 'bg-[#262b35] text-[#aeb5c1]' }
@@ -136,7 +136,8 @@ export default function SequenceDialog({ projectId, sequenceId, episodeId, proxy
         <span className="ml-auto flex flex-wrap items-center gap-2">
           {(where.key === 'directing' || where.key === 'writing' || where.key === 'compiling') && <button type="button" className="btn btn-quiet !px-3 !py-1.5 !text-xs" disabled={!!working} onClick={() => void act('cancel', () => sequenceApi.cancel(sequenceId))}><Square size={12} /> Stop</button>}
           {where.key === 'review' && <button type="button" className="btn btn-primary !px-3 !py-1.5 !text-xs" onClick={() => setTab('dialogue')}><Check size={13} /> Review dialogue</button>}
-          {['direct', 'redirect', 'directing', 'analyse'].includes(where.key) && <button type="button" className="btn btn-primary !px-3 !py-1.5 !text-xs" disabled={!!working} onClick={() => void run('direct')} title="Queue the sequence bible and shot plan"><WandSparkles size={13} /> Direct sequence</button>}
+          {['direct', 'redirect', 'directing', 'analyse'].includes(where.key) && <button type="button" className="btn btn-primary !px-3 !py-1.5 !text-xs" disabled={!!working} onClick={() => { if (confirmRedirect(counts.written)) void run('direct') }} title={counts.written ? `Writes the bible and the plan again; the ${counts.written} written shot prompts turn stale` : 'Queue the sequence bible and shot plan'}><WandSparkles size={13} /> Direct sequence</button>}
+          {counts.failed > 0 && <button type="button" className="btn btn-primary !px-3 !py-1.5 !text-xs" disabled={!!working} onClick={() => void run('shots', { shot_keys: shots.filter(needsRetry).map(shot => shot.key) })} title="Writes only the shots whose last attempt failed; every other shot stays as it is"><RefreshCw size={12} /> Retry failed shots ({counts.failed})</button>}
           {(counts.needWriting > 0 || where.key === 'directing') && <button type="button" className="btn btn-primary !px-3 !py-1.5 !text-xs" disabled={!!working} onClick={() => void run('shots')} title="Writes missing and stale prompts and those failing the format check"><Sparkles size={13} /> Write shot prompts</button>}
           {counts.stale > 0 && counts.stale !== counts.needWriting && <button type="button" className="btn btn-quiet !px-3 !py-1.5 !text-xs" disabled={!!working} onClick={() => void run('shots', { stale_only: true })} title="Rewrites only the written prompts that are stale; missing shots and format errors are left alone"><RefreshCw size={12} /> Write stale shots ({counts.stale})</button>}
           {detail.shots.some(shot => shot.result && shot.stale.length > 0) && <button type="button" className="btn btn-quiet !px-3 !py-1.5 !text-xs" disabled={!!working} onClick={() => void act('ready', () => sequenceApi.markReady(sequenceId))} title="Keep the written prompts as they are and stop marking them stale"><Check size={12} /> Mark stale shots ready</button>}
@@ -155,6 +156,24 @@ export default function SequenceDialog({ projectId, sequenceId, episodeId, proxy
       </>}
     </div>
   </div></PlayerProvider>
+}
+
+/** Directing again rewrites the bible and the plan, which every written shot prompt was written from: say so before it costs the GPU time. */
+function confirmRedirect(written: number) {
+  return !written || window.confirm(`Direct the sequence again?\n\nThe bible and the shot plan are written again, so all ${written} written shot prompts turn stale and must be written again. `
+    + 'If only some shots failed, use “Retry failed shots” instead: it writes just those.')
+}
+
+/** Why the last attempt at a shot left no prompt, and what to do; the rules the director's answers broke are listed as they were. */
+function FailureNote({ shot }: { shot: SequenceShot }) {
+  const failure = shot.failure
+  if (!failure) return null
+  return <div role="status" className="shrink-0 rounded-lg border border-[#63363e] bg-[#2b191f] p-3 text-xs leading-5 text-[#ffb6bc]">
+    <p className="mb-1 flex items-center gap-1.5 font-semibold"><AlertTriangle size={13} /> {failure.kept_previous ? `The last rewrite failed; the prompt below is the earlier version${shot.stale.length ? '' : ', still current'}` : 'Not written: the last attempt failed'}{failure.finished_at ? <span className="muted font-normal"> · {failure.finished_at}</span> : null}</p>
+    <p className="text-[#e8ebf1]">{failure.hint}</p>
+    {failure.problems.length > 0 ? <ul className="mt-1.5 list-disc space-y-1 pl-5">{failure.problems.map((problem, index) => <li key={index}>{problem}</li>)}</ul>
+      : <p className="mt-1.5 font-mono text-[11px]">{failure.error}</p>}
+  </div>
 }
 
 type Act = (label: string, action: () => Promise<SequenceDetail | unknown>) => Promise<boolean>
@@ -434,6 +453,7 @@ function ShotDetail({ detail, shot, proxyReady, showFrame, onShowFrame, takePend
       </div>
     </div>
 
+    <FailureNote shot={shot} />
     {shot.speakers.length > 0 && <VoicesPanel detail={detail} shot={shot} working={working} act={act} />}
     {shot.stale.length > 0 && <div className="flex shrink-0 items-start gap-3 rounded-lg bg-[#4a3a17] p-2.5 text-xs leading-5 text-[#ffd59a]"><p className="flex-1">{staleText(shot.stale)}</p>
       {shot.result && <button type="button" className="btn btn-quiet !px-2.5 !py-1 !text-[11px]" disabled={working} onClick={() => void act('ready', () => sequenceApi.markReady(detail.sequence.id, shot.key))} title="Keep this prompt as it is and stop marking it stale"><Check size={12} /> Mark ready</button>}</div>}
@@ -461,6 +481,8 @@ function ShotDetail({ detail, shot, proxyReady, showFrame, onShowFrame, takePend
       <div className="p-4">
         {!result ? <p className="muted text-xs leading-5">{shot.job ? 'The director is writing this shot…' : 'This shot has no prompt yet. “Write shot prompts” writes every missing shot; the button below writes only this one.'}</p> : <>
           {note && <p className="mb-3 border-l-2 border-[#e0a96d] pl-2.5 text-xs leading-5 text-[#e8ebf1]">{note}</p>}
+          {result.completed_by_app && <p className="mb-3 rounded-lg bg-[#262b35] p-2.5 text-[11px] leading-5 text-[#c9cfda]">Saved although the app's check still objected to the wording of the still's placement (only that rule is relaxed on the last attempt): {result.completed_by_app}</p>}
+          {!!result.app_repairs?.length && <p className="muted mb-3 pl-2.5 text-[11px] leading-5">Fixed by the app instead of asking the director again: {result.app_repairs.join('; ')}.</p>}
           {referenceText && <p className="muted mb-3 pl-2.5 text-[11px] leading-5">{referenceText}</p>}
           {result.check && !result.check.ok && <ul className="mb-3 list-disc space-y-1 rounded-lg bg-[#3d2025] p-2.5 pl-6 text-xs leading-5 text-[#ffaaa7]">{result.check.errors.map((item, index) => <li key={index}>{item}</li>)}</ul>}
           {!!result.check?.warnings.length && <ul className="mb-3 list-disc space-y-1 rounded-lg bg-[#262b35] p-2.5 pl-6 text-[11px] leading-5 text-[#c9cfda]">{result.check.warnings.map((item, index) => <li key={index}>{item}</li>)}</ul>}
