@@ -1532,6 +1532,27 @@ def merge_transcript_segments(episode_id: str, body: TranscriptMergeInput):
     return serialize_transcript(db.one("SELECT * FROM transcript_segments WHERE id=?", (new_id,)))
 
 
+class TranscriptPadInput(BaseModel):
+    start: float | None = None
+    end: float | None = None
+    dry_run: bool = False
+
+
+@app.post("/api/episodes/{episode_id}/transcript/pad")
+def pad_transcript(episode_id: str, body: TranscriptPadInput):
+    """Wrap every automatic line (or those of [start, end)) in its voice with a small padding (``line_padding``).
+
+    Needs the episode's voice track; lines the person touched are never changed, and nothing is marked stale."""
+    from . import line_padding
+    require_episode(episode_id)
+    with db.connect() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        report = line_padding.pad_episode(conn, episode_id, body.start, body.end, dry_run=body.dry_run, reason='request')
+        if body.dry_run:
+            conn.rollback()
+    return report
+
+
 @app.post("/api/episodes/{episode_id}/transcript/corrections")
 def correct_transcript(episode_id: str, body: TranscriptCorrections):
     """Respell current lines (and, rarely, name another character) from a checked source such as a real .srt.

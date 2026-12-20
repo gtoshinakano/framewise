@@ -72,6 +72,8 @@ FILTERS = {
     'voices_open': ('transcript lines of the cut without a speaker', lambda r: r.get('voices_open', 0) > 0),
     'lines_to_fix': ('automatic transcript lines worth hearing again: not in the spoken language, very long, or a fragment',
                      lambda r: bool(r.get('lines_to_fix'))),
+    'voice_without_line': ('voice on the voice track that no transcript line covers (a line the transcription missed, or a line '
+                           'whose edges stop short of its voice)', lambda r: bool(r.get('voice_without_line'))),
     'foreign_lines': ('automatic lines written in another language than the one spoken (English or romaji in a Japanese episode)',
                       lambda r: (r.get('lines_to_fix') or {}).get('not_in_spoken_language', 0) > 0),
     'picture_contradictions': ('the review found the pictures contradicting the analysis', lambda r: bool(r.get('contradictions'))),
@@ -296,6 +298,10 @@ def table(conn, episode_id, numbers=None):
                     to_fix[flag] = to_fix.get(flag, 0) + 1
         if to_fix:
             row['lines_to_fix'] = to_fix
+        if cut['analysis_enabled']:
+            missed = review_agent_lines.voice_without_line(conn, episode_id, cut['start_time'], cut['end_time'])
+            if missed:
+                row['voice_without_line'] = round(sum(part['seconds'] for part in missed), 2)
         if jobs.get(cut['id']):
             row['jobs'] = jobs[cut['id']]
         if failed.get(number):
@@ -511,6 +517,8 @@ def _needs(row, step, redo):
         state = _state(row, 'target_frames')
         if state in ('missing', 'stale'):
             return True, f"Target frames {state}" + (f" ({row['target_frames']['reason']})" if row['target_frames'].get('reason') else '')
+        if row.get('targets_behind'):
+            return True, 'the first frame changed since (people added, split or removed there): detect again'
         return (True, 'redo') if redo else (False, 'Target frames current')
     states = [(name, _result(row, name)) for name in WRITES[step]]
     open_ = [f'{name} {state}' for name, state in states if state in ('missing', 'stale')]
@@ -626,6 +634,10 @@ def queue(conn, episode_id, step, numbers=None, *, where=None, redo=False, overw
     test = matcher(where)
     found = table(conn, episode_id, numbers)['cuts']
     rows = [row for row in found if test(row)]
+    if step == 'target_frames' and not redo:
+        from . import review_agent_batch
+        for row in rows:
+            row['targets_behind'] = review_agent_batch.targets_behind(conn, row)
     missing = sorted(set(numbers) - {row['cut'] for row in found}) if numbers is not None else []
     result = plan(rows, step, redo=redo, overwrite=overwrite, with_open_questions=with_open_questions)
     result['cuts_checked'] = len(rows)

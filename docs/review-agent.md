@@ -314,6 +314,92 @@ after looking at each picture (checked by hand on cuts 217 and 240: the chosen e
 dropped a person), marked wrong `suspected_merge` flags reviewed on 235, 236 and 240, re-ran evaluate and summaries
 for 214, and reached `ready_for_sequence`.
 
+## Batches: the person's manual work over a cut range (2026-12-19)
+
+Working cut by cut cost about 1–2 minutes per model turn and 11 minutes for one cut (Inkling 2 Small on NIM, Episode 4
+cut 2). The batch tools hand the agent **one kind of decision over many cuts at once**, with the evidence already
+gathered, and apply its answers in one call.
+
+- `backend/app/review_agent_batch.py` (API, read-only): `worklist(conn, episode, numbers)` gives the stages in their order
+  `prepare → names → empty → targets → lines → speakers` with cut and item counts and `next`; `items(stage, …)` the
+  numbered items of one stage; `sheet(stage, keys)` a picture sheet. Routes `GET /api/episodes/{id}/review-agent/worklist`,
+  `…/batch?stage&cuts&size&skipped`, `…/batch/sheet?stage&keys`, `…/reference-sheet?characters`.
+  - `prepare`: boxes, keyframe selection or Target frames missing or stale (queued with `framewise_run`).
+  - `names`: first-frame boxes without a name or with an automatic name nobody confirmed (never the person's), with
+    size, the others in the frame, the gallery shortlist and who the cuts around show.
+  - `empty`: cuts whose first frame has no box and no `no_characters`, with the people the Target frames saw.
+  - `targets`: current Target frames runs with flagged frames or unnamed colours (one item per cut).
+  - `lines`: flagged automatic lines and voice no line covers (`review_agent_lines.voice_without_line`: the voice
+    track above −40 dB for 0.35 s or more outside every line ± 0.15 s and outside OP/ED ranges).
+  - `speakers`: open lines (`cut_readiness.speaker_open`) with the conversation around, voice scores, who the voice
+    label's settled lines are (`label_usually`), speaker attribution's guess and who is boxed.
+- MCP (`framewise_worklist`, `framewise_batch`, `framewise_decide`, `framewise_references`): `framewise_batch` numbers the
+  items, hears the lines stage with Whisper first, attaches the sheets as MCP image content only when `FW_SEE_IMAGES=1`
+  (NIM's image screening answered 503 for Inkling 2 Small on 2026-12-19), and adds the **local vision model's answer**
+  to each item (`vision`, Magnitude Qwen4, four at once): names a forced choice among reference crops of the current
+  name, the candidates and the people around (`vision_picked`, `vision_count`, `vision_role`; a pick counts as a
+  `framewise_compare` YES for the identity guard), empty PEOPLE/NOBODY over four frames, targets per frame OK/PROBLEM.
+  `framewise_decide` maps short answers (`keep`, `name`, `remove`, `unregistered`, `new_character`, `none`, `people`,
+  `frames_ok`, `name_colour`, `ok`, a character) onto the surface actions, applies them per cut through the usual
+  guards, and marks left items skipped for the session so the next batch moves on.
+- New actions: voices `add` (a missed line: text in the spoken language, clip seconds, wrapped in its voice unless
+  `exact`), `pad` (wrap the cut's automatic lines, `line_padding`); characters `new_character` (a recurring person with
+  no record: creates the project character from the box, queues its profile; undo deletes it while nothing else uses it).
+- **Suggestions** (`_suggest` in the MCP): an item the evidence settles carries `suggested` (names: keep/name/remove/split
+  from the vision answer and the detectors; empty: none/people; targets: `frames_ok` when every frame is OK; speakers: the
+  name `label_usually` gives at ≥ 5 lines and 85 %, or a voice score ≥ 0.45 with a 0.06 lead; lines: a foreign line
+  rewritten as heard, a fragment nobody heard removed, heard Japanese with no line added), taken with
+  `framewise_decide(accept_suggested=true)`.
+- **Names extras:** `not_boxed` items (SAM3/RT-DETR people of at least a quarter of the frame height that no app box
+  covers: `add` or `ignore`); `split` boxes each person the detectors see inside and carries the old name to the largest;
+  reference crops come first from boxes named within ±6 cuts of the same episode (`references(near_cut=)`), because a
+  profile was matched only against front-facing references and named a new Unregistered card (cut 12).
+- **Target frames again:** a Target run whose F1 box count no longer equals the first frame's (excluding ignored
+  colours) is `target_frames_again` in `prepare` (`targets_behind`), its cut leaves the `targets` stage, and
+  `review_agent_cuts.queue` runs it without `redo` (reason "the first frame changed since").
+- **Lines extras:** a cut the agent answered is saved as `reviewer_lines_checked` (a fingerprint of its current line ids
+  and uncovered voice stretches; undo only puts it back on the list); while the fingerprint holds the cut leaves the
+  stage. The batch's `L1…` are sent as line ids and `_line_refs(conn=)` follows revisions, so an `add` earlier in the same
+  answer never shifts a later handle (cut 9's add made cut 10's "rewrite L1" hit the wrong line). `add` is refused when a
+  line within 8 s already says the same (≥ 60 % similar): retime it instead. Whisper's loops (one sound repeated, often
+  hundreds of times over a yell or music) are shortened and marked `sound_only`, never suggested.
+- **Speakers extras:** a line whose automatic speaker (not agent, not person) is named in its own text comes back with
+  `check` (cut 10: 「ちょっとレイコ！…」 was Reiko's; her mother says it).
+- `framewise_undo(item=N)` / `decision_id="last"` undo the decisions of one item of the last batch.
+- `scripts/review-agent/run-session.sh EPISODE CUTS` runs it headless (`FW_AGENT_MODEL`, `FW_THINKING`, `FW_MAX_TIME`).
+- **Measured on Episode 4 cuts 2–30 (Inkling 2 Small, NIM, 2026-12-19):** about 70 min for 29 cuts. Tools: names batch
+  16–31 s (detectors + vision), lines batch 38–55 s (Whisper), decide 0.1–13 s; the model's thinking per turn (1–8 min)
+  is most of it. Errors found in the audit: one wrong Unregistered card (fixed by the near-scene references), one line
+  rewritten in the wrong cut (fixed by stable handles), one Whisper loop added as a line.
+- **Later the same day (cuts 31–311):**
+  - *Empty cuts:* `no_characters` with `nobody_identifiable: true` and a why passes the "later frames show people" guard
+    (those detections were hands, legs, a phone); the MCP sends it when the empty vision check said nobody. `first_frame_empty`
+    (MCP answer `later`) records a first frame that is really empty before someone walks in (cut 43), and the cut leaves
+    the empty stage (`reviewer_empty_checked`). `people` adds only detections at least `MISSED_MIN_HEIGHT` tall.
+  - *Splits:* a box split carries no old name any more (cut 202: Reiko's name landed on Kippei's back); the new boxes come
+    back in `names`. Splitting a line whose speaker was an automatic guess leaves the pieces without a named speaker open
+    (cut 43: Kippei, Yuzuyu and the teacher had all become Misako); a split whose pieces change the words is sent as a
+    rewrite first. A voices action without `do` is read from its fields.
+  - *Compare:* with no box it takes the open batch's item on that cut (a boxed one, or the not-boxed person's xyxy).
+    `framewise_references` describes the strip in words when the model cannot take pictures (NIM's screening returned 503
+    on images and ended a run).
+  - *Provider limits:* NIM answered 429 to every request with three agents running (and then even to one); `run-session.sh`
+    starts the agent again after a provider error, waiting 2, 4, 8, then 15 min (`FW_RESTARTS`, default 10). Run at most
+    two agents at once on one NIM key.
+  - Audit fixes by hand (supervisor): cut 163 (father and Kippei inside one "Tsuchiya" box), 172 (Kippei and Yuzuyu in one
+    box), 202, the speakers of cut 43's exchange.
+
+## Line padding (2026-12-19)
+
+Lines wrap the whole spoken phrase: `backend/app/line_padding.py` reads the voice track (`vocals.wav`) at 10 ms, follows
+the voice outward from the line (across gaps up to 0.12 s, at most 0.8 s), and sets the edges 0.05 s before the voice
+starts and 0.08 s after it ends (Episode 3's hand-timed lines: voice starts a median 0.046 s after the line, ends
+0.023 s before). Neighbours share the silence between them; a line the person touched is never changed and bounds its
+neighbours; overlapping fragments and lines under 0.3 s stay. It runs after transcription (`audio_worker.pad_new_lines`),
+after a voice track is made (`vocal_track.process`), from `POST /api/episodes/{id}/transcript/pad {start,end,dry_run}`
+and the agent's `pad`; revisions keep `origin` and words, record `evidence_json.padded`, and stale nothing.
+Tests: `tests/test_line_padding.py`, `tests/test_review_agent_batch.py`.
+
 ## Guards (what the app and the MCP server refuse)
 
 Each guard comes from a mistake a live run made; the refusal says what to do instead.

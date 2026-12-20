@@ -157,6 +157,16 @@ class EditTest(Base):
         restored = [r for r in current() if 4.0 <= r['start_time'] < 16.0]
         self.assertEqual([(r['start_time'], r['end_time'], r['character_context_id']) for r in restored], [(4.0, 16.0, None)])
 
+    def test_split_of_a_guessed_speaker_leaves_unnamed_pieces_open(self):
+        with db.connect() as conn:
+            conn.execute("UPDATE transcript_segments SET text='でも柚子いつも。だからママ柚子のこと嫌い。', character_context_id=?, "
+                         "speaker_source='qwen' WHERE id='t2'", (MAI,))
+        answer = self.act([{'do': 'split', 'line': 'L2', 'at': [6.4], 'texts': ['でも柚子いつも。', 'だからママ柚子のこと嫌い。'],
+                            'speakers': [None, 'Sakuta']}])
+        self.assertEqual(answer['refused'], [])
+        pieces = [r for r in current() if 4.0 <= r['start_time'] < 16.0]
+        self.assertEqual([(r['character_context_id'], r['speaker_source']) for r in pieces], [(None, None), (SAKUTA, 'agent')])
+
     def test_split_that_changes_words_needs_rewritten_and_the_language(self):
         texts = ['でも柚子いつも食べきれなくて', 'だからママ柚子のこと嫌いになっちゃったんだ']
         answer = self.act([{'do': 'split', 'line': 'L2', 'at': 10, 'texts': texts}])

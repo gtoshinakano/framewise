@@ -76,9 +76,26 @@ def cut_row(conn, cut_id):
     return dict(row)
 
 
-def references(conn, project_id, character_id, *, exclude_cut=None, limit=4):
+NEAR_CUTS = 6  # how far a scene's own agent-named boxes are taken as references
+
+
+def references(conn, project_id, character_id, *, exclude_cut=None, limit=4, near_cut=None):
     """Pictures that show ``character_id`` for sure, to compare a box with: saved character references, then first-frame
-    boxes the **person** labelled (never an agent's or the gallery's own label), largest first, one per cut."""
+    boxes the **person** labelled (never the gallery's own label), largest first, one per cut.
+
+    With ``near_cut``, one box an agent already named in this episode within ``NEAR_CUTS`` cuts comes first: the same
+    scene shows the same outfit and lighting, where the person's references are often other scenes, other angles (Episode
+    4 cut 12: a boy in profile matched none of Satsuki's front-facing references, the boy named Satsuki in cuts 5 and 8
+    of the same scene was him)."""
+    nearby = []
+    if near_cut:
+        here = conn.execute('SELECT episode_id,cut_index FROM cuts WHERE id=?', (near_cut,)).fetchone()
+        if here:
+            nearby = conn.execute("""SELECT d.id, d.box_json, r.cut_id, r.frames_json, 'named by the agent in this scene' AS source, ABS(c.cut_index-?) AS distance
+                FROM character_detections d JOIN character_detection_runs r ON r.id=d.run_id JOIN cuts c ON c.id=r.cut_id
+                WHERE d.character_context_id=? AND d.label_source IN ('agent','manual') AND d.position='first' AND c.active=1 AND c.episode_id=?
+                AND c.id<>? AND ABS(c.cut_index-?)<=? AND r.rowid=(SELECT MAX(r2.rowid) FROM character_detection_runs r2 WHERE r2.cut_id=r.cut_id)
+                ORDER BY distance LIMIT 1""", (here['cut_index'], character_id, here['episode_id'], near_cut, here['cut_index'], NEAR_CUTS)).fetchall()
     rows = conn.execute("""SELECT d.id, d.box_json, r.cut_id, r.frames_json, 'reference' AS source, 0 AS rank FROM character_image_references x
             JOIN character_detections d ON d.id=x.detection_id JOIN character_detection_runs r ON r.id=d.run_id
             WHERE x.character_context_id=?
@@ -91,7 +108,7 @@ def references(conn, project_id, character_id, *, exclude_cut=None, limit=4):
     def area(row):
         box = json.loads(row['box_json'])
         return (box[2] - box[0]) * (box[3] - box[1])
-    for row in sorted(rows, key=lambda row: (row['rank'], -area(row))):
+    for row in list(nearby) + sorted(rows, key=lambda row: (row['rank'], -area(row))):
         if row['cut_id'] in cuts or row['cut_id'] == exclude_cut:
             continue
         frame = next((item for item in json.loads(row['frames_json'] or '[]') if item.get('position') == 'first'), {})
@@ -212,8 +229,10 @@ def resolve_character(conn, project_id, episode_id, value, *, create_card=True, 
     row = conn.execute("""SELECT id,coalesce(unregistered,0) AS unregistered FROM context_items WHERE project_id=? AND kind='character'
         AND (episode_id IS NULL OR episode_id=?) AND (id=? OR lower(title)=lower(?))""", (project_id, episode_id, text, text)).fetchone()
     if row:
-        if row['unregistered'] and create_card:
-            _new_card_allowed(conn, cut, action)  # an existing card is the same choice: rule out the cast around first
+        if row['unregistered'] and create_card and not (cut and text.lower() in {t.lower() for t in first_frame_people(conn, cut['id'])}):
+            # an existing card is the same choice: rule out the cast around first; one already on this cut's first frame
+            # (a Target colour carrying its own first-frame name, Episode 4 cut 50) was ruled out when it was given there
+            _new_card_allowed(conn, cut, action)
         return row['id']
     if create_card and text.lower() in ('unregistered', 'new unregistered'):
         _new_card_allowed(conn, cut, action)
@@ -753,6 +772,9 @@ def voices_packet(conn, cut_id):
             'starts_at': _round(cut['start_time'], 3), 'spoken_language': language['language'],
             'lines': items, 'open': [item['line'] for item in items if item.get('open')], 'voice_questions': escalations,
             **({'to_check': [item['line'] for item in items if item.get('flags')]} if any(item.get('flags') for item in items) else {}),
+            **({'voice_without_line': [{'from': _round(part['start'] - cut['start_time']), 'to': _round(part['end'] - cut['start_time']),
+                                        'seconds': part['seconds'], 'peak_db': part['peak_db']} for part in missed]}
+               if (missed := review_agent_lines.voice_without_line(conn, cut['episode_id'], cut['start_time'], cut['end_time'], lines)) else {}),
             'subtitles': _subtitles(conn, cut['episode_id'], cut['start_time'], cut['end_time']),
             'sheet': f'/api/cuts/{cut_id}/review-agent/voices/sheet',
             **({'you_decided_before': history} if (history := [item for item in reviewer_history(conn, cut_id)
@@ -1019,15 +1041,31 @@ def _not_a_duplicate(boxes, xyxy, own_id):
 def _character_action(conn, ctx, action):
     cut = ctx['cut']
     do = action['do']
+    if do == 'first_frame_empty':
+        # The opening frame really shows nobody and the people come in later (Episode 4 cut 43: Kippei rises into the
+        # shot): No characters stays off, the Target frames name them; this records that the empty first frame is right.
+        if first_frame(conn, cut['id'])[2]:
+            raise Refused('The first frame has boxes: this is for a first frame with nobody on it')
+        if not later_people(conn, cut['id']):
+            raise Refused('No later frame shows anyone either: mark No characters instead ({"do": "no_characters"})')
+        if len(str(action.get('why') or '').strip()) < 8:
+            raise Refused('Say in "why" who comes in later (e.g. "Kippei rises into the shot from F2")')
+        return _log(conn, ctx, kind=KIND_EMPTY_CHECKED, table='cuts', target=cut['id'], before={}, after={'first_frame_empty': True},
+                    summary=f"First frame of cut {cut['cut_index'] + 1} left empty: {str(action.get('why'))[:200]}", why=action.get('why'))
     if do == 'no_characters':
         value = bool(action.get('value', True))
         before = snapshot(conn, 'cuts', cut['id'])
         if bool(before['no_characters']) == value:
             raise Refused(f"No characters is already {'on' if value else 'off'}")
         later = later_people(conn, cut['id']) if value else {}
-        if later:
+        # The person marks a cut No characters when no frame shows anyone identifiable: a detection of a hand, legs or a
+        # faceless figure on later frames does not make a character. That needs saying so, with what is seen.
+        overridden = action.get('nobody_identifiable') and len(str(action.get('why') or '').strip()) >= 12
+        if later and not overridden:
             raise Refused(f"Later frames show people ({', '.join(f'{k}: {v}' for k, v in later.items())}): a dark or empty first frame is not an "
-                          "empty cut. Leave No characters off and name the people on the Target frames (surface targets).")
+                          "empty cut. Leave No characters off and name the people on the Target frames (surface targets); if what they "
+                          'show is only hands, legs or a faceless figure nobody could name, send "nobody_identifiable": true with a why '
+                          'saying what is seen.')
         conn.execute('UPDATE cuts SET no_characters=? WHERE id=?', (int(value), cut['id']))
         structured_results.invalidate_detections(conn, cut['id'], reason='The cut’s character setting changed', pictures=True)
         return _log(conn, ctx, kind=KIND_EDITS, table='cuts', target=cut['id'], before=before, after=snapshot(conn, 'cuts', cut['id']),
@@ -1051,8 +1089,10 @@ def _character_action(conn, ctx, action):
         return _log(conn, ctx, kind=KIND_EDITS, table='character_detection_runs', target=data['id'], before=before,
                     after=snapshot(conn, 'character_detection_runs', data['id']), why=action.get('why'),
                     summary=f"Added a first-frame box{' for ' + _name(conn, names, character_id) if character_id else ''}", evidence={'box_id': box_id})
+    if do == 'new_character':
+        return _new_character(conn, ctx, action, boxes)
     if do not in ('name', 'confirm', 'remove', 'resize'):
-        raise Refused(f"Unknown characters action '{do}'; use name, confirm, remove, resize (box + xyxy), add (xyxy) or no_characters")
+        raise Refused(f"Unknown characters action '{do}'; use name, confirm, remove, resize (box + xyxy), add (xyxy), new_character or no_characters")
     _need(action, 'box')
     box = _box_ref(boxes, action['box'])
     label = f"B{boxes.index(box) + 1}"
@@ -1066,6 +1106,21 @@ def _character_action(conn, ctx, action):
             raise Refused(f'{label} has no name to confirm; use "name" with a character')
         if do == 'confirm' and box.get('label_source') == agent_log.AGENT:
             raise Refused(f'{label} is already confirmed by an agent')
+        undone = conn.execute("SELECT 1 FROM agent_decisions WHERE target_table='character_detections' AND target_id=? "
+                              "AND undone_at IS NOT NULL AND json_extract(after_json, '$.character_context_id')=? "
+                              "AND coalesce(json_extract(after_json, '$.undone_by'),'')<>'reviewer'",
+                              (box['id'], character_id)).fetchone()
+        if undone:
+            # the person (or the supervisor) took this name off this box: it is wrong (Episode 4 cut 188, a schoolboy named
+            # after the father twice)
+            raise Refused(f'{label} was named {_name(conn, names, character_id)} before and that was undone as wrong: it is '
+                          'someone else. Name another character, use an Unregistered card, or leave it unnamed')
+        twin = next((f"B{index + 1}" for index, other in enumerate(boxes)
+                     if other['id'] != box['id'] and other.get('character_context_id') == character_id), None)
+        if twin:
+            # one person, one box (Episode 4 cut 63: Marika and Yuzuyu seen from behind were both named Marika)
+            raise Refused(f'{twin} is already {_name(conn, names, character_id)} on this frame: one person has one box. If {label} is '
+                          f'someone else, name them; if it is the same person, remove the duplicate; if {twin} is wrong, rename it first')
         names.setdefault(character_id, _name(conn, names, character_id))  # a card made in this request is not cached yet
         decision = character_decisions.set_label(conn, row, character_id, agent_log.AGENT, tier=TIER, run_id=ctx['run_id'], episode_id=cut['episode_id'],
                                                  why=action.get('why') or ('looks like ' + _name(conn, names, character_id)), names=names,
@@ -1092,6 +1147,66 @@ def _character_action(conn, ctx, action):
         return _log(conn, ctx, kind=KIND_EDITS, table='character_detection_runs', target=data['id'], before=before,
                     after=snapshot(conn, 'character_detection_runs', data['id']), why=action.get('why'), summary=f'Moved first-frame box {label}')
     raise Refused(f"Unknown characters action '{do}'; use name, confirm, remove, add, resize or no_characters")
+
+
+KIND_NEW_CHARACTER = 'reviewer_new_character'
+KIND_EMPTY_CHECKED = 'reviewer_empty_checked'
+agent_log.UNDO_KINDS[KIND_EMPTY_CHECKED] = lambda conn, decision: None  # a note only: undo puts the cut back on the list
+
+
+def empty_checked(conn, cut_id):
+    return conn.execute('SELECT 1 FROM agent_decisions WHERE cut_id=? AND kind=? AND undone_at IS NULL', (cut_id, KIND_EMPTY_CHECKED)).fetchone() is not None
+
+
+def _new_character(conn, ctx, action, boxes):
+    """A recurring person who matters and has no record yet: a project character named from what the episode says (a
+    name spoken in the lines, or a role such as "Kippei's classmate"), labelled on this box (agent provenance) with its
+    profile description queued, like the box row's "+ Add new character". Undoable while nothing else uses it."""
+    cut = ctx['cut']
+    _need(action, 'box')
+    box = _box_ref(boxes, action['box'])
+    label = f"B{boxes.index(box) + 1}"
+    if box.get('label_source') == 'manual':
+        raise Refused(f'{label} was set by the person; it stays as they left it')
+    title = str(action.get('name') or action.get('character') or '').strip()
+    if not title or unregistered.is_card(title) or title.lower() == 'unregistered':
+        raise Refused("'new_character' needs name: the person's name as the episode says it, or a role such as \"Kippei's classmate\"")
+    if len(str(action.get('why') or '').strip()) < 12:
+        raise Refused('Say in "why" where the name comes from (the line that says it) and why this person needs a record '
+                      '(they speak or act in several cuts); a minor person seen once is "unregistered" instead')
+    before = {'box_id': box['id'], 'character_context_id': box.get('character_context_id'), 'label_source': box.get('label_source'),
+              'match_reason': box.get('match_reason')}
+    try:
+        created = character_decisions.create_character(conn, box['id'], {'title': title, 'content': str(action.get('details') or ''),
+                                                                         'is_main': False, 'episode_only': False})
+    except character_decisions.Refused as exc:
+        raise Refused(str(exc.args[0])) from None
+    character_id = created['character']['id']
+    conn.execute("UPDATE character_detections SET label_source=?,match_reason=? WHERE id=?",
+                 (agent_log.AGENT, f"Agent ({TIER}): new character {title}"[:2000], box['id']))
+    ctx['names'][character_id] = title
+    return _log(conn, ctx, kind=KIND_NEW_CHARACTER, table='context_items', target=character_id, before=before,
+                after={'character_context_id': character_id, 'title': title, 'job_id': created.get('job_id')},
+                why=action.get('why'), summary=f'New character "{title}" from first-frame box {label}')
+
+
+def undo_new_character(conn, decision):
+    before = _load(decision['before_json'], {}) or {}
+    after = _load(decision['after_json'], {}) or {}
+    character_id = after.get('character_context_id')
+    uses = conn.execute("""SELECT (SELECT COUNT(*) FROM character_detections WHERE character_context_id=? AND id<>?)
+        + (SELECT COUNT(*) FROM transcript_segments WHERE character_context_id=?) + (SELECT COUNT(*) FROM target_slots WHERE character_context_id=?)""",
+                        (character_id, before.get('box_id'), character_id, character_id)).fetchone()[0]
+    if uses:
+        raise agent_log.UndoConflict('The character is used elsewhere since (other boxes, lines or Target colours)')
+    conn.execute('UPDATE character_detections SET character_context_id=?,label_source=?,match_reason=? WHERE id=? AND character_context_id=?',
+                 (before.get('character_context_id'), before.get('label_source'), before.get('match_reason'), before.get('box_id'), character_id))
+    if after.get('job_id'):
+        conn.execute("UPDATE jobs SET status='cancelled',stage='Cancelled' WHERE id=? AND status='queued'", (after['job_id'],))
+    conn.execute('DELETE FROM context_items WHERE id=?', (character_id,))
+
+
+agent_log.UNDO_KINDS[KIND_NEW_CHARACTER] = undo_new_character
 
 
 def _target_action(conn, ctx, action):
@@ -1150,6 +1265,11 @@ def _target_action(conn, ctx, action):
                     and number + 1 not in reviewer_named_colours(conn, run['id'])):
                 raise Refused(f"Colour {action['colour']} was named by the person")
             character_id = resolve_character(conn, cut['project_id'], cut['episode_id'], action['character'], cut=cut, action=action)
+            twin = next((other for other, slot in slots.items() if other != number and not slot.get('ignored')
+                         and slot.get('character_context_id') == character_id), None)
+            if twin is not None:
+                raise Refused(f"Colour {twin + 1} is already {_name(conn, names, character_id)}: if colour {action['colour']} is the same "
+                              f"person, merge it into colour {twin + 1}; if it is someone else, name them (cut 63: two colours named Marika)")
             api.label_slot_in(conn, run['id'], number, api.TargetSlotLabel(character_context_id=character_id))
             named_id = character_id
             summary = f"Named colour {action['colour']} {_name(conn, names, character_id)}"
@@ -1235,13 +1355,28 @@ def reviewer_named_colours(conn, run_id):
                                                      (run_id,)) if row['character_context_id'] in named}
 
 
-def _line_refs(lines, values):
+def _current_id(conn, line_id):
+    """The current revision of a line id (a rewrite or a retime makes a new row; a batch keeps the id it was given)."""
+    for _ in range(50):
+        row = conn.execute('SELECT superseded_by FROM transcript_segments WHERE id=?', (line_id,)).fetchone()
+        if not row or not row['superseded_by']:
+            return line_id
+        line_id = row['superseded_by']
+    return line_id
+
+
+def _line_refs(lines, values, conn=None):
+    """Lines by handle (L1…, as numbered now) or by id; with ``conn`` an id that was revised since resolves to its current
+    revision, so a batch's ids stay valid however many lines were added, split or rewritten before (Episode 4 cut 10: a
+    line added in cut 9 renumbered cut 10's lines and "rewrite L1" hit the added one)."""
     found = []
     for value in values if isinstance(values, (list, tuple)) else [values]:
         text = str(value or '').strip()
         if text.upper().startswith('L') and text[1:].isdigit() and 1 <= int(text[1:]) <= len(lines):
             found.append(lines[int(text[1:]) - 1])
             continue
+        if conn is not None and not any(item["id"] == text for item in lines):
+            text = _current_id(conn, text)
         line = next((item for item in lines if item['id'] == text), None)
         if line is None:
             raise Refused(f'"{text}" is not a line of this cut (L1 to L{len(lines)})')
@@ -1277,7 +1412,7 @@ def _voice_action(conn, ctx, action):
             ctx['language'] = review_agent_lines.spoken_language(conn, cut['episode_id'])['language']
         return review_agent_lines.line_action(conn, ctx, action, ctx['language'])
     _need(action, 'lines')
-    lines = _line_refs(current_lines(conn, cut['episode_id'], cut['start_time'], cut['end_time']), action['lines'])
+    lines = _line_refs(current_lines(conn, cut['episode_id'], cut['start_time'], cut['end_time']), action['lines'], conn)
     person = [line for line in lines if review_agent_lines.by_person(line)]
     if person:
         raise Refused('The person fixed ' + ', '.join(f'"{line["text"][:20]}"' for line in person) + ' (words, times or speaker): lines the person '

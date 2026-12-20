@@ -81,7 +81,9 @@ def list_agent_decisions(episode_id: str, kind: str | None = None, cut_id: str |
 
 
 @router.post('/api/agent-decisions/{decision_id}/undo')
-def undo_agent_decision(decision_id: str):
+def undo_agent_decision(decision_id: str, by: str | None = None):
+    """``by=reviewer``: the review agent took back its own decision (not a verdict that it was wrong, so its guards do
+    not hold the undone name against the box later)."""
     with db.connect() as conn:
         conn.execute('BEGIN IMMEDIATE')
         try:
@@ -90,6 +92,9 @@ def undo_agent_decision(decision_id: str):
             raise HTTPException(404, 'Agent decision not found') from None
         except agent_log.UndoConflict as exc:
             raise HTTPException(409, str(exc)) from exc
+        if changed and by in ('reviewer',):
+            conn.execute("UPDATE agent_decisions SET after_json=json_set(coalesce(after_json,'{}'),'$.undone_by',?) WHERE id=?",
+                         (by, decision_id))
         return {'undone': changed}
 
 

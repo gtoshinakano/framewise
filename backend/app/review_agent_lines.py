@@ -22,7 +22,8 @@ from . import agent_log, line_edit, media, review_agent as ra, structured_result
 
 KIND_LINE_EDITS = 'reviewer_line_edits'
 KIND_VOICE_REFS = 'reviewer_voice_refs'
-LINE_ACTIONS = ('retime', 'split', 'merge', 'rewrite', 'remove')
+KIND_LINES_CHECKED = 'reviewer_lines_checked'
+LINE_ACTIONS = ('retime', 'split', 'merge', 'rewrite', 'remove', 'add', 'pad', 'checked')
 COLUMNS = voice_resolver.COLUMNS.replace(' ', '').split(',')
 
 LONG_LINE = 8.0          # seconds: a longer automatic line often holds several sentences or speakers
@@ -173,6 +174,59 @@ def transcript_report(conn, episode_id, numbers=None):
                     '(a sentence spoken over a cut); a cut in a sequence is left alone.'}
 
 
+# --- voice that no line covers (missed lines) ------------------------------------------------------------------------------
+
+MISSED_DB = -40.0       # a frame of the voice track louder than this is voice (RMS; the track sits near -88 dB in silence)
+MISSED_MIN = 0.35       # seconds of voice, at least, to count as a missed line
+MISSED_JOIN = 0.25      # voiced parts closer than this are one stretch
+MISSED_SLACK = 0.15     # voice this close to a line's edge belongs to the line
+
+
+def _ranges(conn, episode_id):
+    """The episode's opening/ending/repeat audio ranges: their voices are songs or a repeat, never lines to add."""
+    return [(row[0], row[1]) for row in conn.execute(
+        'SELECT start_time,end_time FROM episode_audio_ranges WHERE episode_id=? AND suppressed=0', (episode_id,))]
+
+
+def voice_without_line(conn, episode_id, start, end, lines=None):
+    """Stretches of the voice track in [start, end) that no current line covers (the waveform's amber marks):
+    ``[{start, end, seconds, peak_db}]`` in episode seconds; [] without a voice track."""
+    import numpy as np
+    from . import line_padding
+    track = line_padding.track_for(conn, episode_id)
+    if not track or end - start < MISSED_MIN:
+        return []
+    env = line_padding.envelope(track, start, end)
+    if lines is None:
+        lines = ra.current_lines(conn, episode_id, start - 1, end + 1)
+    frame = line_padding.FRAME
+    times = start + (np.arange(len(env)) + 0.5) * frame
+    covered = np.zeros(len(env), dtype=bool)
+    for line in lines:
+        covered |= (times >= line['start_time'] - MISSED_SLACK) & (times <= line['end_time'] + MISSED_SLACK)
+    for a, b in _ranges(conn, episode_id):
+        covered |= (times >= a) & (times <= b)
+    voiced = (env > MISSED_DB) & ~covered
+    found, current = [], None
+    for index in np.flatnonzero(voiced):
+        t = start + index * frame
+        if current and t - current[1] <= MISSED_JOIN:
+            current[1] = t + frame
+        else:
+            if current:
+                found.append(current)
+            current = [t, t + frame]
+    if current:
+        found.append(current)
+    out = []
+    for a, b in found:
+        if b - a < MISSED_MIN:
+            continue
+        i0, i1 = int((a - start) / frame), int((b - start) / frame)
+        out.append({'start': round(a, 2), 'end': round(b, 2), 'seconds': round(b - a, 2), 'peak_db': round(float(env[i0:i1].max()), 1)})
+    return out
+
+
 def lines_to_fix(conn, episode_id, start, end, language):
     """Automatic lines of a span that carry a flag other than crossing a cut (the cut table's ``lines_to_fix``)."""
     return sum(1 for line in ra.current_lines(conn, episode_id, start, end) if not by_person(line) and flags(line, language))
@@ -187,7 +241,7 @@ def _clip(cut, value, name):
         raise ra.Refused(f'{name} must be clip seconds (a number)') from None
 
 
-def _one_line(lines, action):
+def _one_line(lines, action, conn=None):
     value = action.get('line') or action.get('lines')
     if isinstance(value, list):
         if len(value) != 1:
@@ -195,7 +249,7 @@ def _one_line(lines, action):
         value = value[0]
     if not value:
         raise ra.Refused(f"'{action['do']}' needs line (e.g. \"L3\")")
-    return ra._line_refs(lines, [value])[0]
+    return ra._line_refs(lines, [value], conn)[0]
 
 
 def _editable(conn, rows):
@@ -262,7 +316,13 @@ def line_action(conn, ctx, action, language):
         return _merge(conn, ctx, action, lines, language)
     if do == 'remove':
         return _remove(conn, ctx, action, lines)
-    line = _one_line(lines, action)
+    if do == 'add':
+        return _add(conn, ctx, action, lines, language)
+    if do == 'pad':
+        return _pad(conn, ctx, action, lines)
+    if do == 'checked':
+        return _checked(conn, ctx, action, lines)
+    line = _one_line(lines, action, conn)
     _editable(conn, [line])
     row = _row(conn, line['id'])
     if do == 'retime':
@@ -339,7 +399,7 @@ def _split(conn, ctx, action, row, language):
     character_ids = None
     if speakers is not None:
         if not isinstance(speakers, list) or len(speakers) != len(texts):
-            raise ra.Refused(f'speakers gives one character (or null to keep the line\'s) per piece: {len(texts)} entries')
+            raise ra.Refused(f'speakers gives one character (or null: left for the speakers stage unless a person set the line\'s speaker) per piece: {len(texts)} entries')
         character_ids = [ra.resolve_character(conn, cut['project_id'], cut['episode_id'], value, cut=cut, action=action) if value else None
                          for value in speakers]
         for character_id, text in zip(character_ids, texts):
@@ -361,6 +421,10 @@ def _split(conn, ctx, action, row, language):
         changes = {'evidence_json': note}
         if character_ids and character_ids[index]:
             changes.update(character_context_id=character_ids[index], speaker_source=agent_log.AGENT, confidence='high')
+        elif len(made) > 1 and row['character_context_id'] and (row['speaker_source'] or '') not in ('manual', agent_log.AGENT, 'left_unknown'):
+            # one automatic guess for a whole exchange (Episode 4 cut 43: Kippei, Yuzuyu and the teacher all became Misako):
+            # a piece without a named speaker is asked again in the speakers stage
+            changes.update(character_context_id=None, speaker_source=None, confidence=None)
         conn.execute(f"UPDATE transcript_segments SET {','.join(f'{key}=?' for key in changes)} WHERE id=?", [*changes.values(), piece])
     who = ''
     if character_ids:
@@ -372,7 +436,7 @@ def _split(conn, ctx, action, row, language):
 def _remove(conn, ctx, action, lines):
     """Delete automatic lines that are not speech: the recogniser's loops over silence or music, words in a song the
     transcription should have masked, a line nobody says. A deletion revision (``deleted=1``) like the editor's Delete."""
-    rows = ra._line_refs(lines, action.get('lines') or action.get('line') or [])
+    rows = ra._line_refs(lines, action.get('lines') or action.get('line') or [], conn)
     if not rows:
         raise ra.Refused("'remove' needs lines: [\"L4\"], the lines that are not speech")
     if len(str(action.get('why') or '').strip()) < 12:
@@ -387,9 +451,90 @@ def _remove(conn, ctx, action, lines):
     return _log_edit(conn, ctx, action, 'remove', sources, made, 'Removed ' + ', '.join(f'"{row["text"][:30]}"' for row in sources))
 
 
+def _add(conn, ctx, action, lines, language):
+    """A line the transcription missed: voice under it (the voices packet's ``voice_without_line``) and words heard by
+    ``framewise_hear``. Saved as an automatic line (origin ``model``, model ``review-agent``), wrapped in its voice."""
+    from . import line_padding
+    cut = ctx['cut']
+    text = str(action.get('text') or '').strip()
+    if not text:
+        raise ra.Refused("'add' needs text: the words heard there, in the spoken language")
+    _check_language(text, language, action)
+    if action.get('from') is None or action.get('to') is None:
+        raise ra.Refused("'add' needs from and to (clip seconds), e.g. the voice_without_line stretch")
+    start, end = _clip(cut, action['from'], 'from'), _clip(cut, action['to'], 'to')
+    # A short interjection (「あ！」) is a real line: the voice track wraps it below (padding), so only nonsense is refused.
+    if end - start < (0.2 if action.get('exact') else 0.05):
+        raise ra.Refused('A line lasts at least 0.2 s (0.05 s when it is wrapped in its voice)')
+    if end - start > MAX_MERGED:
+        raise ra.Refused(f'A line lasts at most {MAX_MERGED:g} s: add one line per sentence')
+    if len(str(action.get('why') or '').strip()) < 8:
+        raise ra.Refused('Say in "why" what you heard there (e.g. "voice 1.2 s without a line, Whisper heard 「…」")')
+    import difflib
+    import re as _re
+
+    def core(value):
+        return _re.sub(r'[\s、。,.!?！？ー〜~…・「」]', '', value or '')
+    for other in ra.current_lines(conn, cut['episode_id'], start - 8, end + 8):
+        a, b = core(text), core(other['text'])
+        if len(a) >= 4 and len(b) >= 4 and (a in b or difflib.SequenceMatcher(None, a, b).ratio() >= 0.6):
+            raise ra.Refused(f'That is already the line "{other["text"][:30]}" at {other["start_time"] - cut["start_time"]:.2f}–'
+                             f'{other["end_time"] - cut["start_time"]:.2f} s (clip): one sentence is one line. Retime that line to '
+                             'cover this voice instead of adding a copy.')
+    covered = _overlaps(conn, cut['episode_id'], start, end, set())
+    if covered and not action.get('overlap_ok'):
+        raise ra.Refused('That span already holds ' + ', '.join(f'"{line["text"][:20]}"' for line in covered) + ': retime or rewrite that '
+                         'line instead, or send "overlap_ok": true if two people really talk at once')
+    character_id = None
+    if action.get('character'):
+        character_id = ra.resolve_character(conn, cut['project_id'], cut['episode_id'], action['character'], cut=cut, action=action)
+        _says_name_check(conn, ctx, character_id, [text], action)
+    new_id = str(uuid.uuid4())
+    evidence = {'reviewer': {'run_id': ctx['run_id'], 'why': str(action.get('why') or '')[:500], 'added': True,
+                             **({'model': ctx['model']} if ctx.get('model') else {})}}
+    row = {'id': new_id, 'episode_id': cut['episode_id'], 'start_time': start, 'end_time': end, 'text': text, 'speaker_label': '',
+           'character_context_id': character_id, 'origin': 'model', 'model_id': 'review-agent', 'job_id': None, 'parent_id': None,
+           'words_json': None, 'speaker_source': agent_log.AGENT if character_id else None, 'confidence': 'high' if character_id else None,
+           'evidence_json': json.dumps(evidence, ensure_ascii=False)}
+    ra._insert(conn, 'transcript_segments', {key: row[key] for key in COLUMNS})
+    track = line_padding.track_for(conn, cut['episode_id'])
+    if track and not action.get('exact'):
+        around = [dict(line) for line in ra.current_lines(conn, cut['episode_id'], start - 5, end + 5)]
+        changes, _ = line_padding.wrap(around, track, editable=lambda line: line['id'] == new_id, trusted={new_id})
+        if new_id in changes:
+            conn.execute('UPDATE transcript_segments SET start_time=?,end_time=? WHERE id=?', (*changes[new_id][:2], new_id))
+            start, end = changes[new_id][:2]
+    structured_results.invalidate_transcript(conn, cut['episode_id'], start, end, reason='Line added')
+    made = _row(conn, new_id)
+    return ra._log(conn, ctx, kind=KIND_LINE_EDITS, table='transcript_segments', target=new_id,
+                   before={'rows': []}, after={'action': 'add', 'sources': [], 'created': [new_id]}, why=action.get('why'),
+                   summary=f'Added "{text[:40]}" {_t(cut, made["start_time"])}–{_t(cut, made["end_time"])}')
+
+
+def _pad(conn, ctx, action, lines):
+    """Wrap the cut's automatic lines (or the ones named) in their voice with the app's padding (``line_padding``)."""
+    from . import line_padding
+    cut = ctx['cut']
+    track = line_padding.track_for(conn, cut['episode_id'])
+    if not track:
+        raise ra.Refused('The episode has no voice track yet: it is being separated or was never separated. Skip padding for now')
+    wanted = {line['id'] for line in ra._line_refs(lines, action.get('lines'), conn)} if action.get('lines') else {line['id'] for line in lines}
+    around = ra.current_lines(conn, cut['episode_id'], cut['start_time'] - 5, cut['end_time'] + 5)
+    changes, _ = line_padding.wrap(around, track, editable=lambda line: line['id'] in wanted and not by_person(line))
+    if not changes:
+        raise ra.Refused('Every line there already wraps its voice (or has none under it): nothing to pad')
+    sources, made = [], []
+    for line_id, (start, end, onset, offset) in changes.items():
+        row = _row(conn, line_id)
+        made.append(_revise(conn, row, start_time=start, end_time=end,
+                            evidence_json=_reviewer_evidence(row, ctx, action, padded_from=[row['start_time'], row['end_time']], voice=[onset, offset])))
+        sources.append(row)
+    return _log_edit(conn, ctx, action, 'pad', sources, made, f'Wrapped {len(made)} line(s) in their voice')
+
+
 def _merge(conn, ctx, action, lines, language):
     cut = ctx['cut']
-    rows = ra._line_refs(lines, action.get('lines') or [])
+    rows = ra._line_refs(lines, action.get('lines') or [], conn)
     if len(rows) < 2:
         raise ra.Refused("'merge' needs lines: two or more neighbouring lines, e.g. [\"L2\", \"L3\"]")
     _editable(conn, rows)
@@ -437,6 +582,36 @@ def _t(cut, moment):
     return f'{moment - cut["start_time"]:.2f}s'
 
 
+def checked_print(conn, episode_id, cut, lines=None):
+    """What the agent saw when it checked a cut's lines: the current line ids and the voice stretches no line covers.
+    Any edit (a new revision id) or a new stretch changes it, so the cut is checked again."""
+    import hashlib
+    lines = ra.current_lines(conn, episode_id, cut['start_time'], cut['end_time']) if lines is None else lines
+    missed = voice_without_line(conn, episode_id, cut['start_time'], cut['end_time'], lines)
+    text = '|'.join(sorted(line['id'] for line in lines)) + '#' + '|'.join(f"{p['start']:.1f}-{p['end']:.1f}" for p in missed)
+    return hashlib.sha1(text.encode()).hexdigest()[:16]
+
+
+def last_checked(conn, cut_id):
+    row = conn.execute("""SELECT after_json FROM agent_decisions WHERE cut_id=? AND kind=? AND undone_at IS NULL
+        ORDER BY created_at DESC, rowid DESC LIMIT 1""", (cut_id, KIND_LINES_CHECKED)).fetchone()
+    return (ra._load(row['after_json'], {}) or {}).get('print') if row else None
+
+
+def _checked(conn, ctx, action, lines):
+    """The agent listened and every flagged line and voice stretch of the cut is right as it is (a short real word, a
+    breath, music): remembered until the lines or the voice track change, so the cut leaves the worklist."""
+    if len(str(action.get('why') or '').strip()) < 8:
+        raise ra.Refused('Say in "why" what you checked (e.g. "「何？」 is a real short word; the 0.5 s stretch is a breath")')
+    cut = ctx['cut']
+    stamp = checked_print(conn, cut['episode_id'], cut, lines)
+    return ra._log(conn, ctx, kind=KIND_LINES_CHECKED, table='cuts', target=cut['id'], before={}, after={'print': stamp},
+                   why=action.get('why'), summary=f"Lines of cut {cut['cut_index'] + 1} checked: {str(action.get('why'))[:200]}")
+
+
+agent_log.UNDO_KINDS[KIND_LINES_CHECKED] = lambda conn, decision: None  # only a note: undoing it puts the cut back on the list
+
+
 def _log_edit(conn, ctx, action, what, sources, created, summary):
     return ra._log(conn, ctx, kind=KIND_LINE_EDITS, table='transcript_segments', target=sources[0]['id'],
                    before={'rows': [{key: source[key] for key in ('id', 'start_time', 'end_time', 'text', 'character_context_id', 'speaker_source')}
@@ -449,10 +624,18 @@ def undo_line_edits(conn, decision):
     """Put the source lines back while every line the edit made is still current and unchanged."""
     after = ra._load(decision['after_json'], {}) or {}
     created, sources = after.get('created') or [], after.get('sources') or []
-    removal = after.get('action') == 'remove'
+    removal = after.get('action') in ('remove', 'pad')  # one made line per source line
     rows = [conn.execute('SELECT * FROM transcript_segments WHERE id=?', (line_id,)).fetchone() for line_id in created]
-    if any(row is None or row['superseded_by'] or (row['deleted'] and not removal) for row in rows):
+    if any(row is None or row['superseded_by'] or (row['deleted'] and after.get('action') != 'remove') for row in rows):
         raise agent_log.UndoConflict('A line this edit made changed since (edited, split or removed); undo would overwrite that')
+    if after.get('action') == 'add':
+        for row in rows:
+            gone = str(uuid.uuid4())
+            ra._insert(conn, 'transcript_segments', {**{key: row[key] for key in COLUMNS}, 'id': gone, 'parent_id': row['id']})
+            conn.execute('UPDATE transcript_segments SET deleted=1 WHERE id=?', (gone,))
+            conn.execute('UPDATE transcript_segments SET superseded_by=? WHERE id=?', (gone, row['id']))
+            structured_results.invalidate_transcript(conn, decision['episode_id'], row['start_time'], row['end_time'], reason='Line edit undone')
+        return
     restored = []
     for index, source_id in enumerate(sources):
         source = conn.execute(f'SELECT {voice_resolver.COLUMNS} FROM transcript_segments WHERE id=?', (source_id,)).fetchone()

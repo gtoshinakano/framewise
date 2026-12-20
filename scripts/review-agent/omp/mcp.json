@@ -9,7 +9,8 @@
         "COMFY_URL": "http://192.168.0.6:8189",
         "FW_LOOK_URL": "http://127.0.0.1:8087/v1",
         "FW_LOOK_KEY_FILE": "~/.config/llama-server/api-key",
-        "FW_LOOK_MODEL": ""
+        "FW_LOOK_MODEL": "",
+        "FW_SEE_IMAGES": "__SEE_IMAGES__"
       }
     }
   }

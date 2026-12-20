@@ -7,7 +7,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import agent_log, db, review_agent, review_agent_cuts, review_agent_lines, review_decisions, worker
+from . import agent_log, db, review_agent, review_agent_batch, review_agent_cuts, review_agent_lines, review_decisions, worker
 
 router = APIRouter()
 
@@ -104,11 +104,11 @@ def get_cast(episode_id: str):
 
 
 @router.get('/api/episodes/{episode_id}/review-agent/references', summary='Pictures that surely show a character (saved references, boxes the person labelled)')
-def get_references(episode_id: str, character: str, exclude_cut: str | None = None):
+def get_references(episode_id: str, character: str, exclude_cut: str | None = None, near_cut: str | None = None):
     def work(conn):
         episode = review_agent.episode_row(conn, episode_id)
         character_id = review_agent.resolve_character(conn, episode['project_id'], episode_id, character, create_card=False)
-        return {'character': character, 'references': review_agent.references(conn, episode['project_id'], character_id, exclude_cut=exclude_cut)}
+        return {'character': character, 'references': review_agent.references(conn, episode['project_id'], character_id, exclude_cut=exclude_cut, near_cut=near_cut)}
     return _read(work)
 
 
@@ -186,6 +186,53 @@ def post_queue(episode_id: str, body: ReviewQueueRequest):
     return result
 
 
+@router.get('/api/episodes/{episode_id}/review-agent/worklist', summary="The person's manual work on these cuts as ordered stages, and the next one")
+def get_worklist(episode_id: str, cuts: str | None = None, skipped: str | None = None):
+    numbers = _numbers(cuts) if cuts else None
+    keys = [key for key in (skipped or '').split(',') if key]
+    return _read(lambda conn: review_agent_batch.worklist(conn, episode_id, numbers, skipped=keys))
+
+
+@router.get('/api/episodes/{episode_id}/review-agent/batch', summary='The next open decisions of one stage, with their evidence')
+def get_batch(episode_id: str, stage: str, cuts: str | None = None, size: int | None = None, skipped: str | None = None):
+    if stage not in review_agent_batch.STAGES or stage == 'prepare':
+        raise HTTPException(422, f"stage is one of {', '.join(s for s in review_agent_batch.STAGES if s != 'prepare')}")
+    numbers = _numbers(cuts) if cuts else None
+    keys = [key for key in (skipped or '').split(',') if key]
+    limit = max(1, min(40, size or review_agent_batch.BATCH[stage]))
+
+    def work(conn):
+        found = review_agent_batch.items(conn, episode_id, stage, numbers, skipped=keys)
+        answer = {'stage': stage, 'remaining': len(found), 'items': found[:limit]}
+        if stage == 'speakers':
+            answer['cast_in_episode'] = [item['name'] for item in review_agent.cast(conn, review_agent.episode_row(conn, episode_id)['project_id'], episode_id)
+                                         if item['boxed_in_episode'] or item['lines_in_episode']][:20]
+        return answer
+    return _read(work)
+
+
+@router.get('/api/episodes/{episode_id}/review-agent/batch/sheet', response_class=Response, summary='The picture of a batch (keys as the batch gave them)')
+def get_batch_sheet(episode_id: str, stage: str, keys: str):
+    wanted = [key for key in keys.split(',') if key][:40]
+
+    def work(conn):
+        try:
+            return review_agent_batch.sheet(conn, episode_id, stage, wanted)
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+    return Response(content=_read(work), media_type='image/jpeg', headers={'Cache-Control': 'no-store'})
+
+
+@router.get('/api/episodes/{episode_id}/review-agent/reference-sheet', response_class=Response, summary='One picture that surely shows each named character')
+def get_reference_sheet(episode_id: str, characters: str):
+    def work(conn):
+        try:
+            return review_agent_batch.references_sheet(conn, episode_id, [name for name in characters.split(',') if name.strip()])
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+    return Response(content=_read(work), media_type='image/jpeg', headers={'Cache-Control': 'no-store'})
+
+
 @router.get('/api/episodes/{episode_id}/review-agent/transcript', summary='Automatic transcript lines worth hearing again, per cut (the person\'s lines are left out)')
 def get_transcript_report(episode_id: str, cuts: str | None = None):
     numbers = _numbers(cuts) if cuts else None
@@ -217,7 +264,8 @@ def post_voice_references(episode_id: str, body: ReferenceActions):
 
 @router.get('/api/cuts/{cut_id}/review-agent/picture', response_class=Response,
             summary='One frame of the cut (first, last, F3, or clip seconds), whole or cropped to fractions x1,y1,x2,y2')
-def get_picture(cut_id: str, frame: str = 'first', crop: str | None = None):
+def get_picture(cut_id: str, frame: str = 'first', crop: str | None = None, width: int | None = None):
+    """``width`` scales the picture down (never up): a vision check of many pictures reads them much faster small."""
     from .assistant import images
     box = None
     if crop:
@@ -226,7 +274,16 @@ def get_picture(cut_id: str, frame: str = 'first', crop: str | None = None):
         except ValueError as exc:
             raise HTTPException(422, 'crop is four fractions x1,y1,x2,y2') from exc
     try:
-        return Response(content=images.picture(cut_id, frame, box), media_type='image/jpeg', headers={'Cache-Control': 'no-store'})
+        data = images.picture(cut_id, frame, box)
+        if width and width >= 64:
+            import cv2
+            import numpy as np
+            image = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+            if image is not None and image.shape[1] > width:
+                height = max(1, round(image.shape[0] * width / image.shape[1]))
+                image = cv2.resize(image, (width, height), interpolation=cv2.INTER_AREA)
+                data = cv2.imencode('.jpg', image, [cv2.IMWRITE_JPEG_QUALITY, 88])[1].tobytes()
+        return Response(content=data, media_type='image/jpeg', headers={'Cache-Control': 'no-store'})
     except images.FrameError as exc:
         raise HTTPException(409, str(exc)) from exc
 

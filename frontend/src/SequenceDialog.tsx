@@ -48,10 +48,29 @@ export default function SequenceDialog({ projectId, sequenceId, episodeId, proxy
   const [exporting, setExporting] = useState('')
   const [assistantMounted, setAssistantMounted] = useState(false)
   const panel = useRef<HTMLDivElement>(null)
+  const beforeLeaveDialogue = useRef<(() => Promise<boolean>) | null>(null)
+  const leavingDialogue = useRef(false)
+  const loadVersion = useRef(0)
 
   const load = useCallback(async () => {
-    try { setDetail(await sequenceApi.get(sequenceId)) } catch (err) { setError((err as Error).message) }
+    const version = ++loadVersion.current
+    try {
+      const next = await sequenceApi.get(sequenceId)
+      if (version === loadVersion.current) setDetail(next)
+    } catch (err) {
+      if (version === loadVersion.current) setError((err as Error).message)
+    }
   }, [sequenceId])
+  const leaveDialogue = useCallback(async (leave: () => void) => {
+    if (leavingDialogue.current) return
+    leavingDialogue.current = true
+    try {
+      if (!beforeLeaveDialogue.current || await beforeLeaveDialogue.current()) leave()
+    } finally {
+      leavingDialogue.current = false
+    }
+  }, [])
+  const close = useCallback(() => { void leaveDialogue(onClose) }, [leaveDialogue, onClose])
   useEffect(() => { void load() }, [load])
   const active = !!detail?.jobs.some(job => job.status === 'queued' || job.status === 'running')
   const reviewing = !!detail?.jobs.some(job => job.step === 'review' && (job.status === 'queued' || job.status === 'running'))
@@ -62,10 +81,13 @@ export default function SequenceDialog({ projectId, sequenceId, episodeId, proxy
   useEffect(() => {
     const opener = document.activeElement as HTMLElement | null
     panel.current?.focus()
-    const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape' && document.querySelectorAll('[aria-modal="true"]').length <= 1) onClose() }
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !event.defaultPrevented && !event.isComposing && event.keyCode !== 229
+        && document.querySelectorAll('[aria-modal="true"]').length <= 1) close()
+    }
     window.addEventListener('keydown', onKey)
     return () => { window.removeEventListener('keydown', onKey); opener?.focus() }
-  }, [onClose])
+  }, [close])
   useEffect(() => { if (tab === 'assistant') setAssistantMounted(true) }, [tab])
   // Open on the Dialogue tab while the dialogue still waits for the user; later visits keep whatever tab was last used.
   useEffect(() => {
@@ -79,8 +101,10 @@ export default function SequenceDialog({ projectId, sequenceId, episodeId, proxy
     setWorking(label); setError('')
     try {
       const result = await action()
-      if (result && typeof result === 'object' && 'sequence' in result) setDetail(result as SequenceDetail)
-      else await load()
+      if (result && typeof result === 'object' && 'sequence' in result) {
+        loadVersion.current++
+        setDetail(result as SequenceDetail)
+      } else await load()
       onChanged()
       return true
     } catch (err) { setError((err as Error).message); return false } finally { setWorking('') }
@@ -113,18 +137,18 @@ export default function SequenceDialog({ projectId, sequenceId, episodeId, proxy
     })
   }
 
-  return <PlayerProvider player={player}><div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onMouseDown={event => { if (event.target === event.currentTarget) onClose() }}>
+  return <PlayerProvider player={player}><div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onClick={event => { if (event.target === event.currentTarget) close() }}>
     <div ref={panel} tabIndex={-1} role="dialog" aria-modal="true" data-shortcut-view={tab === 'dialogue' ? 'sequence:dialogue' : 'sequence'} aria-label={`Sequence ${info?.title || ''}`} className="flex h-[94vh] w-[96vw] max-w-[1800px] flex-col overflow-hidden rounded-2xl border hairline bg-[#131720] shadow-2xl outline-none">
       <header className="grid grid-cols-[1fr_auto] items-center gap-3 border-b hairline px-5 py-3 lg:grid-cols-[1fr_auto_1fr]">
         <div className="min-w-0"><div className="flex min-w-0 items-center gap-2"><p className="shrink-0 text-[11px] font-semibold uppercase tracking-[.14em] text-[#e0a96d]">{label}</p><CopyId id={sequenceId} /></div><h2 className="truncate text-base font-semibold">{info?.title || 'Loading…'}</h2></div>
         <div className="order-3 col-span-2 flex justify-center lg:order-none lg:col-span-1"><div className="flex gap-1 rounded-lg border hairline p-1" role="tablist">
           {([['dialogue', `Dialogue${detail?.compilation ? { none: '', running: ' · compiling…', review: ' · review', confirmed: ' ✓' }[detail.compilation.state] : ''}`], ['direction', 'Direction'], ['shots', `Shots${counts?.shots ? ` · ${counts.ready}/${counts.shots}` : ''}`], ['assistant', 'Assistant']] as const).map(([value, text]) =>
-            <button key={value} role="tab" aria-selected={tab === value} onClick={() => setTab(value)} className={`rounded-md px-5 py-1.5 text-xs font-semibold ${tab === value ? 'bg-[#3a2f1f] text-white' : 'text-[#aeb5c1] hover:text-white'}`}>{text}</button>)}
+            <button key={value} role="tab" aria-selected={tab === value} onClick={() => { if (tab !== value) void leaveDialogue(() => setTab(value)) }} className={`rounded-md px-5 py-1.5 text-xs font-semibold ${tab === value ? 'bg-[#3a2f1f] text-white' : 'text-[#aeb5c1] hover:text-white'}`}>{text}</button>)}
         </div></div>
         <div className="flex items-center justify-end gap-2">
           <button type="button" className="btn btn-quiet px-3 py-2" disabled={!shots.length || !!exporting} onClick={() => void download()} title={detail?.ready ? 'Download sequence.json, the audio slices, the initial frames and the prompts' : 'Download what exists now; shots that are not written have no prompt yet'}>
             {exporting ? <LoaderCircle size={14} className="animate-spin" /> : <Download size={14} />} {exporting ? `Export · ${exporting}` : 'Download ZIP'}</button>
-          <button onClick={onClose} className="rounded-md p-1.5 text-[#aeb5c1] hover:bg-[#272e3a] hover:text-white" aria-label="Close sequence"><X size={18} /></button>
+          <button onClick={close} className="rounded-md p-1.5 text-[#aeb5c1] hover:bg-[#272e3a] hover:text-white" aria-label="Close sequence"><X size={18} /></button>
         </div>
       </header>
 
@@ -150,7 +174,7 @@ export default function SequenceDialog({ projectId, sequenceId, episodeId, proxy
 
       {!detail ? <div className="muted p-12 text-sm">Loading sequence…</div> : <>
         {assistantMounted && <CutAssistant sequence={{ id: sequenceId, label }} active={tab === 'assistant'} onResultsChanged={() => { void load(); onChanged() }} />}
-        {tab === 'dialogue' && <DialogueTab projectId={projectId} detail={detail} proxyReady={proxyReady} working={!!working} act={act} run={run} onContinue={() => setTab('direction')} />}
+        {tab === 'dialogue' && <DialogueTab projectId={projectId} detail={detail} proxyReady={proxyReady} working={!!working} autosaving={working === 'autosave-dialogue'} act={act} run={run} beforeLeave={beforeLeaveDialogue} onContinue={() => setTab('direction')} />}
         {tab === 'direction' && <DirectionTab detail={detail} working={!!working} act={act} run={run} onOpenShot={key => { setSelectedKey(key); setTab('shots') }} onOpenDialogue={() => setTab('dialogue')} />}
         {tab === 'shots' && <ShotsTab detail={detail} selected={selected} onSelect={setSelectedKey} proxyReady={proxyReady} working={!!working} act={act} run={run} onOpenAssistant={() => setTab('assistant')} />}
       </>}

@@ -13,6 +13,76 @@ You work in one of two ways:
 - **Block mode** (only when the prompt says "Review block", as `run-block.sh` does, or the person asks you to make a
   block of cuts ready for a sequence): the fixed phase loop in *Block mode*.
 
+## Doing the person's manual work on many cuts (worklist and batches)
+
+When the person asks you to do their manual work on a cut range ("do all my manual work on cuts 2-60", "get these cuts
+ready for the beats"), work in **batches**, never cut by cut:
+
+1. `framewise_worklist(cuts)`: the stages in order, with cuts and item counts, and `do_now`.
+   - `prepare`: app steps that must exist first. Queue each with `framewise_run(step, cuts)` (exactly the cuts listed), then
+     go on with the other stages (`also_ready`) while they run; call `framewise_worklist` again later.
+     `target_frames_again` means the first frame changed after its Target frames were found (you split, added or removed
+     a box): `framewise_run(step="target_frames", cuts)` detects them again and keeps every reviewed frame.
+   - `names` → `empty` → `targets` → `lines` → `speakers`: `framewise_batch(stage, cuts)` gives up to a dozen numbered
+     items with evidence; answer **all of them in one** `framewise_decide(decisions)`, in the form `how_to_answer` gives.
+   Items carry a `suggested` answer (from the local vision model and the evidence) when the tools are confident. Check
+   them and answer with `framewise_decide(accept_suggested=true, decisions=[...])`, writing only the items without a
+   suggestion and those you disagree with: every word you write costs time.
+2. Repeat `framewise_batch` / `framewise_decide` until the batch says nothing is left, then `framewise_worklist` again.
+   The cut range of the last worklist is kept: you need not repeat `cuts`.
+3. When `framewise_worklist` says `done`, queue the visual analysis on the range (`framewise_run(step="visual", cuts)`) and
+   report: what you did per stage (counts), what you left and why, with links for anything left.
+
+Do not stop to ask the person in this mode: decide, and leave only what truly cannot be decided (it stays for them).
+Never call `framewise_cut`/`framewise_look` per item when the batch already gave the evidence; use them only for an item
+the batch could not settle, and at most a handful of times per cut: in a crowded scene settle the people who matter
+(the named colours) and ignore the background colours, then go on.
+
+**Names** (first-frame boxes): every item gets keep, name, remove, unregistered or leave.
+- `vision` is the local vision model's forced choice among pictures of the current name, the candidates and the people
+  around (`vision_picked`), plus COUNT and ROLE. `vision_picked` equal to the current name with ONE and MAIN: keep.
+  A different `vision_picked` with ONE: name it that person when the scene agrees (`around`, `others_in_frame`).
+- `vision_count` TWO_OR_MORE, or a refusal "the detectors see two people inside": answer `{"do": "split"}`. The app
+  boxes each person and removes the big box; the new boxes come back unnamed in the next names batch. Never name a box
+  over two people.
+- `vision_count` NOT_A_PERSON, or ROLE BACKGROUND with a small box (height_share under ~0.3), a passer-by, a crowd: `remove`.
+  A person printed in a newspaper, on a poster or a screen is not a person.
+- A minor person who acts or speaks and is none of the cast: `unregistered` with `not_these` (everyone in `around`).
+- Two boxes of one cut can never be the same character.
+- `kind: "not_boxed"`: the detectors found a person the app has no box for. `{"do": "add", "character": ...}` when it is
+  someone who matters (named from the scene), `{"do": "ignore"}` for a background figure or a false detection.
+- A name you gave by mistake: `framewise_undo(item=N)` (the item of the last batch) or `framewise_undo(decision_id="last")`.
+- Pictures to compare with come first from this scene (boxes named within a few cuts): a profile or a back is matched
+  against the same person a moment earlier, not only against front-facing references.
+
+**Empty**: `none` when nobody identifiable is on any frame: a hand, an arm, legs, feet, a back of the head or a faceless
+silhouette is nobody identifiable (the person marks such cuts No characters). `people` only when someone you could
+name is on the first frame (boxes get added and come back in `names`). `later` when the first frame is really empty and
+someone identifiable comes in on later frames: No characters stays off and the Target frames name them.
+
+**Targets** (one item per cut): read `vision` per frame. A flagged frame whose boxes are right: `frames_ok`. Unnamed
+colour: `name_colour` with the name the first frame gives the same person. Background person: `ignore_colours`. One
+person on two colours: `merge`. A wrong box: fix with `actions` (`remove_box`, `move_box` with coordinates from
+`framewise_detect_people`/`framewise_refine_boxes`, `promote` a candidate) and then `frames_ok`. F1 is never reviewed here.
+
+**Lines** (one item per cut; the batch already heard it with Whisper): `heard_lines` per line and `speech_without_line`.
+Rewrite a line not written in the spoken language as heard; split a line holding two speakers; merge fragments of one
+sentence; remove a line nobody says; `add` a line for `voice_without_line` that Whisper heard as words (not breathing,
+laughter, "あ" alone); give `ok: true` when nothing needs fixing. Keep times in clip seconds. Lines `set_by_person`
+are never touched.
+- A cut you answered is remembered by the app (`ok` or after your fixes): it leaves the worklist until its lines change.
+  So `ok: true` means "I listened, the flagged short words and stretches are right as they are".
+- `sound_only` stretches (Whisper looped one sound: 「うおおお…」): a yell or a cry of a character is a short line
+  (「うおおっ！」); music, a sigh or noise is no line.
+- Never `add` a copy of a line that exists a few seconds away: if the voice starts earlier or ends later than that line,
+  `retime` it to cover the voice (the app refuses the copy).
+- Line handles (`L1`…) are the batch's: an `add` earlier in the same answer does not renumber them.
+
+**Speakers** (one item per open line): decide from, in order of trust: `label_usually` (who the other settled lines of
+that voice label are; strong when one name dominates), `voice_scores` (≥ 0.45 with a lead is strong), the conversation
+(`context`: who answers whom; a name said is usually the listener), who is on screen (`boxed_in_first_frame`).
+An item with `check` already has an automatic speaker whose own name the line says: give it to whoever says it.
+
 ## Working with the person
 
 ### The episode

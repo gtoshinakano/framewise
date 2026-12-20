@@ -1,5 +1,5 @@
 import { CharacterSelect } from './CharacterSelect'
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { AlertTriangle, Check, Crosshair, LoaderCircle, Merge, Minus, Pause, Play, Plus, Redo2, RefreshCw, Save, Scissors, Trash2, Undo2, WandSparkles, X } from 'lucide-react'
 import { applyVoice, changed, counts, diff, emptyHistory, gapAt, handAdded, insertLine, isNew, lineAt, mergeNext, nudge, payload, problemsById, record, redoStep, sameContent, setEdge, setSpeaker, setText, speakerOptions, splitAt, uncovered, undoStep, visibleLines, type Filter, type UndoHistory } from './compilationView'
 import DialogueTimeline from './DialogueTimeline'
@@ -48,6 +48,12 @@ type RowProps = {
 }
 
 const Row = memo(function Row({ projectId, line, selected, active, playing, colour, shotsInside, problems, duration, added, options, characters, onSelect, onPlay, onEdit, onMerge, onSplit, onDelete, playhead }: RowProps) {
+  const composing = useRef(false)
+  const [composition, setComposition] = useState<string | null>(null)
+  const inputText = line.text.replace(/[\r\n]+/g, ' ')
+  const editWords = (words: string) => {
+    if (words !== inputText) onEdit(line.id, item => setText(item, words), 'words')
+  }
   const edited = changed(line)
   const marks = edited ? diff(line.original_text, line.text) : []
   const border = active ? 'border-[#e0a96d] bg-[#2a2319]' : selected ? 'border-[#7d6542] bg-[#1d222c]' : 'border-[#2f3643] bg-[#161b24]'
@@ -79,7 +85,15 @@ const Row = memo(function Row({ projectId, line, selected, active, playing, colo
         </CharacterSelect>
       </div>
       <div className="min-w-0 space-y-1.5">
-        <textarea lang="ja" className="field resize-y !py-1.5 text-[13px] leading-6" rows={Math.max(2, Math.ceil(line.text.length / 40))} aria-label={`Words of ${line.id}`} value={line.text} placeholder={line.text ? undefined : 'Write the words of this line'} onChange={event => onEdit(line.id, item => setText(item, event.target.value), 'words')} />
+        <input type="text" lang="ja" data-dialogue-words className="field !py-1.5 text-[13px] leading-6" aria-label={`Words of ${line.id}`}
+          value={composition ?? inputText} placeholder="Write the words of this line"
+          onKeyDown={event => { if (event.key === 'Escape') event.stopPropagation() }}
+          onCompositionStart={event => { composing.current = true; setComposition(event.currentTarget.value) }}
+          onCompositionEnd={event => { composing.current = false; setComposition(null); editWords(event.currentTarget.value) }}
+          onChange={event => {
+            if (composing.current) setComposition(event.currentTarget.value)
+            else editWords(event.currentTarget.value)
+          }} />
         {edited && <p className="text-[11px] leading-5 text-[#8b93a3]"><span className="mr-1">Recognised:</span>{marks.map((part, index) => part.kind === 'same' ? <span key={index}>{part.text}</span>
           : part.kind === 'del' ? <del key={index} className="rounded bg-[#3d2025] px-0.5 text-[#ffaaa7]">{part.text}</del> : <ins key={index} className="rounded bg-[#173a2b] px-0.5 text-[#9ff0c8] no-underline">{part.text}</ins>)}</p>}
         {line.subtitle_text && line.subtitle_text !== line.text && <p className="text-[11px] leading-5 text-[#8b93a3]"><span className="mr-1">Subtitle:</span><span className="text-[#c9cfda]">{line.subtitle_text}</span>
@@ -151,8 +165,9 @@ function PlayheadClock({ origin }: { origin: number }) {
 }
 
 /** Review and correct the dialogue Qwen compiled from the transcript, the subtitles and the pictures; Direction starts from the saved result. */
-export default function DialogueTab({ projectId, detail, working, act, run, onContinue, proxyReady }: {
-  projectId: string; detail: SequenceDetail; working: boolean; act: Act; run: Run; onContinue: () => void; proxyReady: boolean
+export default function DialogueTab({ projectId, detail, working, autosaving, act, run, onContinue, proxyReady, beforeLeave }: {
+  projectId: string; detail: SequenceDetail; working: boolean; autosaving: boolean; act: Act; run: Run; onContinue: () => void; proxyReady: boolean
+  beforeLeave: RefObject<(() => Promise<boolean>) | null>
 }) {
   const view = detail.compilation
   const info = detail.sequence
@@ -180,19 +195,22 @@ export default function DialogueTab({ projectId, detail, working, act, run, onCo
     if (current && next && !sameContent(current, next)) { history.current = record(history.current, current, label, Date.now()); setHistoryVersion(version => version + 1) }
     setDraft(next)
   }, [setDraft])
-  const [baseId, setBaseId] = useState<string | undefined>(result?.id)
-  const [original, setOriginal] = useState<Compilation | null>(result?.content ?? null)
+  const [base, setBaseState] = useState({ id: result?.id, content: result?.content ?? null })
+  const baseRef = useRef(base)
+  const setBase = useCallback((id: string | undefined, content: Compilation | null) => {
+    baseRef.current = { id, content }
+    setBaseState(baseRef.current)
+  }, [])
   const [selected, setSelected] = useState<string | null>(null)
   const [filter, setFilter] = useState<Filter>('all')
-  const dialogueDirty = !!draft && !!original && !sameContent(draft, original)
-  const sourceChanged = !!result && baseId !== undefined && result.id !== baseId && dialogueDirty
+  const dialogueDirty = !!draft && !!base.content && !sameContent(draft, base.content)
+  const sourceChanged = !!result && base.id !== undefined && result.id !== base.id && dialogueDirty
   useEffect(() => {
-    if (result && result.id !== baseId && !dialogueDirty) {
+    if (result && result.id !== base.id && !dialogueDirty && !working) {
       replace(result.content, 'load the new dialogue')
-      setOriginal(result.content)
-      setBaseId(result.id)
+      setBase(result.id, result.content)
     }
-  }, [result, baseId, dialogueDirty, replace])
+  }, [result, base.id, dialogueDirty, replace, setBase, working])
   useEffect(() => { player.setRange({ start: info.start_time, end: info.end_time }) }, [player, info.start_time, info.end_time])
   // The shot boundaries placed on the timeline: a draft until saved, reset when the saved ones change.
   const savedKey = JSON.stringify(info.shot_points ?? [])
@@ -249,7 +267,7 @@ export default function DialogueTab({ projectId, detail, working, act, run, onCo
     requestAnimationFrame(() => {
       const row = document.getElementById(`line-${id}`)
       row?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
-      if (!from) row?.querySelector('textarea')?.focus()
+      if (!from) row?.querySelector<HTMLInputElement>('[data-dialogue-words]')?.focus()
     })
   }, [change, duration, playhead])
   const undo = useCallback(() => {
@@ -330,21 +348,50 @@ export default function DialogueTab({ projectId, detail, working, act, run, onCo
     else if (event.key === 'Escape' && selectedMarker) { event.stopPropagation(); setSelectedMarker(null) }
   }
 
-  function save(finalize = false) {
-    if (sourceChanged) return Promise.resolve(false)
-    return act(finalize ? 'confirm-dialogue' : 'save-dialogue', async () => {
-      const saved = result ? await sequenceApi.saveDialogue(info.id, {
-        result_id: baseId || result.id,
-        content: dialogueDirty && draft ? payload(draft) : undefined,
-        points: pointsDirty ? points : undefined,
+  const pendingSave = useRef<Promise<boolean> | null>(null)
+  const failedDraft = useRef<Compilation | null>(null)
+  const save = useCallback((finalize = false, automatic = false) => {
+    if (pendingSave.current || sourceChanged) return Promise.resolve(false)
+    const snapshot = draftRef.current
+    const baseline = baseRef.current
+    const edited = snapshot && baseline.content && !sameContent(snapshot, baseline.content)
+    if (automatic && !edited) return Promise.resolve(true)
+    if (snapshot && Object.keys(problemsById(snapshot.lines, duration)).length) return Promise.resolve(false)
+    const request = act(finalize ? 'confirm-dialogue' : automatic ? 'autosave-dialogue' : 'save-dialogue', async () => {
+      const saved = baseline.id ? await sequenceApi.saveDialogue(info.id, {
+        result_id: baseline.id,
+        content: edited ? payload(snapshot) : undefined,
+        points: !automatic && pointsDirty ? points : undefined,
         confirm: finalize,
       }) : await sequenceApi.setShotPoints(info.id, points)
-      setOriginal(saved.compilation?.result?.content ?? null)
-      setDraft(saved.compilation?.result?.content ?? null)
-      setBaseId(saved.compilation?.result?.id)
+      const stored = saved.compilation?.result
+      // Keep the editor's line IDs, whitespace and caret during background writes.
+      setBase(stored?.id, automatic ? snapshot : stored?.content ?? null)
+      if (!automatic && draftRef.current === snapshot) setDraft(stored?.content ?? null)
       return saved
+    }).then(ok => {
+      failedDraft.current = ok ? null : snapshot
+      pendingSave.current = null
+      return ok
     })
-  }
+    pendingSave.current = request
+    return request
+  }, [act, duration, info.id, points, pointsDirty, setBase, setDraft, sourceChanged])
+  useEffect(() => {
+    if (!dialogueDirty || working || compileJob || sourceChanged || Object.keys(problems).length || draft === failedDraft.current) return
+    const timer = window.setTimeout(() => { void save(false, true) }, 750)
+    return () => window.clearTimeout(timer)
+  }, [compileJob, dialogueDirty, draft, problems, save, sourceChanged, working])
+  useLayoutEffect(() => {
+    beforeLeave.current = async () => {
+      if (pendingSave.current && !await pendingSave.current) return false
+      while (draftRef.current && baseRef.current.content && !sameContent(draftRef.current, baseRef.current.content)) {
+        if ((working && !autosaving) || compileJob || !await save(false, true)) return false
+      }
+      return true
+    }
+    return () => { beforeLeave.current = null }
+  }, [autosaving, beforeLeave, compileJob, save, working])
   async function confirm() {
     if (!result || !draft) return
     if (state === 'confirmed' && !dirty) { onContinue(); return }
@@ -361,9 +408,8 @@ export default function DialogueTab({ projectId, detail, working, act, run, onCo
   function useOriginal() {
     if (window.confirm('Use the original transcript as the dialogue? Your previous compilation stays in history.')) void act('use-source', async () => {
       const saved = await sequenceApi.useSourceDialogue(info.id)
-      setOriginal(saved.compilation?.result?.content ?? null)
+      setBase(saved.compilation?.result?.id, saved.compilation?.result?.content ?? null)
       replace(saved.compilation?.result?.content ?? null, 'use the original transcript')
-      setBaseId(saved.compilation?.result?.id)
       return saved
     })
   }
@@ -396,7 +442,7 @@ export default function DialogueTab({ projectId, detail, working, act, run, onCo
       <p className="muted text-[11px] leading-5">Playhead <PlayheadClock origin={info.start_time} /> in the sequence. <kbd className="rounded bg-[#262b35] px-1">J</kbd>/<kbd className="rounded bg-[#262b35] px-1">K</kbd> move between lines, <kbd className="rounded bg-[#262b35] px-1">Space</kbd> plays or pauses the selected line, <kbd className="rounded bg-[#262b35] px-1">Ctrl+Z</kbd>/<kbd className="rounded bg-[#262b35] px-1">Ctrl+Shift+Z</kbd> undo and redo (outside a text field). <strong className="font-semibold">Add line</strong> between two lines adds one; a transcript line the dialogue lost shows there as <strong className="font-semibold">Restore</strong>. The crosshair next to a time sets it to the playhead. On the timeline, drag a shot to place where it starts.</p>
       {marker && <BoundaryCard marker={marker} markers={markers} cuts={cuts} lines={lines} origin={info.start_time} duration={duration} disabled={busy}
         onPlace={place} onRelease={release} onClose={() => setSelectedMarker(null)} onSave={!draft && pointsDirty ? () => void save() : undefined} />}
-      {draft && <section aria-label="Voices" className="rounded-xl border hairline bg-[#1b202a] p-4" inert={working}>
+      {draft && <section aria-label="Voices" className="rounded-xl border hairline bg-[#1b202a] p-4" inert={working && !autosaving}>
         <h3 className="text-sm font-semibold">Voices</h3>
         <p className="muted mb-3 text-[11px] leading-5">Decide who owns each voice once; it is applied to every line of that voice, and the bible keeps your decision.</p>
         {voices.length ? <ul className="space-y-2">{voices.map(({ label, voice, count }) => <li key={label} className="flex items-center gap-2">
@@ -443,7 +489,7 @@ export default function DialogueTab({ projectId, detail, working, act, run, onCo
         <span className="min-w-0 flex-1">Speech runs on past the end of the sequence into cut {nextCut.number}: “{speechHint.text_before}” <strong className="text-white">“{speechHint.words_after}”</strong></span>{addButton}</p>}
 
       {compileJob && <p role="status" className="flex items-center gap-2 px-4 py-2 text-xs text-[#d6c8ff]"><LoaderCircle size={14} className="animate-spin" aria-hidden />{compileJob.stage === 'Inputs changed, restarting' ? 'Restarting with your changes' : compileJob.status === 'queued' ? 'Dialogue compilation queued' : compileJob.stage}</p>}
-      {sourceChanged && <p role="alert" className="bg-[#4a3a17] px-4 py-2 text-xs text-[#ffd59a]">The saved dialogue changed. Copy any edits you want to keep, then <button type="button" className="underline" onClick={() => { if (result) { replace(result.content, 'load the current dialogue'); setOriginal(result.content); setBaseId(result.id) } }}>load the current dialogue</button>.</p>}
+      {sourceChanged && !working && <p role="alert" className="bg-[#4a3a17] px-4 py-2 text-xs text-[#ffd59a]">The saved dialogue changed. Copy any edits you want to keep, then <button type="button" className="underline" onClick={() => { if (result) { replace(result.content, 'load the current dialogue'); setBase(result.id, result.content) } }}>load the current dialogue</button>.</p>}
       {!draft ? <div className="flex flex-1 flex-col items-center justify-center gap-3 p-10 text-center">
           <WandSparkles size={22} className="text-[#e0a96d]" /><p className="text-sm font-semibold">The dialogue has not been compiled yet</p>
           {failedJob?.error && <p role="alert" className="max-w-md text-xs leading-5 text-[#ffaaa7]">The last attempt failed: {failedJob.error}</p>}
@@ -451,7 +497,7 @@ export default function DialogueTab({ projectId, detail, working, act, run, onCo
           <div className="flex gap-2"><button type="button" className="btn btn-primary !text-xs" disabled={busy} onClick={() => void run('compile')}><WandSparkles size={13} /> Compile dialogue</button><button type="button" className="btn btn-quiet !text-xs" disabled={busy} onClick={useOriginal}>Use the original transcript</button></div>
         </div>
           : <>
-            <ol className={`scrollbar min-h-0 flex-1 overflow-y-auto p-3 ${filter === 'all' ? '' : 'space-y-2'}`} aria-label="Dialogue lines" inert={working}>
+            <ol className={`scrollbar min-h-0 flex-1 overflow-y-auto p-3 ${filter === 'all' ? '' : 'space-y-2'}`} aria-label="Dialogue lines" inert={working && !autosaving}>
               {shown.map((line, index) => {
                 const row = <Row projectId={projectId} key={line.id} line={line} selected={selected === line.id} active={activeId === line.id} playing={!paused && playingId === line.id}
                   colour={colours.get(line.id) ?? lineColour(0)} shotsInside={inside.get(line.id) ?? ''} problems={problems[line.id] || []} duration={duration} added={isNew(line, newFrom)} options={options} characters={characters}
@@ -464,7 +510,7 @@ export default function DialogueTab({ projectId, detail, working, act, run, onCo
             </ol>
             {draft.open_questions.length > 0 && <div className="shrink-0 border-t hairline px-4 py-2"><p className="label !mb-1">Dialogue questions</p><ul className="list-disc space-y-0.5 pl-5 text-xs leading-5 text-[#ffd59a]">{draft.open_questions.map((question, index) => <li key={index}>{question}</li>)}</ul></div>}
             <footer className="flex shrink-0 flex-wrap items-center gap-2 border-t hairline p-3">
-              <span className="mr-auto text-[11px] text-[#aeb5c1]">{dirty ? 'Unsaved changes' : state === 'confirmed' ? <span className="inline-flex items-center gap-1 text-[#9ff0c8]"><Check size={12} /> Saved</span> : 'No changes'}{Object.keys(problems).length ? ` · ${Object.keys(problems).length} line${Object.keys(problems).length > 1 ? 's' : ''} need fixing` : ''}
+              <span role="status" className="mr-auto text-[11px] text-[#aeb5c1]">{autosaving ? 'Saving dialogue…' : dirty ? 'Unsaved changes' : <span className="inline-flex items-center gap-1 text-[#9ff0c8]"><Check size={12} /> Dialogue saved</span>}{Object.keys(problems).length ? ` · ${Object.keys(problems).length} line${Object.keys(problems).length > 1 ? 's' : ''} need fixing` : ''}
                 {points.length > 0 && ` · ${points.length} shot boundar${points.length > 1 ? 'ies' : 'y'} placed by you`}{pointsDirty && detail.plan ? ' · saving moves the planned shots, which must then be written again' : ''}</span>
               <button type="button" className="btn btn-quiet !py-2 !text-xs" disabled={busy} onClick={useOriginal} title="Replace everything with the original transcript, uncorrected">Use original transcript</button>
               <button type="button" className="btn btn-quiet !py-2 !text-xs" disabled={busy} onClick={rerun} title="Qwen compiles the dialogue again"><RefreshCw size={13} /> Re-run Qwen</button>

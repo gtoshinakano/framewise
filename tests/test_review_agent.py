@@ -261,12 +261,17 @@ class ContinuityTest(Base):
                 VALUES ('e1','r2','first','[100,100,500,700]',?,'auto')""", (SAKUTA,))
             conn.execute("UPDATE character_detections SET label_source='auto' WHERE id='d2'")
 
-    def test_renaming_away_a_character_the_scene_shows_is_undone_whole(self):
+    def test_one_person_is_never_named_on_two_boxes(self):
+        # Episode 4 cut 63: Marika and the girl seen from behind were both named Marika
         answer = self.act('c1', 'characters', [{'do': 'name', 'box': 'B1', 'character': 'Mai'},
-                                              {'do': 'name', 'box': 'B2', 'character': 'Mai'}]).json()
+                                              {'do': 'name', 'box': 'B2', 'character': 'Mai', 'not_these': ['Sakuta'], 'why': 'a girl'}]).json()
+        self.assertEqual(len(answer['applied']), 1, answer)
+        self.assertIn('B1 is already Mai', answer['refused'][0]['reason'])
+
+    def test_renaming_away_a_character_the_scene_shows_is_refused(self):
+        answer = self.act('c1', 'characters', [{'do': 'name', 'box': 'B2', 'character': 'Mai'}]).json()
         self.assertEqual(answer['applied'], [])
         self.assertIn('Sakuta', answer['refused'][0]['reason'])
-        self.assertEqual(db.one("SELECT character_context_id FROM character_detections WHERE id='d1'")['character_context_id'], None)
         again = self.act('c1', 'characters', [{'do': 'name', 'box': 'B2', 'character': 'Mai', 'not_these': ['Sakuta'], 'why': 'a girl'}]).json()
         self.assertEqual(len(again['applied']), 1, again)
 

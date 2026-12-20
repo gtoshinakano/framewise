@@ -14,6 +14,29 @@ from . import audio_lines, audio_ranges, aux_room, line_voices, name_glossary, t
 from .audio_matching import assign_words, overlap_index, reconcile_speakers, restore_aligned_text
 
 log = logging.getLogger(__name__)
+
+
+def pad_new_lines(conn, episode_id, lines, overlaps):
+    """Wrap the new lines in their voice (``line_padding``) before they are saved, when the voice track is ready; the
+    lines that stay (the person's, outside the span) bound them. Never fails the transcription."""
+    try:
+        from . import line_padding
+        track = line_padding.track_for(conn, episode_id)
+        if not track or not lines:
+            return
+        fresh = [dict(id=f'new{i}', start_time=line['start_time'], end_time=line['end_time']) for i, line in enumerate(lines)
+                 if not overlaps(line['start_time'], line['end_time'])]
+        if not fresh:
+            return
+        low, high = min(l['start_time'] for l in fresh) - 5, max(l['end_time'] for l in fresh) + 5
+        kept = [dict(row) for row in conn.execute("""SELECT id,start_time,end_time FROM transcript_segments WHERE episode_id=? AND
+            superseded_by IS NULL AND deleted=0 AND end_time>? AND start_time<?""", (episode_id, low, high))]
+        changes, _ = line_padding.wrap(fresh + kept, track, editable=lambda line: line['id'].startswith('new'))
+        index = {f'new{i}': line for i, line in enumerate(lines)}
+        for key, (start, end, *_voice) in changes.items():
+            index[key]['start_time'], index[key]['end_time'] = start, end
+    except Exception:
+        log.exception('Padding the new lines of %s failed', episode_id)
 DIARIZATION = 'pyannote/speaker-diarization-community-1'
 ASR = 'Qwen/Qwen3-ASR-1.7B'
 ALIGNER = 'Qwen/Qwen3-ForcedAligner-0.6B'
@@ -338,6 +361,7 @@ def transcribe_episode(snapshot, payload, audio, temp):
                 kept += inside and old['origin'] != 'model'
                 protected.append((old['start_time'], old['end_time']))
         overlaps = overlap_index(protected)
+        pad_new_lines(conn, episode_id, lines, overlaps)
         added = 0
         open_lines = False
         rules = transcript_names.alias_rules(snapshot.data['glossary'])

@@ -21,6 +21,7 @@ import difflib
 import io
 import json
 import os
+import re
 import sys
 import time
 import traceback
@@ -717,7 +718,7 @@ def _two_people_check(cut, surface, actions):
     merged = {item['box'].upper(): item['people_inside'] for item in report.get('two_people_in_one_box') or []}
     fixing = {str(a.get('box') or '').upper() for a in actions if isinstance(a, dict) and a.get('do') in ('remove', 'resize')}
     return [{'action': action, 'reason': f"The detectors see two people inside {action.get('box')} ({merged[str(action.get('box')).upper()]}): "
-             "one box is one person. Split it: add one box per detected person (with their names) and remove or resize this one. "
+             "one box is one person. Split it: in a batch answer {\"do\": \"split\"} for this item; otherwise add one box per detected person and remove this one. "
              'If you looked and it really is one person, send the action again with "one_person": true.'}
             for action in naming if str(action.get('box') or '').upper() in merged and str(action.get('box')).upper() not in fixing]
 
@@ -729,16 +730,51 @@ def tool_compare(args):
     if not character:
         raise ToolError('Name the character to compare with')
     packet = api('GET', f'/api/cuts/{cut}/review-agent/characters')
+    frame = 'first'
+    colour = args.get('colour')
+    if colour is None and str(args.get('box') or '').strip().isdigit():
+        colour = int(str(args['box']).strip())  # "2": a Target-frames colour, not a first-frame box
+    if not args.get('xyxy') and not args.get('box') and colour is None and STATE.get('batch'):
+        # the open batch asks about a person with no box yet on this cut (a not_boxed item): compare that person
+        # (cut 188: the agent compared without xyxy four times and always got B1, Kippei)
+        here = [item for item in (STATE['batch'].get('items') or {}).values()
+                if isinstance(item, dict) and str(item.get('cut')) == str(args.get('cut'))]
+        unboxed = [item['xyxy'] for item in here if item.get('xyxy') and not item.get('box')]
+        if len(unboxed) == 1 and len(here) == 1:
+            args = {**args, 'xyxy': unboxed[0]}
     if args.get('xyxy'):
         xyxy = [float(value) for value in args['xyxy']]
+    elif colour is not None:
+        # a Target-frames colour: its largest box on the frame asked (else on any frame)
+        targets = api('GET', f'/api/cuts/{cut}/review-agent/targets')
+        wanted_frame = str(args.get('frame') or '').upper()
+        found = [(f['frame'], box) for f in targets.get('frames') or [] for box in f.get('boxes') or []
+                 if box.get('colour') == int(colour) and (not wanted_frame or f['frame'].upper() == wanted_frame)]
+        if not found:
+            raise ToolError(f'Colour {colour} has no box' + (f' on {wanted_frame}' if wanted_frame else '') +
+                            f"; colours: {', '.join(str(c['colour']) for c in targets.get('colours') or [])}")
+        frame, box = max(found, key=lambda pair: pair[1].get('area_share') or 0)
+        xyxy = box['xyxy']
     else:
         wanted = str(args.get('box') or '').upper()
-        box = next((item for item in packet.get('boxes') or [] if item['box'].upper() == wanted), None)
+        boxes = packet.get('boxes') or []
+        unnamed = [item for item in boxes if not item.get('character')]
+        if not wanted and STATE.get('batch'):
+            # the box the open batch asks about on this cut (the agent compares the item it is deciding)
+            asked = [item.get('box') for item in (STATE['batch'].get('items') or {}).values()
+                     if isinstance(item, dict) and item.get('box') and str(item.get('cut')) == str(args.get('cut'))]
+            if len(asked) == 1:
+                wanted = asked[0].upper()
+        if not wanted and len(boxes) == 1:
+            wanted = boxes[0]['box']
+        elif not wanted and len(unnamed) == 1:
+            wanted = unnamed[0]['box']  # the one box without a name is the one in question
+        box = next((item for item in boxes if item['box'].upper() == wanted), None)
         if not box:
-            raise ToolError(f'"{wanted}" is not a first-frame box; boxes: {", ".join(item["box"] for item in packet.get("boxes") or []) or "none"}')
+            raise ToolError(f'"{wanted}" is not a first-frame box (give box, e.g. "B2"); boxes: {", ".join(item["box"] for item in packet.get("boxes") or []) or "none"}')
         xyxy = box['xyxy']
     refs = api('GET', f"/api/episodes/{STATE['episode'] or episode_id(args)}/review-agent/references",
-               params={'character': character, 'exclude_cut': cut})['references']
+               params={'character': character, 'exclude_cut': cut, 'near_cut': cut})['references']
     key = (cut, character.lower())
     if not refs:
         STATE['compared'].setdefault(key, []).append((xyxy, 'NO_REFERENCE'))
@@ -759,13 +795,13 @@ def tool_compare(args):
             break
         if not name or name.lower() == character.lower():
             continue
-        found = api('GET', f'/api/episodes/{episode}/review-agent/references', params={'character': name, 'exclude_cut': cut})['references']
+        found = api('GET', f'/api/episodes/{episode}/review-agent/references', params={'character': name, 'exclude_cut': cut, 'near_cut': cut})['references']
         if found:
             options.append((name, found))
     import random
     random.Random(hash((cut, character))).shuffle(options)
     letters = 'ABCD'
-    images = [api('GET', f'/api/cuts/{cut}/review-agent/picture', params={'frame': 'first', 'crop': _box_crop(xyxy, packet['image_size'], pad=0.08)}, raw=True)]
+    images = [api('GET', f'/api/cuts/{cut}/review-agent/picture', params={'frame': frame, 'crop': _box_crop(xyxy, packet['image_size'], pad=0.08)}, raw=True)]
     legend = []
     for letter, (name, found) in zip(letters, options):
         for ref in found[:2]:
@@ -810,10 +846,15 @@ def _identity_check(cut, surface, actions):
         info = cast.get(name.lower())
         if not info or info.get('unregistered'):
             continue  # Unregistered cards and unknown names have their own refusals in the app
+        if action.get('carried_name'):
+            continue  # a split keeps the old box's name on its largest person
         box = boxes.get(str(action.get('box') or '').upper()) if action['do'] == 'name' else None
         xyxy = box['xyxy'] if box else action.get('xyxy')
-        if box and ((box.get('character') or '').lower() == name.lower() or
-                    any(c['character'].lower() == name.lower() for c in box.get('candidates') or [])):
+        candidates = (box or {}).get('candidates') or []
+        top = max([c.get('score') or 0 for c in candidates] + [0])
+        # a gallery candidate counts only when it leads (cut 244: a third-place 0.6 "Grandfather Sasano" named the bookshop keeper)
+        strong = any(c['character'].lower() == name.lower() and (c.get('score') or 0) >= max(0.8, top - 0.05) for c in candidates)
+        if box and ((box.get('character') or '').lower() == name.lower() or strong):
             continue
         tries = STATE['compared'].get((cut, name.lower()), [])
         matching = [verdict for seen, verdict in tries if xyxy and comfy_tools.iou(seen, [float(v) for v in xyxy]) >= 0.6]
@@ -828,6 +869,140 @@ def _identity_check(cut, surface, actions):
             reason = (f'Compare first: framewise_compare(cut, box or xyxy, character="{name}") shows the box beside pictures that surely '
                       f'show {name}. Name it only after a YES.')
         refused.append({'action': action, 'reason': reason})
+    return refused
+
+
+PER_CUT_CALLS = int(os.environ.get('FW_PER_CUT_CALLS', '8'))
+BATCH_TOOLS = {'framewise_batch', 'framewise_decide', 'framewise_worklist', 'framewise_run', 'framewise_undo', 'framewise_focus'}
+
+
+def _per_cut_budget(name, args, value):
+    """In batch work, extra looks at one cut cost minutes each (run 8 spent 25 minutes and 12 calls on cut 40's Target
+    frames). After ``PER_CUT_CALLS`` of them a note says to decide with what is known or leave the item."""
+    if name in BATCH_TOOLS or not STATE.get('batch') or args.get('cut') is None or not isinstance(value, dict):
+        if name == 'framewise_batch':
+            STATE['per_cut'] = {}
+        return value
+    counts = STATE.setdefault('per_cut', {})
+    key = str(args.get('cut'))
+    counts[key] = counts.get(key, 0) + 1
+    if counts[key] >= PER_CUT_CALLS:
+        value = {**value, 'budget_note': (f'{counts[key]} extra calls on cut {key} in this batch: decide now with what you know '
+                                          '(frames_ok for frames whose boxes are right, ignore_colours for background people), '
+                                          'or leave this item for the person, and go on with the batch.')}
+    return value
+
+
+DUPLICATE_WORDS = ('duplicate', 'same person', 'twice', 'double')
+
+
+def _duplicate_check(cut, surface, actions):
+    """ComfyUI guard: a box removed as "a duplicate" must not be a second person. Run 7 unboxed Yuzuyu (cut 89) as "a
+    duplicate inside B1 (Onda Kyouko)" because the two boxes overlapped. Refused when the detectors find a person in the
+    removed box that is not the person of the box it is said to repeat."""
+    removes = [a for a in actions or [] if isinstance(a, dict) and a.get('do') in ('remove', 'delete', 'remove_box', 'delete_box')
+               and any(word in str(a.get('why') or '').lower() for word in DUPLICATE_WORDS)]
+    if surface != 'characters' or not removes:
+        return []
+    try:
+        packet = api('GET', f'/api/cuts/{cut}/review-agent/characters')
+        seen = tool_detect_people({'cut': cut, 'frame': 'first', 'threshold': GUARD_THRESHOLD})
+        report = seen['comparison']
+    except Exception:
+        return []
+    own = {str(entry['box']).upper(): entry['detection'] for entry in report.get('matched') or []}
+    # a person the matching left out because the box is loose (cut 54: the schoolgirl's box was twice her width, IoU 0.39)
+    detections = [d['xyxy'] for model in ('sam3', 'rtdetr') for d in (seen.get('detected') or {}).get(model) or []]
+    boxes_by = {str(b['box']).upper(): b['xyxy'] for b in packet.get('boxes') or []}
+
+    def inside(det, box):
+        w = max(0.0, min(det[2], box[2]) - max(det[0], box[0])) * max(0.0, min(det[3], box[3]) - max(det[1], box[1]))
+        return w / max(1.0, (det[2] - det[0]) * (det[3] - det[1]))
+    for handle, xyxy in boxes_by.items():
+        if handle in own:
+            continue
+        others = [b for h, b in boxes_by.items() if h != handle]
+        for det in detections:
+            if inside(det, xyxy) >= 0.8 and all(comfy_tools.iou(det, other) < 0.5 and inside(det, other) < 0.8 for other in others):
+                own[handle] = det
+                break
+    refused = []
+    for action in removes:
+        handle = str(action.get('box') or '').upper()
+        mine = own.get(handle)
+        others = [xyxy for box, xyxy in own.items() if box != handle]
+        if mine and all(comfy_tools.iou(mine, other) < 0.5 for other in others):
+            box = next((b for b in packet.get('boxes') or [] if b['box'].upper() == handle), {})
+            wide = [b['box'] for b in packet.get('boxes') or [] if b['box'].upper() != handle and b['box'].upper() not in own
+                    and comfy_tools.iou(b['xyxy'], box.get('xyxy') or mine) > 0.3]
+            if wide:  # cut 250: the named B1 spanned two people and B2 was the tight box on one of them
+                refused.append({'action': action, 'reason': f'{handle} is the tight box on a person the detectors see; '
+                                f'{", ".join(wide)} matches nobody on its own and is the box too large. Keep {handle} (name it), '
+                                f'and resize {", ".join(wide)} onto the other person inside it, or remove it if nobody else is there.'})
+                continue
+            refused.append({'action': action, 'reason': f'{handle} is not a duplicate: the detectors find a person of its own there '
+                            f'([{", ".join(str(round(v)) for v in mine)}]){", named " + box["character"] if box.get("character") else ""}, '
+                            'not the person of the box it overlaps. Boxes overlap when people stand close. Keep or name it; remove it '
+                            'only as a background person (why without "duplicate").'})
+    return refused
+
+
+def _unboxed_people(cut, frame, touched):
+    """A sentence when both detectors see a real-size person on a Target frame that no box covers (Episode 4 cuts 144 and
+    208: frames marked right while Yuzuyu, and Misako hugging Eiichi, had no box), else None. Frames the answer itself
+    edits are left to the edit."""
+    if any(f == frame.upper() for f, _colour in touched):
+        return None
+    try:
+        seen = tool_detect_people({'cut': cut, 'frame': frame, 'threshold': 0.5})
+    except Exception:
+        return None
+    height = ((seen.get('image_size') or [640, 480])[1]) or 480
+    boxes = [b['xyxy'] for b in seen.get('app_boxes') or []]
+    rtdetr = [r['xyxy'] for r in (seen.get('detected') or {}).get('rtdetr') or [] if r.get('score', 0) >= 0.5]
+    for person in (seen.get('detected') or {}).get('sam3') or []:
+        xyxy = person['xyxy']
+        if (person.get('score', 0) >= 0.6 and (xyxy[3] - xyxy[1]) / height >= MISSED_MIN_HEIGHT
+                and any(comfy_tools.iou(xyxy, r) >= 0.5 for r in rtdetr)
+                and all(comfy_tools.iou(xyxy, b) < 0.4 for b in boxes)):
+            return (f'both detectors see a person at [{", ".join(str(round(v)) for v in xyxy)}] that no box covers: add_box for '
+                    'them (their colour, or "new"), or fit a box that holds two people onto one of them; if it is nobody who '
+                    'matters, send "suspects_checked": true with a why')
+    return None
+
+
+def _target_remove_check(cut, surface, actions):
+    """ComfyUI guard on Target frames: a box taken off a frame must not hold a person the detectors see filling it.
+    Episode 4 cut 114: Yuzuyu's close-up filled the frame and the agent removed her box on F2-F6 as "the whole frame".
+    A box moved to another colour (recolour), or a removal that says it is someone else (``not_this_person``), passes."""
+    removes = [a for a in actions or [] if isinstance(a, dict) and a.get('do') in ('remove_box', 'remove', 'delete_box')
+               and a.get('frame') and not a.get('not_this_person')]
+    if surface != 'targets' or not removes:
+        return []
+    try:
+        packet = api('GET', f'/api/cuts/{cut}/review-agent/targets')
+    except Exception:
+        return []
+    frames = {f['frame'].upper(): f for f in packet.get('frames') or []}
+    refused, seen = [], {}
+    for action in removes:
+        frame = str(action['frame']).upper()
+        box = next((b['xyxy'] for b in (frames.get(frame) or {}).get('boxes') or []
+                    if str(b['colour']) == str(action.get('colour'))), None)
+        if not box:
+            continue
+        if frame not in seen:
+            try:
+                seen[frame] = [d['xyxy'] for d in (tool_detect_people({'cut': cut, 'frame': frame, 'threshold': 0.5})
+                                                   .get('detected') or {}).get('sam3') or []]
+            except Exception:
+                seen[frame] = []
+        hit = [d for d in seen[frame] if comfy_tools.iou(d, box) >= 0.5]
+        if hit:
+            refused.append({'action': action, 'reason': f'SAM3 sees a person filling colour {action.get("colour")}\'s box on {frame} '
+                            f'([{", ".join(str(round(v)) for v in hit[0])}]): a close-up fills the whole frame. Keep the box (name '
+                            'the colour). If it is a different person from that colour, recolour it (or send "not_this_person": true '
+                            'with a why).'})
     return refused
 
 
@@ -847,11 +1022,20 @@ def _split_check(cut, surface, actions):
     for item in detected.get('rtdetr') or []:
         if all(comfy_tools.iou(item['xyxy'], other['xyxy']) < 0.6 for other in people):
             people.append(item)
+    # a tiny far figure is nobody the person boxes either (cut 195: a 52 px passer-by blocked a split)
+    height = (before.get('image_size') or [0, 480])[1] or 480
+    people = [p for p in people if (p['xyxy'][3] - p['xyxy'][1]) / height >= MISSED_MIN_HEIGHT]
     handles = {str(a.get('box') or '').upper() for a in removes}
     removed = [box for box in before.get('boxes') or [] if box['box'].upper() in handles]
     inside = [person for person in people for box in removed if comfy_tools.inside(person['xyxy'], box['xyxy']) >= 0.8]
     if not inside:
         return []
+    adds = any(isinstance(a, dict) and a.get('do') in ('add', 'add_box', 'resize', 'move_box') for a in actions or [])
+    # a named box over two people loses a character's person; an unnamed one over a group is background going away
+    crowded = any(box.get('character') and sum(1 for person in people if comfy_tools.inside(person['xyxy'], box['xyxy']) >= 0.8) >= 2
+                  for box in removed)
+    if not adds and not crowded:
+        return []  # unboxing one person who does not matter (a passer-by) is not a split
     try:
         trial = api('POST', f'/api/cuts/{cut}/review-agent/characters', {'actions': actions, 'run_id': STATE['run_id'], 'dry_run': True})
     except Exception:
@@ -892,6 +1076,10 @@ def tool_apply(args):
     blocked = _two_people_check(cut, surface, actions) if not args.get('dry_run') else []
     if not blocked and not args.get('dry_run'):
         blocked = _split_check(cut, surface, actions)
+    if not blocked and not args.get('dry_run'):
+        blocked = _duplicate_check(cut, surface, actions)
+    if not blocked and not args.get('dry_run'):
+        blocked = _target_remove_check(cut, surface, actions)
     if not blocked:
         blocked = _identity_check(cut, surface, actions)
     if blocked:
@@ -1297,8 +1485,28 @@ def tool_wait(args):
 
 
 def tool_undo(args):
+    """Undo one decision, one item of the current batch (item=N), the whole last framewise_decide (decision_id="last"),
+    or everything this run did."""
+    ids = []
+    if args.get('item') not in (None, ''):
+        ids = (STATE.get('decided') or {}).get(int(str(args['item']).lstrip('#')), [])
+        if not ids:
+            raise ToolError(f"Item {args['item']} of the current batch has no applied decision to undo")
+    elif str(args.get('decision_id') or '').lower() == 'last':
+        ids = STATE.get('last_decided') or []
+        if not ids:
+            raise ToolError('The last framewise_decide applied nothing')
+    if ids:
+        results = []
+        for ident in reversed(ids):  # later actions of an item first (a split's adds before its removal)
+            try:
+                results.append(api('POST', f'/api/agent-decisions/{ident}/undo?by=reviewer'))
+            except ToolError as exc:
+                results.append({'decision_id': ident, 'error': str(exc)})
+        return {'undone': sum(1 for r in results if r.get('undone')), 'results': results,
+                'note': 'Undone items come back in the next framewise_batch.'}
     if args.get('decision_id'):
-        return api('POST', f"/api/agent-decisions/{args['decision_id']}/undo")
+        return api('POST', f"/api/agent-decisions/{args['decision_id']}/undo?by=reviewer")
     if args.get('whole_run') and STATE['run_id']:
         return api('POST', f"/api/agent-runs/{STATE['run_id']}/undo")
     raise ToolError('Give decision_id, or whole_run=true to undo everything this block run did')
@@ -1512,7 +1720,865 @@ CUT = {'cut': {'type': ['integer', 'string'], 'description': 'Cut number in the 
 SURFACE = {'type': 'string', 'enum': ['characters', 'targets', 'voices', 'review']}
 CUTS = {'type': ['string', 'array'], 'items': {'type': 'integer'},
         'description': 'Cut numbers or ranges: [3, 4] or "1-43, 50". Omit for every cut of the episode.'}
+# --- batches: the person's manual work across many cuts at once (review_agent_batch.py) -----------------------------------
+
+SEE_IMAGES = os.environ.get('FW_SEE_IMAGES', '1') != '0'  # the deciding model sees the sheets itself (Inkling, Qwen4)
+DECIDE_HELP = {
+    'names': ('Per item: {"item": 1, "do": "keep"} (the name shown is right), {"item": 2, "do": "name", "character": "Name"} (a '
+              'candidate or a character whose reference you saw), {"item": 3, "do": "remove", "why": "background passer-by"} '
+              '(secondary, tiny, cut by the frame with no face, a duplicate), {"item": 4, "do": "unregistered", "not_these": [names '
+              'ruled out], "why": "..."} (a minor person who matters but has no record; same person in the episode = same card: '
+              'give "character": "Unregistered N" to reuse one), {"item": 8, "do": "add"} or {"do": "ignore"} for a kind "not_boxed" item (a person the detectors see that has no box: add it when they matter, ignore background, posters, reflections), {"item": 7, "do": "split", "names": ["Left person", "Right person"]} (one box over two or more people: the detectors box each; names left to right, or none: the old name stays with the largest person and the others come back unnamed), {"item": 6, "do": "new_character", "name": "Kippei\'s classmate", '
+              '"why": "..."} (a recurring person who speaks or acts in several cuts and has no record: the name the lines say, or '
+              'a role), {"item": 5, "do": "leave", "why": "..."} (only when you truly '
+              'cannot tell). Every item needs an answer.'),
+    'empty': ('Per item: {"item": 1, "do": "none"} (nobody identifiable on any of its frames: marks No characters), '
+              '{"item": 2, "do": "people", "why": "..."} (someone you could name is on the FIRST frame: boxes are added for the name '
+              'stage) or {"item": 3, "do": "later", "why": "Kippei rises into the shot from F2"} (the first frame is really empty and '
+              'someone identifiable comes in later: the Target frames name them). A hand, an arm, legs, feet, a back of the head or '
+              'a silhouette with no face is nobody identifiable.'),
+    'targets': ('Per item (one cut): {"item": 1, "frames_ok": ["F2", "F3"]} (the boxes on those flagged frames are right: marks them '
+                'reviewed; "all" for every flagged frame), "name_colour": {"2": "Name"}, "ignore_colours": [3] (a background '
+                'person), "merge": [[3, 1]] (colour 3 is the same person as colour 1), "actions": [raw targets actions '
+                '(remove_box, add_box, move_box, recolour, promote, reject, split) for what is wrong], "why": "...". Fix the '
+                'boxes first (actions), then frames_ok. An item\'s "suspects" say where the tracker likely doubled or swapped '
+                'someone: fix them (merge, remove_box) before calling that frame right, or, when you looked and it is really the same '
+                'person (someone walking up to the camera), send "suspects_checked": true with a why saying so.'),
+    'lines': ('Per item (one cut): {"item": 1, "ok": true} (the lines are right as they are) or {"item": 1, "actions": [voices '
+              'actions: rewrite {line, text}, split {line, at, texts, speakers?}, merge {lines, text?}, retime {line, from, to}, '
+              'remove {lines, why}, add {from, to, text, character?} for voice no line covers, speaker {lines, character}], '
+              '"why": "..."}. Words in the spoken language as heard; times in clip seconds.'),
+    'speakers': ('Per item (one line): {"item": 1, "character": "Name"}, {"item": 2, "character": "unregistered", "not_these": '
+                 '[...]}, or {"item": 3, "do": "leave", "why": "..."} (nobody you can name). A line that says a name is usually '
+                 'spoken TO that person.'),
+}
+
+
+def _box_at(cut_number, xyxy):
+    """The handle (B2) of the first-frame box at ``xyxy`` (within 3 px), or None."""
+    try:
+        boxes = api('GET', f"/api/cuts/{cut_id({'cut': cut_number})}/review-agent/characters").get('boxes') or []
+    except Exception:
+        return None
+    for box in boxes:
+        if box.get('xyxy') and all(abs(a - b) <= 3 for a, b in zip(box['xyxy'], xyxy)):
+            return box['box']
+    return None
+
+
+def _skipped(episode):
+    return STATE.setdefault('skipped', {}).setdefault(episode, set())
+
+
+def _cuts_arg(args):
+    """The cuts named, else the range of the last worklist (a batch without cuts once handed out the whole episode).
+    "all" asks for the whole episode."""
+    value = args.get('cuts')
+    if isinstance(value, list):
+        value = ','.join(str(v) for v in value)
+    if value and str(value).strip().lower() in ('all', 'episode', '*'):
+        return None
+    if value:
+        STATE['work_cuts'] = value
+        return value
+    return STATE.get('work_cuts')
+
+
+def tool_worklist(args):
+    """The ordered manual stages for these cuts and the next one."""
+    episode = episode_id(args)
+    if not STATE['run_id']:
+        _open_session(episode)
+    report = api('GET', f'/api/episodes/{episode}/review-agent/worklist',
+                 params={'cuts': _cuts_arg(args), 'skipped': ','.join(sorted(_skipped(episode)))})
+    report['stages'] = [{k: v for k, v in entry.items() if v not in ('', {}, None)} for entry in report['stages']]
+    nxt = report.get('next')
+    if nxt == 'prepare':
+        steps = next(entry for entry in report['stages'] if entry['stage'] == 'prepare').get('steps') or {}
+        def call(step, cuts):
+            if step == 'target_frames_again':  # the first frame now shows people the Target frames have no colour for
+                return f'framewise_run(step="target_frames", cuts="{cuts}", redo=true)'
+            return f'framewise_run(step="{step}", cuts="{cuts}")'
+        report['do_now'] = ('Queue the app steps: ' + '; '.join(call(step, cuts) for step, cuts in steps.items())
+                            + '. Then work the other stages (also_ready) while they run, and call framewise_worklist again.')
+    elif nxt != 'done':
+        report['do_now'] = f'framewise_batch(stage="{nxt}"' + (f', cuts="{_cuts_arg(args)}"' if _cuts_arg(args) else '') + ')'
+    if _skipped(episode):
+        report['left_this_session'] = len(_skipped(episode))
+    return report
+
+
+def _hear_for_batch(cut_number, cut):
+    """framewise_hear on one cut, reduced to what a decision needs."""
+    try:
+        heard = tool_hear({'cut': cut_number})
+    except Exception as exc:
+        return {'hear_failed': str(exc)[:200]}
+    lines = []
+    for row in heard.get('lines') or []:
+        item = {'line': row['line'], 'heard': _collapse(row.get('heard'))}
+        if _repetitive(row.get('heard')):
+            item['heard_note'] = 'one sound held or repeated: a yell, a cry, a laugh, or Whisper looping over music'
+        if row.get('same_words') is not None:
+            item['same_words'] = row['same_words']
+        if row.get('hints'):
+            item['hints'] = row['hints']
+        if row.get('voice_edges'):
+            item['voice_edges'] = row['voice_edges']
+        lines.append(item)
+    gaps = []
+    for gap in heard.get('speech_without_line') or []:
+        if _repetitive(gap.get('text')):
+            # Whisper loops one sound (「うおおお…」 hundreds of times) over a yell, a cry, a laugh, or music: never words
+            gaps.append({**{k: v for k, v in gap.items() if k != 'text'}, 'text': _collapse(gap.get('text')), 'sound_only': True,
+                         'note': 'one sound held or repeated: a yell or a cry (a short line such as 「うおおっ！」 when a character makes '
+                                 'it), or Whisper looping over music or a sigh (no line)'})
+        else:
+            gaps.append(gap)
+    return {'heard_lines': lines, **({'speech_without_line': gaps} if gaps else {})}
+
+
+def _collapse(text):
+    """Whisper's loops shortened: a character held 5+ times kept 3 times, a short unit repeated 5+ times kept 3 times."""
+    import re
+    if not text:
+        return text
+    text = re.sub(r'(.)\1{4,}', r'\1\1\1', text)
+    text = re.sub(r'((?:.{1,3}?))(?:\1){4,}', r'\1\1\1', text)
+    return text[:120]
+
+
+def _repetitive(text):
+    import re
+    core = re.sub(r'[\s、。,.!?！？ー〜~…・]', '', text or '')
+    if len(core) >= 4 and len(set(core)) == 1:
+        return True
+    if len(core) < 6:
+        return False
+    if len(set(core)) <= 2:
+        return True
+    for size in (1, 2, 3):  # one short unit repeated for most of the text
+        unit = core[:size]
+        if core.count(unit) * size >= 0.7 * len(core) and core.count(unit) >= 4:
+            return True
+    return False
+
+
+def tool_batch(args):
+    """The next items of one stage, numbered #1…, with one sheet (or one per cut for targets) the model looks at."""
+    episode = episode_id(args)
+    if not STATE['run_id']:
+        _open_session(episode)
+    stage = args.get('stage')
+    found = api('GET', f'/api/episodes/{episode}/review-agent/batch',
+                params={'stage': stage, 'cuts': _cuts_arg(args), 'size': args.get('size'), 'skipped': ','.join(sorted(_skipped(episode)))})
+    items = found.get('items') or []
+    if not items:
+        STATE['batch'] = None
+        return {'stage': stage, 'remaining': 0, 'note': 'Nothing left in this stage: call framewise_worklist for the next one.'}
+    if stage == 'names' and not args.get('no_detectors'):
+        items = items + _not_boxed_items(episode, items)
+    numbered = {}
+    shown = []
+    for number, item in enumerate(items, 1):
+        numbered[number] = item
+        row = {'item': number, **{k: v for k, v in item.items() if k != 'key'}}
+        if stage == 'lines':
+            row['lines'] = [{k: v for k, v in line.items() if k != 'id'} for line in item.get('lines') or []]
+            row.update(_hear_for_batch(item['cut'], item['key']))
+        shown.append(row)
+    if stage in VISION and not args.get('no_vision'):
+        seen = _parallel(lambda item: VISION[stage](episode, item), items)
+        for row, item, extra in zip(shown, items, seen):
+            row.update(extra)
+            item.update({k: v for k, v in extra.items() if k.startswith('vision')})  # framewise_decide reads them too
+    for row in shown:
+        row.pop('xyxy', None)
+        row.pop('image_size', None)
+    suggested = {}
+    for row in shown:
+        hint = _suggest(stage, row)
+        if hint:
+            row['suggested'] = hint
+            suggested[row['item']] = hint
+    STATE['batch'] = {'stage': stage, 'items': numbered, 'episode': episode, 'suggested': suggested}
+    images = []
+    if SEE_IMAGES:
+        keys = [item['key'] for item in items if item.get('kind') != 'not_boxed']
+        try:
+            if stage == 'targets':
+                for item in items:
+                    images.append(api('GET', f"/api/cuts/{item['key']}/review-agent/targets/sheet", raw=True, params={'all_frames': 'true'}))
+            elif stage != 'lines':
+                images.append(api('GET', f'/api/episodes/{episode}/review-agent/batch/sheet', params={'stage': stage, 'keys': ','.join(keys)}, raw=True))
+        except ToolError as exc:
+            shown.append({'sheet': f'not available: {exc}'})
+    answer = {'stage': stage, 'remaining_in_stage': found.get('remaining'), 'items': shown, 'how_to_answer': DECIDE_HELP[stage],
+              'then': ('framewise_decide(accept_suggested=true, decisions=[...]): every item with a "suggested" answer you agree with '
+                       'is taken as suggested; write a decision only for the items without one and those you disagree with.'
+                       if suggested else 'framewise_decide(decisions=[...]) with one decision per item, all items in one call.')}
+    if stage == 'names':
+        answer['sheet'] = ('One row per item: the frame (the box in yellow), the box crop with its current name, then a picture that surely '
+                           'shows each candidate (ref: Name). Compare face, eyes, hair style, age and build; outfits change, hair colour '
+                           'shifts with light. around = who the nearby cuts show (scenes are continuous).')
+        answer['vision_note'] = ('vision is the local vision model\'s answer for each item: WHO (a forced choice among the pictures of the '
+                                 'current name, the candidates and the people around: vision_picked), COUNT (TWO_OR_MORE: one box over '
+                                 'two people: answer split, never name it), ROLE (BACKGROUND: usually remove). '
+                                 'Strong agreement (vision_picked = the current name, ONE, MAIN) is a keep. A name vision_picked may be '
+                                 'given directly. A disagreement needs your judgement: the sheet, around, the candidates\' scores.')
+    if stage == 'targets':
+        answer['sheet'] = ('One sheet per item: every Target frame, each colour\'s box numbered and named ("1 Name"), unassigned crops in '
+                           'grey. F1 mirrors the first frame (fixed in the names stage).')
+    if stage == 'empty':
+        answer['sheet'] = 'One row per item: four frames spread over the cut.'
+    if stage == 'speakers':
+        answer['sheet'] = 'The picture in the middle of each line (#item): who is on screen while it is spoken.'
+        answer['cast_in_episode'] = found.get('cast_in_episode')
+    if images:
+        answer['_images'] = images
+    return answer
+
+
+MISSED_MIN_HEIGHT = float(os.environ.get('FW_MISSED_MIN_HEIGHT', '0.25'))  # a person the app missed, as a share of the frame height
+
+
+def _not_boxed_items(episode, items):
+    """People the detectors see on the first frame of the batch's cuts that no app box covers (cut 5 of Episode 4: a boy
+    beside Kippei had no box). Only people of a real size (``MISSED_MIN_HEIGHT``) become items; the agent adds them
+    (``add``, optionally with a name) or ignores them. Skipped ones never come back this session."""
+    skipped = _skipped(episode)
+    extra, seen = [], set()
+    for item in items:
+        cut = item['key'].split(':', 1)[0]
+        if cut in seen:
+            continue
+        seen.add(cut)
+        try:
+            found = tool_detect_people({'cut': cut, 'frame': 'first', 'threshold': GUARD_THRESHOLD})
+        except Exception:  # ComfyUI down: a second opinion, never a blocker
+            continue
+        size = found['image_size'] or [1280, 720]
+        merged = {entry['box'].upper() for entry in found['comparison'].get('two_people_in_one_box') or []}
+        for other in items:
+            if other['key'].split(':', 1)[0] == cut and str(other.get('box') or '').upper() in merged:
+                other['detectors'] = 'two people inside this box'
+        for entry in found['comparison'].get('not_boxed') or []:
+            x1, y1, x2, y2 = entry['xyxy']
+            share = (y2 - y1) / max(1.0, size[1])
+            key = f'{cut}:missing:{round(x1)},{round(y1)}'
+            if share < MISSED_MIN_HEIGHT or key in skipped:
+                continue
+            # a box that mostly lies in this detection is the same person boxed smaller (or a part of them)
+            if any(comfy_tools.inside(box['xyxy'], entry['xyxy']) >= 0.6 or comfy_tools.iou(box['xyxy'], entry['xyxy']) >= 0.3
+                   for box in found['app_boxes']):
+                continue
+            extra.append({'key': key, 'cut': item['cut'], 'box': None, 'kind': 'not_boxed', 'now': None, 'xyxy': [round(v, 1) for v in entry['xyxy']],
+                          'image_size': size, 'height_share': round(share, 3), 'center_x': round((x1 + x2) / 2 / max(1.0, size[0]), 3),
+                          'detector_score': entry['score'], 'around': item.get('around')})
+    return extra
+
+
+# The deciding model may not see pictures (a text model, or a provider whose image screening is down), so each batch
+# item also carries what the local vision model (FW_LOOK_URL) answered about it. Several looks run at once (Magnitude has
+# four slots).
+VISION_PARALLEL = int(os.environ.get('FW_VISION_PARALLEL', '4'))
+
+
+def _parallel(function, values):
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=max(1, VISION_PARALLEL)) as pool:
+        return list(pool.map(function, values))
+
+
+VISION_CROP = 320   # px wide: a box or a reference for a batch's vision check (the model reads 6 pictures ~3x faster)
+VISION_FRAME = 512  # px wide: the whole frame beside it
+
+
+def _crop_picture(cut, xyxy, size, frame='first', pad=0.08, width=VISION_CROP):
+    return api('GET', f'/api/cuts/{cut}/review-agent/picture', params={'frame': frame, 'crop': _box_crop(xyxy, size, pad=pad),
+                                                                        **({'width': width} if width else {})}, raw=True)
+
+
+def _first_ref(episode, name, exclude_cut):
+    try:
+        refs = api('GET', f'/api/episodes/{episode}/review-agent/references', params={'character': name, 'exclude_cut': exclude_cut, 'near_cut': exclude_cut})['references']
+    except ToolError:
+        return None
+    for ref in refs[:1]:
+        try:
+            return _crop_picture(ref['cut_id'], ref['xyxy'], ref['image_size'])
+        except ToolError:
+            return None
+    return None
+
+
+def _episode_cast(episode):
+    cached = STATE.setdefault('cast_order', {})
+    if episode not in cached:
+        try:
+            rows = api('GET', f'/api/episodes/{episode}/review-agent/cast')['characters']
+        except ToolError:
+            rows = []
+        cached[episode] = [row['name'] for row in rows if not row['unregistered'] and (row['boxed_in_episode'] or row['lines_in_episode'])][:8]
+    return cached[episode]
+
+
+def _names_vision(episode, item):
+    cut, _box = item['key'].split(':', 1)
+    options = []
+    for name in [item.get('now')] + [c['character'] for c in item.get('candidates') or []] + list((item.get('around') or {}).keys()):
+        if name and name not in options and not str(name).lower().startswith('unregistered'):
+            options.append(name)
+    if len(options) < 4:
+        # an unnamed box with no gallery shortlist: the episode's most seen characters fill the choice
+        for name in _episode_cast(episode):
+            if len(options) >= 4:
+                break
+            if name not in options:
+                options.append(name)
+    options = options[:4]
+    try:
+        images = [_crop_picture(cut, item['xyxy'], item.get('image_size') or [1280, 720]),
+                  api('GET', f'/api/cuts/{cut}/review-agent/picture', params={'frame': 'first', 'width': VISION_FRAME}, raw=True)]
+    except ToolError as exc:
+        return {'vision': f'no picture: {exc}'}
+    legend, letters, shown = [], 'ABCD', []
+    for name in options:
+        ref = _first_ref(episode, name, cut)
+        if ref is None:
+            continue
+        letter = letters[len(shown)]
+        images.append(ref)
+        shown.append(name)
+        legend.append(f'picture {len(images)}: person {letter}')
+    question = ('Picture 1 is one box of picture 2 (the whole frame). ' + ('Pictures ' + '; '.join(legend) + ' show known people. '
+                if legend else '') + 'Answer in four parts separated by " ; ": (1) WHO: ' + ('the letter of the known person picture 1 shows, '
+                'or NONE if none of them, or UNSURE' if legend else 'NONE') + '; (2) COUNT: ONE person, TWO_OR_MORE people, or '
+                'NOT_A_PERSON (an object, an empty area, or a person printed in a newspaper, a poster, a photo or on a screen); (3) ROLE: MAIN if the person is a subject of the shot (large, face or '
+                'body clearly shown, acting), BACKGROUND if a passer-by, a crowd member, tiny, blurred or only a sliver cut by the '
+                'frame edge; (4) one short sentence on the face, hair, age and clothes you see. Compare face shape, eyes, hair style '
+                'and length, age and build; hair colour shifts with light, outfits change. Example: "B ; ONE ; MAIN ; a little girl '
+                'with long hair in a yellow dress".')
+    try:
+        answer, _cost = look(images, question)
+    except ToolError as exc:
+        return {'vision': f'failed: {exc}'}
+    parts = [part.strip() for part in answer.split(';')]
+    head = (parts[0] if parts else '').upper()
+    picked = next((shown[letters.index(ch)] for ch in letters[:len(shown)] if head.startswith(ch) and (len(head) == 1 or not head[1].isalpha())), None)
+    result = {'vision': answer[:240]}
+    if picked:
+        result['vision_picked'] = picked
+        # A forced choice the vision model made counts like framewise_compare's YES for that box (the identity guard).
+        STATE['compared'].setdefault((cut, picked.lower()), []).append((item['xyxy'], 'YES'))
+    elif shown:
+        result['vision_picked'] = 'none of ' + ', '.join(shown) if head.startswith('NONE') else 'unsure'
+    if len(parts) > 1:
+        result['vision_count'] = parts[1].split()[0].upper() if parts[1] else ''
+    if len(parts) > 2:
+        result['vision_role'] = parts[2].split()[0].upper() if parts[2] else ''
+    return result
+
+
+def _empty_vision(episode, item):
+    cut = item['key']
+    seconds = float(item.get('seconds') or 1)
+    images = []
+    for share in (0.02, 0.35, 0.65, 0.95):
+        try:
+            images.append(api('GET', f'/api/cuts/{cut}/review-agent/picture', params={'frame': f'{seconds * share:.2f}', 'width': VISION_FRAME}, raw=True))
+        except ToolError:
+            pass
+    if not images:
+        return {'vision': 'no picture'}
+    question = ('These pictures are frames of one shot of an anime. A hand, an arm, legs, feet, the back of a head or a faceless '
+                'silhouette does not count. Is any person (or character) shown clearly enough to recognise who '
+                'it is: a face or a whole body of a real size, not only a hand, a tiny far figure, a silhouette or a blur? Answer '
+                'PEOPLE or NOBODY first, then one sentence on what the frames show.')
+    try:
+        answer, _cost = look(images, question)
+    except ToolError as exc:
+        return {'vision': f'failed: {exc}'}
+    return {'vision': answer[:240], 'vision_says': 'people' if answer.strip().upper().startswith('PEOPLE') else 'nobody' if answer.strip().upper().startswith('NOBODY') else 'unsure'}
+
+
+def _targets_vision(episode, item):
+    cut = item['key']
+    try:
+        image = api('GET', f'/api/cuts/{cut}/review-agent/targets/sheet', params={'all_frames': 'true'}, raw=True)
+    except ToolError as exc:
+        return {'vision': f'no sheet: {exc}'}
+    colours = '; '.join(f"colour {c['colour']} = {c.get('character') or 'unnamed'}{' (ignored)' if c.get('ignored') else ''}" for c in item.get('colours') or [])
+    flagged = ', '.join(item.get('flagged') or []) or 'none'
+    question = (f'This sheet shows the frames F1, F2… of one anime shot. Each coloured box is numbered with its colour and the name it '
+                f'carries ({colours}); grey boxes are unassigned detections. Flagged frames: {flagged}. For each frame say OK when every '
+                'box sits on one whole person, each colour stays the same person as in F1, and every person who matters (large, '
+                'acting) has a box; otherwise PROBLEM and what is wrong (a box on the wrong person, two people in one box, a box on '
+                'nothing, a person without a box, a background person boxed). One line per frame: "F2 OK" or "F3 PROBLEM: ...".')
+    try:
+        answer, _cost = look([image], question)
+    except ToolError as exc:
+        return {'vision': f'failed: {exc}'}
+    return {'vision': answer[:600]}
+
+
+VISION = {'names': _names_vision, 'empty': _empty_vision, 'targets': _targets_vision}
+
+
+def _suggest(stage, row):
+    """A suggested answer from the vision model's answer and the evidence, or None. The model accepts them all with
+    accept_suggested and writes only the items it disagrees with (NIM decodes ~5 tokens/s: every answer it writes costs)."""
+    if stage == 'names':
+        count, role, picked = row.get('vision_count'), row.get('vision_role'), row.get('vision_picked')
+        named = picked if picked and not picked.startswith(('none', 'unsure')) else None
+        if row.get('kind') == 'not_boxed':
+            if count == 'NOT_A_PERSON' or role == 'BACKGROUND' or (row.get('height_share') or 0) < 0.35:
+                return {'do': 'ignore', 'why': 'vision: background or not a person'}
+            return {'do': 'add', **({'character': named} if named else {}), 'why': 'vision: a person who matters without a box'}
+        if row.get('detectors') == 'two people inside this box':
+            return {'do': 'split'}  # only when the detectors see the two people: a split boxes what they see
+        top = (row.get('candidates') or [{}])[0]
+        if row.get('now') and top.get('character') == row['now'] and (top.get('score') or 0) >= 0.9 and count != 'TWO_OR_MORE':
+            return {'do': 'keep', 'why': f"gallery {top['score']} for {row['now']}"}  # cut 133: the vision model misread a sure match
+        if count == 'TWO_OR_MORE':
+            return None  # the vision model alone: often a person and a held object or a reflection; the agent decides
+        if count == 'NOT_A_PERSON':
+            return {'do': 'remove', 'why': 'vision: not a person', 'not_a_person': True}
+        if role == 'BACKGROUND' and (row.get('height_share') or 0) < 0.3:
+            return {'do': 'remove', 'why': 'vision: background person, small'}
+        if count == 'ONE' and named:
+            if row.get('now') == named:
+                return {'do': 'keep'}
+            candidates = [c['character'] for c in row.get('candidates') or []]
+            # only the gallery's own first choice (cuts 220/221: vision picks among weaker candidates named the mother "Satsuki"
+            # and a newspaper hand "Misako"); otherwise the agent compares first
+            if candidates and named == candidates[0]:
+                return {'do': 'name', 'character': named, 'why': 'vision picked this person among the references'}
+        return None
+    if stage == 'empty':
+        if row.get('vision_says') == 'nobody' and row.get('people_on_target_frames') in ('none', None, {}):
+            return {'do': 'none', 'why': 'vision: nobody identifiable'}
+        if row.get('vision_says') == 'people':
+            return {'do': 'people', 'why': 'vision: people on screen'}
+        return None
+    if stage == 'speakers':
+        usual = row.get('label_usually') or {}
+        total = sum(usual.values())
+        if usual:
+            top, count = max(usual.items(), key=lambda kv: kv[1])
+            if count >= 5 and count / total >= 0.85:
+                return {'character': top, 'why': f'the voice label is {top} on {count} of {total} settled lines'}
+        scores = list((row.get('voice_scores') or {}).items())
+        if scores and scores[0][1] >= 0.45 and (len(scores) == 1 or scores[0][1] - scores[1][1] >= 0.06):
+            return {'character': scores[0][0], 'why': f'voice score {scores[0][1]}'}
+        return None
+    if stage == 'lines':
+        return _suggest_lines(row)
+    if stage == 'targets':
+        text = row.get('vision') or ''
+        if text and 'PROBLEM' not in text.upper() and not row.get('unnamed_colours'):
+            return {'frames_ok': 'all', 'why': 'vision: every frame OK'}
+        return None
+    return None
+
+
+def _japanese(text):
+    import re
+    return bool(re.search(r'[\u3040-\u30ff\u4e00-\u9fff]', text or ''))
+
+
+def _suggest_lines(row):
+    """Whisper's reading turned into actions when it is unambiguous: a line not in the spoken language rewritten as heard
+    (one phrase only: a split needs the agent's ear), a fragment nothing was heard in removed, heard speech no line covers
+    added. Anything else (a long line, a split hint, words that merely differ) is the agent's."""
+    heard = {entry['line']: entry for entry in row.get('heard_lines') or []}
+    actions = []
+    for flagged in row.get('flagged') or []:
+        line, flags = flagged['line'], set(flagged['flags'])
+        entry = heard.get(line) or {}
+        hints = ' '.join(entry.get('hints') or [])
+        if 'several phrases' in hints:
+            return None
+        if 'fragment' in flags and not (entry.get('heard') or '').strip(' 、。のあ'):
+            actions.append({'do': 'remove', 'lines': [line], 'why': 'a fragment Whisper heard nothing (or a stray sound) in'})
+        elif 'not_in_spoken_language' in flags and _japanese(entry.get('heard')):
+            actions.append({'do': 'rewrite', 'line': line, 'text': entry['heard'], 'heard_by': 'whisper',
+                            'why': f"not written in the spoken language; Whisper heard 「{entry['heard']}」"})
+        else:
+            return None
+    for gap in row.get('speech_without_line') or []:
+        text = (gap.get('text') or '').strip()
+        if gap.get('sound_only'):
+            return None  # a yell or music: the agent decides
+        if not _japanese(text):
+            continue
+        actions.append({'do': 'add', 'from': gap['from'], 'to': gap['to'], 'text': text,
+                        'why': f"voice without a line, Whisper heard 「{text}」"})
+    if not actions:
+        return {'ok': True} if not row.get('flagged') and not row.get('voice_without_line') else None
+    return {'actions': actions, 'why': 'as Whisper heard it'}
+
+
+def _decisions_by_cut(decisions, numbered):
+    for decision in decisions:
+        if not isinstance(decision, dict):
+            raise ToolError('decisions is a list of objects with "item"')
+        try:
+            number = int(str(decision.get('item')).lstrip('#'))
+        except (TypeError, ValueError):
+            raise ToolError(f'Every decision needs "item" (a number from the batch): {json.dumps(decision)[:120]}') from None
+        if number not in numbered:
+            raise ToolError(f'There is no item {number} in the current batch (items 1 to {len(numbered)}); call framewise_batch again')
+        yield number, numbered[number], decision
+
+
+def _apply_on(cut_number, surface, actions):
+    try:
+        return tool_apply({'cut': cut_number, 'surface': surface, 'actions': actions})
+    except ToolError as exc:
+        return {'refused': [{'action': a, 'reason': str(exc)} for a in actions]}
+
+
+def tool_decide(args):
+    """Apply one answer per item of the current batch through the surfaces' ordinary actions (every guard and undo applies)."""
+    batch = STATE.get('batch')
+    if not batch:
+        raise ToolError('No batch open: call framewise_batch first')
+    decisions = args.get('decisions')
+    if isinstance(decisions, str):
+        try:
+            decisions = json.loads(decisions)
+        except ValueError:
+            raise ToolError('decisions must be a list of objects') from None
+    stage, numbered, episode = batch['stage'], batch['items'], batch['episode']
+    decisions = list(decisions or [])
+    # a whole answer wrapped once more ({"decisions": [{"accept_suggested": ..., "decisions": [...]}]}, run of 12-20)
+    if len(decisions) == 1 and isinstance(decisions[0], dict) and isinstance(decisions[0].get('decisions'), list):
+        inner = decisions[0]
+        args = {**args, 'accept_suggested': args.get('accept_suggested') or inner.get('accept_suggested')}
+        decisions = list(inner['decisions'])
+    # {"accept": true} beside accept_suggested says nothing more (run of 12-20)
+    decisions = [d for d in decisions if not (isinstance(d, dict) and 'item' not in d and set(d) <= {'accept', 'accept_suggested', 'ok'})]
+    if args.get('accept_suggested'):
+        written = set()
+        for decision in decisions:
+            try:
+                written.add(int(str(decision.get('item')).lstrip('#')))
+            except (TypeError, ValueError, AttributeError):
+                pass
+        decisions += [{'item': number, **hint} for number, hint in (batch.get('suggested') or {}).items() if number not in written]
+    plan = {}  # (cut, surface) -> [(item, action)]
+    results, left = [], []
+    answered = set()
+
+    def add(item, cut_number, surface, action):
+        plan.setdefault((cut_number, surface), []).append((item, action))
+
+    for number, item, decision in _decisions_by_cut(decisions or [], numbered):
+        answered.add(number)
+        do = str(decision.get('do') or '').lower()
+        why = decision.get('why') or ''
+        cut_number = item['cut']
+        if stage == 'names' and item.get('kind') == 'not_boxed':
+            if number in set(batch.get('answered') or ()) and (STATE.get('decided') or {}).get(number):
+                # already added (by a suggestion or an earlier answer): a name now goes onto that box, never a second box
+                box = _box_at(cut_number, item['xyxy'])
+                if decision.get('character') and box:
+                    add(number, cut_number, 'characters', {'do': 'name', 'box': box, 'character': decision['character'],
+                                                           'why': why or 'the person added from this item'})
+                else:
+                    left.append({'item': number, 'left': f'already added as {box or "a box"}' + ('' if box else ' (moved since)')})
+                continue
+            if do in ('add', 'box', 'keep', 'name') or (not do and decision.get('character')):
+                action = {'do': 'add', 'xyxy': item['xyxy'], 'why': why or 'a person the app had not boxed'}
+                if decision.get('character'):
+                    action['character'] = decision['character']
+                add(number, cut_number, 'characters', action)
+            else:
+                _skipped(episode).add(item['key'])
+                left.append({'item': number, 'left': why or 'not boxed: not a person who matters'})
+            continue
+        if stage == 'names':
+            box = item['box']
+            if do in ('keep', 'confirm', 'ok', 'right'):
+                if item.get('now'):
+                    add(number, cut_number, 'characters', {'do': 'confirm', 'box': box, 'why': why or 'the name matches the picture',
+                                                          **({'one_person': True} if decision.get('one_person') else {})})
+                else:
+                    left.append({'item': number, 'note': 'unnamed: "keep" has no name to keep; name it, remove it, or leave it'})
+            elif do in ('name', 'rename') or (not do and decision.get('character')):
+                character = decision.get('character')
+                if str(character or '').lower().startswith('unregistered'):
+                    add(number, cut_number, 'characters', {'do': 'name', 'box': box, 'character': character, 'not_these': decision.get('not_these') or [], 'why': why})
+                else:
+                    add(number, cut_number, 'characters', {'do': 'name', 'box': box, 'character': character, 'why': why,
+                                                          **({'one_person': True} if decision.get('one_person') else {})})
+            elif do in ('remove', 'delete', 'background'):
+                add(number, cut_number, 'characters', {'do': 'remove', 'box': box, 'why': why or 'background person',
+                                                      **({'not_a_person': True} if decision.get('not_a_person') else {})})
+            elif do == 'split':
+                # One box over two or more people: the detectors give each person's box; they are added unnamed (the
+                # next names batch names them) and the big box is removed.
+                try:
+                    report = tool_detect_people({'cut': cut_number, 'frame': 'first', 'threshold': GUARD_THRESHOLD})['comparison']
+                except Exception as exc:
+                    left.append({'item': number, 'note': f'split: the detectors are not available ({exc}); leave it'})
+                    continue
+                inside = {entry['box'].upper(): entry['people_inside'] for entry in report.get('two_people_in_one_box') or []}.get(box.upper())
+                if not inside:
+                    left.append({'item': number, 'note': f'split: the detectors see one person or none in {box}; keep, name or remove it'})
+                    continue
+                # a person inside the big box who already has a box of their own (cut 69: Yuzuyu inside Kippei's box and
+                # boxed as B2) gets no second one
+                others = [entry['detection'] for entry in report.get('matched') or [] if str(entry.get('box')).upper() != box.upper()]
+                inside = [xyxy for xyxy in inside if not any(comfy_tools.iou(xyxy, other) >= 0.6 for other in others)]
+                ordered = sorted(inside, key=lambda b: b[0])
+                names = decision.get('names') if isinstance(decision.get('names'), list) else []
+                if not ordered:
+                    left.append({'item': number, 'note': f'nothing to split: the people the detectors see inside {box} already have '
+                                 'boxes of their own; keep it, rename it or remove it as a duplicate'})
+                    continue
+                for index, xyxy in enumerate(ordered):
+                    # names left to right when given; else the old name stays with the largest person (the subject)
+                    # no name is carried over: the largest person is not always the one the old name meant (Episode 4 cut
+                    # 202: Reiko's name landed on Kippei's back); unnamed boxes come back in the names stage with a vision check
+                    name = names[index] if index < len(names) else None
+                    carried = False
+                    add(number, cut_number, 'characters', {'do': 'add', 'xyxy': [round(v, 1) for v in xyxy], 'why': why or f'split {box}: one box per person',
+                                                          **({'character': name} if name else {}), **({'carried_name': True} if carried else {})})
+                # the old name leaves with the big box for now: the new boxes come back in the names batch (cut 198: the
+                # continuity guard refused a right split because "Misako" left the cut)
+                add(number, cut_number, 'characters', {'do': 'remove', 'box': box, 'why': why or 'replaced by one box per person',
+                                                      **({'not_these': [item['now']]} if item.get('now') else {})})
+            elif do == 'new_character':
+                add(number, cut_number, 'characters', {'do': 'new_character', 'box': box, 'name': decision.get('name') or decision.get('character'),
+                                                      'details': decision.get('details') or '', 'why': why})
+            elif do == 'unregistered':
+                add(number, cut_number, 'characters', {'do': 'name', 'box': box, 'character': decision.get('character') or 'unregistered',
+                                                      'not_these': decision.get('not_these') or [], 'why': why})
+            elif do in ('leave', 'skip', 'unsure'):
+                _skipped(episode).add(item['key'])
+                left.append({'item': number, 'left': why})
+            elif decision.get('actions'):
+                for action in decision['actions']:
+                    add(number, cut_number, 'characters', action)
+            else:
+                left.append({'item': number, 'note': f'unknown do "{do}": use keep, name, remove, unregistered or leave'})
+        elif stage == 'empty':
+            if do in ('none', 'no_characters', 'empty', 'nobody'):
+                sure = decision.get('nobody_identifiable') or item.get('vision_says') == 'nobody'
+                add(number, cut_number, 'characters', {'do': 'no_characters', 'value': True,
+                                                       'why': why or ('the vision check: ' + str(item.get('vision') or '')[:160] if item.get('vision_says') == 'nobody'
+                                                                      else 'nobody identifiable on any frame'),
+                                                       **({'nobody_identifiable': True} if sure else {})})
+            elif do in ('later', 'first_frame_empty'):
+                add(number, cut_number, 'characters', {'do': 'first_frame_empty', 'why': why or 'the first frame shows nobody; people come in on later frames'})
+            elif do in ('people', 'someone', 'person'):
+                try:
+                    detected = tool_detect_people({'cut': cut_number, 'frame': 'first'})
+                except Exception as exc:
+                    detected = {'detected': {}, 'error': str(exc)}
+                height = ((detected.get('image_size') or [640, 480])[1]) or 480
+                # a real person, not a logo or a hand: at least a quarter of the frame high (cut 43: "people" boxed a watermark)
+                # both detectors must agree (cuts 216/219: SAM3 alone boxed a door edge and a sofa cushion)
+                rtdetr = [r['xyxy'] for r in (detected.get('detected') or {}).get('rtdetr') or [] if r.get('score', 0) >= 0.5]
+                people = [p for p in (detected.get('detected') or {}).get('sam3') or []
+                          if p.get('score', 0) >= 0.4 and (p['xyxy'][3] - p['xyxy'][1]) / height >= MISSED_MIN_HEIGHT
+                          and any(comfy_tools.iou(p['xyxy'], r) >= 0.5 for r in rtdetr)]
+                if people:
+                    for person in people[:4]:
+                        add(number, cut_number, 'characters', {'do': 'add', 'xyxy': person['xyxy'], 'why': why or 'a person the detection missed'})
+                elif item.get('people_on_target_frames') not in (None, 'none', {}):
+                    add(number, cut_number, 'characters', {'do': 'first_frame_empty', 'why': (why or '') + ' (nobody of real size on the first frame: they come in later)'})
+                else:
+                    _skipped(episode).add(item['key'])
+                    left.append({'item': number, 'note': 'the detectors found nobody on any frame: if nobody can be named, answer "none"'})
+            else:
+                left.append({'item': number, 'note': 'use "none" or "people"'})
+        elif stage == 'targets':
+            actions = list(decision.get('actions') or [])
+            for colour, name in (decision.get('name_colour') or {}).items():
+                extra = {}
+                if isinstance(name, dict):  # {"2": {"character": "...", "not_these": [...], "why": "..."}}
+                    extra = {k: v for k, v in name.items() if k in ('not_these', 'why')}
+                    name = name.get('character') or name.get('name')
+                not_these = extra.get('not_these') or decision.get('not_these')
+                actions.append({'do': 'name_colour', 'colour': int(colour), 'character': name, 'why': extra.get('why') or why,
+                                **({'not_these': not_these} if not_these else {})})
+            for colour in decision.get('ignore_colours') or []:
+                actions.append({'do': 'ignore_colour', 'colour': int(colour), 'why': why or 'background person'})
+            for pair in decision.get('merge') or []:
+                actions.append({'do': 'merge', 'colour': int(pair[0]), 'into': int(pair[1]), 'why': why or 'same person'})
+            ok = decision.get('frames_ok')
+            if ok == 'all' or ok is True or do in ('ok', 'all_ok') or (isinstance(ok, list) and 'all' in [str(x).lower() for x in ok]):
+                ok = [frame for frame in item.get('flagged') or []]
+            touched = {(str(a.get('frame') or '*').upper(), int(a.get('colour') or 0)) for a in actions if isinstance(a, dict)}
+            touched |= {('*', int(a.get('colour') or 0)) for a in actions if isinstance(a, dict) and a.get('do') in ('merge', 'ignore_colour')}
+            for frame in ok or []:
+                if frame == 'F1':
+                    continue
+                checked = decision.get('suspects_checked') and len(str(why or '')) >= 12  # looked: a person really comes close
+                open_suspects = [] if checked else [sus for sus in item.get('suspects') or [] if sus['frame'] == frame
+                                                    and (frame.upper(), int(sus['colour'])) not in touched and ('*', int(sus['colour'])) not in touched]
+                if open_suspects:
+                    # the tracker likely swapped or doubled someone there (cut 54); "right" would hide it
+                    left.append({'item': number, 'note': f'{frame} not marked right: ' + '; '.join(sus['note'] for sus in open_suspects)})
+                    continue
+                missing = None if checked else _unboxed_people(cut_number, frame, touched)
+                if missing:
+                    left.append({'item': number, 'note': f'{frame} not marked right: {missing}'})
+                    continue
+                actions.append({'do': 'reviewed', 'frame': frame, 'why': why or 'boxes and names checked'})
+            # answered once this session: what is still flagged afterwards is the person's (cut 47 came back three batches in a row)
+            _skipped(episode).add(item['key'])
+            if not actions:
+                left.append({'item': number, 'left': why or 'left for the person'})
+            for action in actions:
+                add(number, cut_number, 'targets', action)
+        elif stage == 'lines':
+            if decision.get('ok') or do in ('ok', 'right'):
+                _skipped(episode).add(item['key'])
+                add(number, cut_number, 'voices', {'do': 'checked', 'why': why or 'listened: the flagged lines and voice stretches are right as they are'})
+                continue
+            handles = {line['line'].upper(): line['id'] for line in item.get('lines') or [] if line.get('id')}
+
+            def stable(value):
+                # L3 as the batch numbered it, whatever an earlier action added or split since (the app follows revisions)
+                if isinstance(value, list):
+                    return [stable(v) for v in value]
+                return handles.get(str(value).upper(), value) if isinstance(value, str) else value
+            for action in decision.get('actions') or []:
+                if not isinstance(action, dict):
+                    add(number, cut_number, 'voices', action)
+                    continue
+                if why and not action.get('why'):
+                    action = {**action, 'why': why}  # the item's reason covers its actions
+                if not action.get('do'):
+                    # the model often leaves "do" out; the fields say which action it meant (cut 43: at + texts = split)
+                    guess = ('split' if 'texts' in action or ('at' in action and 'text' not in action) else
+                             'speaker' if 'character' in action else 'rewrite' if 'text' in action and 'line' in action else
+                             'retime' if 'start' in action or 'end' in action else None)
+                    if guess:
+                        action = {**action, 'do': guess}
+                texts_of = {line['line'].upper(): line.get('text') or '' for line in item.get('lines') or []}
+                if (action.get('do') == 'split' and isinstance(action.get('texts'), list) and isinstance(action.get('line'), str)
+                        and action['line'].upper() in texts_of):
+                    joined = ''.join(str(t) for t in action['texts'])
+                    squash = lambda text: re.sub(r'[\s、。,.!?！？]', '', text)
+                    if squash(joined) != squash(texts_of[action['line'].upper()]):
+                        # a split that also corrects words (cut 43: "Yosh," → "よし、"): rewrite the line first, then split it
+                        add(number, cut_number, 'voices', {'do': 'rewrite', 'line': stable(action['line']), 'text': joined,
+                                                           'why': action.get('why') or 'the words as heard, before splitting'})
+                for key in ('line', 'lines'):
+                    if key in action:
+                        action = {**action, key: stable(action[key])}
+                add(number, cut_number, 'voices', action)
+            _skipped(episode).add(item['key'])  # looked at once this session; what is still flagged is the person's
+        elif stage == 'speakers':
+            if do in ('leave', 'unknown'):
+                STATE['heard'].add(cut_id({'cut': cut_number}))  # its context (voices, labels, picture) was read in the batch
+                add(number, cut_number, 'voices', {'do': 'leave', 'lines': [item['key']], 'why': why or 'nobody nameable'})
+            elif decision.get('character'):
+                add(number, cut_number, 'voices', {'do': 'speaker', 'lines': [item['key']], 'character': decision['character'],
+                                                   **({'not_these': decision['not_these']} if decision.get('not_these') else {}),
+                                                   **({'says_own_name': True} if decision.get('says_own_name') else {}), 'why': why})
+            else:
+                left.append({'item': number, 'note': 'give "character" or do "leave"'})
+    if not batch.get('answered'):
+        STATE['decided'] = {}  # the first framewise_decide on this batch
+    answered |= set(batch.get('answered') or ())  # answered in an earlier framewise_decide on this batch
+    batch['answered'] = answered
+    missing = sorted(set(numbered) - answered)
+    applied = refused = 0
+    last_ids = []
+    for (cut_number, surface), entries in plan.items():
+        if surface == 'characters':
+            # A removal renumbers the boxes after it (B3 becomes B2), so the other answers go first and removals last,
+            # highest box first.
+            def order(entry):
+                action = entry[1]
+                box = str(action.get('box') or '')
+                number = int(box[1:]) if box[:1].upper() == 'B' and box[1:].isdigit() else 0
+                if action.get('do') == 'remove':
+                    return (1, -number)
+                return (2, 0) if action.get('do') == 'add' else (0, 0)  # a split's new boxes once the big one is gone
+            entries = sorted(entries, key=order)
+        actions = [action for _item, action in entries]
+        if surface == 'voices' and stage == 'lines':
+            STATE['words_heard'].add(cut_id({'cut': cut_number}))
+        result = _apply_on(cut_number, surface, actions)
+        if stage == 'lines' and surface == 'voices' and not result.get('refused') and not any(a.get('do') == 'checked' for a in actions):
+            # remembered by the app: the cut leaves the worklist until its lines or its voice track change
+            reason = '; '.join(dict.fromkeys(str(a.get('why') or '') for a in actions if a.get('why')))[:300] or 'lines fixed as heard'
+            extra = _apply_on(cut_number, surface, [{'do': 'checked', 'why': 'after the fixes: ' + reason}])
+            for entry in extra.get('applied') or []:
+                ident = entry.get('decision_id')
+                if ident:
+                    STATE.setdefault('decided', {}).setdefault(entries[0][0], []).append(ident)
+        done = result.get('applied') or []
+        applied += len(done)
+        for entry in done:
+            number_of = next((n for n, action in entries if action == entry.get('action')), None)
+            ident = entry.get('decision_id')
+            ident = ident.get('id') if isinstance(ident, dict) else ident
+            if number_of is not None and ident:
+                STATE.setdefault('decided', {}).setdefault(number_of, []).append(ident)
+                last_ids.append(ident)
+        for entry in result.get('refused') or []:
+            refused += 1
+            item = next((n for n, action in entries if action == entry.get('action')), entries[0][0])
+            results.append({'item': item, 'cut': cut_number, 'refused': entry.get('reason'), 'action': entry.get('action')})
+    # The batch stays open while items are unanswered or refused, so the agent can answer them again; suggestions
+    # were taken once and are never applied a second time.
+    STATE['batch'] = None if not missing and not refused else {**batch, 'suggested': {}}
+    STATE['last_decided'] = last_ids
+    answer = {'applied': applied, 'refused': refused, 'details': [r for r in results if r.get('refused')], 'left': left}
+    if missing:
+        answer['unanswered'] = missing
+        answer['note'] = 'Answer the unanswered items too (framewise_decide again with just those), then framewise_batch for the next ones.'
+    else:
+        answer['next'] = (f'framewise_batch(stage="{stage}") for the next items' if refused == 0 else
+                          'Fix the refused items (the reason says how) with framewise_decide on the same items, or leave them; then framewise_batch.')
+    return answer
+
+
+def tool_references(args):
+    """A strip with one picture that surely shows each named character (to compare a person with)."""
+    episode = episode_id(args)
+    names = args.get('characters') or []
+    if isinstance(names, str):
+        names = [name.strip() for name in names.split(',')]
+    image = api('GET', f'/api/episodes/{episode}/review-agent/reference-sheet', params={'characters': ','.join(names)}, raw=True)
+    for name in names:
+        STATE.setdefault('refs_shown', set()).add(str(name).lower())
+    if not SEE_IMAGES:
+        # the deciding model cannot take pictures (NIM's screening refused them and ended run A9): words instead
+        try:
+            text, _cost = look([image], 'This strip shows one labelled picture per character ("ref: Name"). For each, one line: the '
+                                        'name, then face, hair (style, length, colour), eyes, age, build and the clothes shown.')
+        except ToolError as exc:
+            text = f'no description: {exc}'
+        return {'characters': names, 'described': text,
+                'note': 'Described by the vision model. To check a box against one of them, use framewise_compare (it shows the pictures to the vision model).'}
+    return {'characters': names, 'note': 'One picture per character (labelled ref: Name).', '_images': [image]}
+
+
 TOOLS = [
+    ('framewise_worklist', tool_worklist, 'START HERE for manual work on a cut range: the person\'s manual work as ordered stages (prepare = app '
+     'steps to queue; names = first-frame boxes to name or confirm; empty = cuts with no box; targets = Target frames to approve; lines = '
+     'transcript lines to fix and missed lines; speakers = lines without a speaker), with cuts and item counts, and do_now: the next call.',
+     {'cuts': {'type': 'string', 'description': 'cut numbers or ranges, e.g. "2-60"; default every cut'}}),
+    ('framewise_batch', tool_batch, 'The next decisions of one stage across many cuts (up to a dozen), numbered #1…, each with its evidence, '
+     'and the picture sheet(s) you look at. Answer them all with one framewise_decide call.',
+     {'stage': {'type': 'string', 'enum': ['names', 'empty', 'targets', 'lines', 'speakers']},
+      'cuts': {'type': 'string', 'description': 'limit to these cuts, e.g. "2-60"'}, 'size': {'type': 'integer', 'description': 'items per batch'}},
+     ['stage']),
+    ('framewise_decide', tool_decide, 'Answer every item of the current batch at once: decisions=[{"item": 1, ...}, ...] in the form the batch '
+     'gave (how_to_answer). Applied through the same undoable actions and guards as framewise_apply; refused items come back with the reason.',
+     {'decisions': {'type': 'array', 'items': {'type': 'object'}},
+      'accept_suggested': {'type': 'boolean', 'description': 'take every item\'s "suggested" answer unless decisions names that item'}}, []),
+    ('framewise_references', tool_references, 'A picture that surely shows each named character (the person\'s boxes and saved references), to '
+     'compare someone with characters the batch did not offer.', {'characters': {'type': 'array', 'items': {'type': 'string'}}}, ['characters']),
     ('framewise_focus', tool_focus, 'Make one episode the one you work on from now on: finds it by project and episode (names, parts of names, '
      'initials like "SBY", an episode number), opens an undoable session for your changes, and returns an overview: cuts, how many cuts '
      'have each open item, sequences, running and failed jobs, the cast. Call it first whenever the person names an episode. Without '
@@ -1582,11 +2648,12 @@ TOOLS = [
      {**CUT, 'start': {'type': 'number'}, 'end': {'type': 'number'}}, ['cut']),
     ('framewise_listen', tool_listen, 'Re-listen to a span of the cut with an audio model: the words and voice labels it hears (estimates).',
      {**CUT, 'start': {'type': 'number'}, 'end': {'type': 'number'}}, ['cut']),
-    ('framewise_compare', tool_compare, 'Is this first-frame box a given character? Shows the vision model the box beside pictures that surely show '
+    ('framewise_compare', tool_compare, 'Is this first-frame box (or Target-frames colour) a given character? Shows the vision model the box beside pictures that surely show '
      'that character (saved references, boxes the person labelled) and answers YES, NO, UNSURE or NO_REFERENCE. Required before naming '
      'a box with a registered character the gallery did not suggest.',
-     {'cut': {'type': 'integer'}, 'box': {'type': 'string', 'description': 'B1…'}, 'xyxy': {'type': 'array', 'items': {'type': 'number'},
-      'description': 'instead of box, for a box you are about to add'}, 'character': {'type': 'string'}}, ['cut', 'character']),
+     {'cut': {'type': 'integer'}, 'box': {'type': 'string', 'description': 'B1… (first frame)'}, 'xyxy': {'type': 'array', 'items': {'type': 'number'},
+      'description': 'instead of box, for a box you are about to add'}, 'colour': {'type': 'integer', 'description': 'a Target-frames colour instead of box'},
+      'frame': {'type': 'string', 'description': 'with colour: F3 (default: the frame where it is largest)'}, 'character': {'type': 'string'}}, ['cut', 'character']),
     ('framewise_apply', tool_apply, 'Apply actions on one surface of one cut. characters: name{box,character} confirm{box} remove{box} add{xyxy,character?} '
      'resize{box,xyxy} no_characters{value}. targets: reviewed{frame} name_colour{colour,character} ignore_colour{colour} remove_box{frame,colour} '
      'recolour{frame,colour,to} move_box{frame,colour,xyxy} add_box{frame,xyxy,colour?} promote|reject|split{candidate,colour?} merge{colour,into}. '
@@ -1603,8 +2670,8 @@ TOOLS = [
     ('framewise_wait', tool_wait, 'Wait until no job works on these cuts (default: the cuts framewise_run queued last; in block mode the block). '
      'Checks every 15 s, up to timeout_seconds (default 600). Returns what still runs and what failed.',
      {'cuts': CUTS, 'timeout_seconds': {'type': 'integer'}}),
-    ('framewise_undo', tool_undo, 'Undo one decision (decision_id) or everything this session or block run applied (whole_run=true). Refused when the person changed it since.',
-     {'decision_id': {'type': 'string'}, 'whole_run': {'type': 'boolean'}}),
+    ('framewise_undo', tool_undo, 'Undo what you applied: item=N (that item of the current batch), decision_id="last" (the whole last framewise_decide), one decision_id, or whole_run=true. Refused when the person changed it since.',
+     {'item': {'type': 'integer'}, 'decision_id': {'type': 'string'}, 'whole_run': {'type': 'boolean'}}),
     ('framewise_finish_block', tool_finish_block, 'Block mode: close the block run with a summary; returns what is left and one link per cut still needing work.',
      {'summary': {'type': 'string'}}, ['summary']),
     ('framewise_comfy_health', tool_comfy_health, 'Is ComfyUI up, and how much VRAM is free on the RTX.', {}),
@@ -1688,7 +2755,7 @@ def call(name, args):
     except Exception as exc:
         log_call(name, args, started, False, f'{type(exc).__name__}: {exc}')
         raise
-    log_call(name, args, started, True, value)
+    log_call(name, args, started, True, {k: v for k, v in value.items() if k != '_images'} if isinstance(value, dict) else value)
     return value
 
 
@@ -1731,9 +2798,24 @@ def main():
                 params = message.get('params') or {}
                 try:
                     value = call(params.get('name'), params.get('arguments') or {})
-                    respond(message_id, {'content': [{'type': 'text', 'text': json.dumps(value, ensure_ascii=False)}], 'isError': False})
+                    value = _per_cut_budget(params.get('name'), params.get('arguments') or {}, value)
+                    images = value.pop('_images', None) if isinstance(value, dict) else None
+                    content = [{'type': 'text', 'text': json.dumps(value, ensure_ascii=False)}]
+                    for image in images or []:
+                        mime = 'image/png' if image[:4] == b'\x89PNG' else 'image/jpeg'
+                        content.append({'type': 'image', 'data': base64.b64encode(image).decode(), 'mimeType': mime})
+                    respond(message_id, {'content': content, 'isError': False})
                 except (ToolError, comfy_tools.ComfyError) as exc:
-                    respond(message_id, {'content': [{'type': 'text', 'text': str(exc)}], 'isError': True})
+                    # a model that sends the same refused call again and again (run 4: framewise_compare without box, three
+                    # times) is told plainly that only different arguments help
+                    key = (params.get('name'), json.dumps(params.get('arguments') or {}, sort_keys=True), str(exc))
+                    repeats = STATE.setdefault('repeats', {})
+                    repeats[key] = repeats.get(key, 0) + 1
+                    text = str(exc)
+                    if repeats[key] >= 2:
+                        text += (f' — You sent exactly this call {repeats[key]} times and got this answer each time. Change the '
+                                 'arguments as the message says, use another tool, or leave the item and go on.')
+                    respond(message_id, {'content': [{'type': 'text', 'text': text}], 'isError': True})
                 except Exception as exc:  # a bug in a tool is reported to the agent, never kills the server
                     traceback.print_exc(file=sys.stderr)
                     respond(message_id, {'content': [{'type': 'text', 'text': f'{type(exc).__name__}: {exc}'}], 'isError': True})

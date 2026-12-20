@@ -237,7 +237,14 @@ def process(job_id, owner):
                     'device': device, 'seconds': round(seconds, 3), 'took_seconds': took, 'created': time.time_ns(), 'job_id': job_id}
             (directory / SIDECAR).write_text(json.dumps(made))
             conn.execute('UPDATE jobs SET input_json=? WHERE id=?', (json.dumps({'fingerprint': snapshot.stamp, **made}), job_id))
-            finish(conn, job_id, episode['id'], f'Complete · {seconds / 60:.1f} min in {took:.0f} s')
+            padded = ''
+            try:
+                from . import line_padding
+                report = line_padding.pad_episode(conn, episode['id'], reason='voice track')
+                padded = f" · {report['padded']} lines wrapped in their voice"
+            except Exception:
+                log.exception('Padding the lines of %s failed', episode['id'])
+            finish(conn, job_id, episode['id'], f'Complete · {seconds / 60:.1f} min in {took:.0f} s{padded}')
     except worker.LeaseLost:
         log.info('Voice separation %s stopped before publishing', job_id)
     except Exception as exc:

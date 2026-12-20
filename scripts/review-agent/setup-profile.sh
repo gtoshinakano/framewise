@@ -45,7 +45,9 @@ with open(dest, "w") as f:
 roles = config.get("modelRoles") or {}
 print("default model:", roles.get("default", "(none set: omp picks the first available)"))
 ' "$HERE/omp/config.yml" "$DEST/config.yml"
-sed "s#__REPO__#$REPO#g" "$HERE/omp/mcp.json" > "$DEST/mcp.json"
+# FW_SEE_IMAGES=1 sends batch sheets to the deciding model itself (it must take images); 0 (default) sends only the local
+# vision model's answers about them.
+sed -e "s#__REPO__#$REPO#g" -e "s#__SEE_IMAGES__#${FW_SEE_IMAGES:-0}#g" "$HERE/omp/mcp.json" > "$DEST/mcp.json"
 if [ -f "$MODELS" ]; then
   ln -sfn "$MODELS" "$DEST/models.yml"
   echo "models: $DEST/models.yml -> $MODELS"
