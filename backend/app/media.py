@@ -44,6 +44,21 @@ def probe(path: Path):
     return {"duration": duration, "width": int(video["width"]), "height": int(video["height"]), "has_audio": audio}
 
 
+def flat_frame(path) -> str | None:
+    """Classify a nearly uniform JPEG as a white flash, black fade, or other flat frame."""
+    from PIL import Image, ImageStat
+    with Image.open(path) as image:
+        stats = ImageStat.Stat(image.convert('L'))
+    if stats.stddev[0] >= 8:
+        return None
+    mean = stats.mean[0]
+    if mean >= 200:
+        return 'flash'
+    if mean <= 50:
+        return 'fade'
+    return 'flat'
+
+
 # Frame rates derived from a frame budget (e.g. 4.505561673375263 fps) have no tidy timebase, and the mp4
 # muxer then fails with "Not yet implemented in FFmpeg". A fixed track timescale avoids that.
 MP4_TIMESCALE = ('-video_track_timescale', '90000')
