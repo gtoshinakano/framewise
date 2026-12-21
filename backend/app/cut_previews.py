@@ -112,8 +112,9 @@ def rebuild(job, owner, path, requested=None):
                 limit = min(cut['start_time'] + 1.0, cut['end_time'] - 1 / 24)
                 while sample < limit:
                     sample = min(sample + 1 / 24, limit)
-                    first = media.extract_cut_frame(proxy, first_path, sample, cut['start_time'], cut['end_time'])
+                    stepped = media.extract_cut_frame(proxy, first_path, sample, cut['start_time'], cut['end_time'])
                     if not media.flat_frame(first_path):
+                        first = stepped
                         break
             last = media.extract_cut_frame(proxy, Path(scratch) / 'last.jpg', last, cut['start_time'], cut['end_time'], last=True, probe_padding=1)
             with unit.publish(invalidate=False) as conn:

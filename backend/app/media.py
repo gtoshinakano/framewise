@@ -47,8 +47,11 @@ def probe(path: Path):
 def flat_frame(path) -> str | None:
     """Classify a nearly uniform JPEG as a white flash, black fade, or other flat frame."""
     from PIL import Image, ImageStat
-    with Image.open(path) as image:
-        stats = ImageStat.Stat(image.convert('L'))
+    try:
+        with Image.open(path) as image:
+            stats = ImageStat.Stat(image.convert('L'))
+    except (OSError, Image.UnidentifiedImageError):
+        return None  # an unreadable frame is not flat
     if stats.stddev[0] >= 8:
         return None
     mean = stats.mean[0]

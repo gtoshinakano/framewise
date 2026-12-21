@@ -71,6 +71,30 @@ class FlatOpeningTest(unittest.TestCase):
         self.assertEqual(cut['opening'], 'flash')
         self.assertAlmostEqual(cut['first_frame_time'], 1 / 24)
 
+    def test_rebuild_keeps_the_original_time_when_every_frame_is_flat(self):
+        worker.enqueue('e', 'cutframes', {'cut_ids': ['c1']})
+
+        def extract(_proxy, target, timestamp, *_args, **_kwargs):
+            Image.new('RGB', (32, 32), 'white').save(target)
+            return timestamp
+
+        with patch.object(media, 'extract_cut_frame', side_effect=extract):
+            while claimed := worker.claim_job(('cutframes',)):
+                worker.process(*claimed)
+
+        original, _ = media.cut_frame_times(0, 2)
+        cut = db.one('SELECT first_frame_time,opening FROM cuts WHERE id=?', ('c1',))
+        self.assertEqual(cut['opening'], 'flash')
+        self.assertAlmostEqual(cut['first_frame_time'], original)
+
+    def test_flat_frame_of_an_unreadable_file_is_none(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            broken = folder / 'broken.jpg'
+            broken.write_bytes(b'not a jpeg')
+            self.assertIsNone(media.flat_frame(broken))
+            self.assertIsNone(media.flat_frame(folder / 'missing.jpg'))
+
 
 if __name__ == '__main__':
     unittest.main()
