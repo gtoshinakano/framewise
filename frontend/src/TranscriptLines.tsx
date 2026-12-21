@@ -1,6 +1,6 @@
 import { CharacterSelect } from './CharacterSelect'
 import { useEffect, useMemo, useRef, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react'
-import { Check, Merge, Plus, Scissors, Trash2, UserRoundSearch, X } from 'lucide-react'
+import { AudioLines, BetweenVerticalEnd, Check, Merge, Plus, Scissors, Trash2, UserRoundSearch, X } from 'lucide-react'
 import type { ContextItem, Cut, TranscriptSegment } from './api'
 import { IconButton } from './EditorUi'
 import { caretAt, contiguousRange, crossing, speakerColor, speakerConfidence, stamp } from './lineEditView'
@@ -65,6 +65,12 @@ type Props = {
   onConfirm: (lines: TranscriptSegment[]) => void
   /** Opens the speaker review (one line at a time, keys pick the speaker); not offered inside the review itself. */
   onIdentify?: () => void
+  /** Joins a row's line with the one after it. */
+  onMergeNext?: (line: TranscriptSegment) => void
+  /** Splits a row's line at every pause inside it. */
+  onSplitPauses?: (line: TranscriptSegment) => void
+  /** Extra controls at the right of the header (the speaker review's playhead button). */
+  actions?: ReactNode
   hint?: ReactNode
 }
 
@@ -73,7 +79,7 @@ type Item = { type: 'line'; line: TranscriptSegment } | { type: 'draft' }
 const INTERACTIVE = 'select,button,textarea,input,a'
 const TEXT = '[data-line-text]'
 
-export function TranscriptLines({ cut, lines, characters, names, selected, onSelect, onOpen, draft, onDraft, busy, time, onEdit, onSave, onCancel, onDelete, onRemove, onSplit, canSplit, onMerge, onAdd, onAssign, newCard, onConfirm, onIdentify, hint }: Props) {
+export function TranscriptLines({ cut, lines, characters, names, selected, onSelect, onOpen, draft, onDraft, busy, time, onEdit, onSave, onCancel, onDelete, onRemove, onSplit, canSplit, onMerge, onAdd, onAssign, newCard, onConfirm, onIdentify, onMergeNext, onSplitPauses, actions, hint }: Props) {
   const area = useRef<HTMLInputElement>(null)
   // Where to put the text cursor when the next draft opens (the row's Split button opens the line at the playhead).
   const caret = useRef<{ id: string; at: number } | null>(null)
@@ -110,7 +116,6 @@ export function TranscriptLines({ cut, lines, characters, names, selected, onSel
     if (draft && !placed) result.push({ type: 'draft' })
     return result
   }, [lines, draft])
-  const unsure = useMemo(() => lines.filter(line => line.character_context_id && speakerConfidence(line)), [lines])
   const order = useMemo(() => lines.filter(line => !(draft?.kind === 'merge' && draft.ids.includes(line.id))).map(line => line.id), [lines, draft])
 
   // The selected line scrolls into view when it was picked on the graph.
@@ -192,7 +197,7 @@ export function TranscriptLines({ cut, lines, characters, names, selected, onSel
         <IconButton icon={Merge} label="Merge the selected lines" size="sm" text="Merge" disabled={busy} onClick={onMerge} />
         <IconButton icon={X} label="Clear the selection" size="sm" onClick={() => onSelect([])} />
       </>}
-      {unsure.length > 0 && !draft && <IconButton icon={Check} label="Confirm the speaker of every line marked unsure or check, as it is" size="sm" text={`Confirm ${unsure.length}`} disabled={busy} onClick={() => onConfirm(unsure)} />}
+      {actions}
       {onIdentify && !draft && <IconButton icon={UserRoundSearch} label="Identify speakers one line at a time, picking each with a key" size="sm" text="Identify" onClick={onIdentify} />}
       <IconButton icon={Plus} label="Add a line at the playhead" size="sm" text="Add" disabled={busy || !!draft} onClick={onAdd} />
     </div>
@@ -217,7 +222,8 @@ export function TranscriptLines({ cut, lines, characters, names, selected, onSel
               <span className="muted ml-auto shrink-0 text-[9px] tabular-nums">{stamp(line.start_time)}–{stamp(line.end_time)}</span>
               <span className="-my-0.5 flex shrink-0 items-center">
                 <IconButton icon={Scissors} label="Split this line" title="Split: opens the words with the cursor at the playhead (or the middle); move it and press the scissors again" size="sm" className="!h-5 !w-5" disabled={busy || !!draft} onClick={() => openToSplit(line)} />
-                <IconButton icon={Check} label="Save" title="Nothing to save: click the words to edit them, then Enter saves" size="sm" className="!h-5 !w-5" disabled />
+                {onMergeNext && <IconButton icon={BetweenVerticalEnd} label="Merge with the next line" title="Merge with the next line (the same speaker: saved at once; different speakers: pick who speaks, then save)" size="sm" className="!h-5 !w-5" disabled={busy || !!draft || line.id === lines[lines.length - 1]?.id} onClick={() => onMergeNext(line)} />}
+                {onSplitPauses && <IconButton icon={AudioLines} label="Split on pauses" title="Split this line at every pause inside it" size="sm" className="!h-5 !w-5" disabled={busy || !!draft} onClick={() => onSplitPauses(line)} />}
                 {onRemove && <IconButton icon={Trash2} label="Delete this line" title="Delete this line (Undo in the message that follows)" size="sm" tone="danger" className="!h-5 !w-5" disabled={busy} onClick={() => onRemove(line)} />}
               </span></span>
             <span data-line-text className="block cursor-text break-words text-[12px] leading-[1.45]">{line.text}</span>

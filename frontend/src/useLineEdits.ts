@@ -129,17 +129,36 @@ export function useLineEdits({ episodeId, lines, view, bounds, names, onChanged,
   const replaced = (old: TranscriptSegment[], next: TranscriptSegment[]) => { onReplaced?.(old, next); onChanged() }
 
   async function request<T>(path: string, method: string, body?: unknown): Promise<T | null> {
+    try { return await send<T>(path, method, body) }
+    catch (err) { toast({ message: (err as Error).message, tone: 'error' }); return null }
+  }
+  /** Like `request`, but a failure is thrown to the caller (which says what was not saved). */
+  async function send<T>(path: string, method: string, body?: unknown): Promise<T> {
     setWorking(true)
     try { return await api<T>(path, { method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }) }
-    catch (err) { toast({ message: (err as Error).message, tone: 'error' }); return null }
     finally { setWorking(false) }
   }
   // Timing saves run one after another, and each follows the revisions the earlier ones wrote (`revised`, old id → new line),
   // so a quick second change never writes to a line that was already replaced before the transcript reloads.
   const revised = useRef(new Map<string, TranscriptSegment>())
+  const flushLatest = useRef<() => void>(() => {})
   const latest = (line: TranscriptSegment) => { let item = line; for (let hop = 0; hop < 32 && revised.current.has(item.id); hop++) item = revised.current.get(item.id)!; return item }
   const latestId = (id: string) => { let key = id; for (let hop = 0; hop < 32 && revised.current.has(key); hop++) key = revised.current.get(key)!.id; return key }
   const chain = useRef<Promise<unknown>>(Promise.resolve())
+  /**
+   * Every write runs here, one after another, so a quick second change (a speaker right after a retime, a merge right after
+   * a speaker) always writes to the revision the first one returned, never to a line the server already replaced (409).
+   */
+  function queued<T>(task: () => Promise<T>): Promise<T> {
+    flushLatest.current()
+    const run = chain.current.then(task)
+    chain.current = run.catch(() => {})
+    return run
+  }
+  /** Records revisions saved elsewhere (the caller's own request), so later writes follow them. */
+  function note(old: TranscriptSegment[], next: TranscriptSegment[]) {
+    old.forEach((item, position) => { const to = next[position] ?? next[0]; if (to) revised.current.set(item.id, to) })
+  }
   // A timing not saved yet (or saving): drawn on the graph at once. Keyed by the line it was made on.
   const [preview, setPreview] = useState<{ id: string; span: Span } | null>(null)
   function commitSpan(line: TranscriptSegment, span: Span) {
@@ -148,7 +167,7 @@ export function useLineEdits({ episodeId, lines, view, bounds, names, onChanged,
       if (target.start_time === span.start && target.end_time === span.end) return
       const result = await request<TranscriptSegment>(`/transcript-segments/${encodeURIComponent(target.id)}`, 'PUT', { ...bodyOf(target), start_time: span.start, end_time: span.end })
       if (!result) { setPreview(null); return }
-      revised.current.set(target.id, result)
+      note([target], [result])
       setSelected(current => current.includes(target.id) || current.includes(line.id) ? [result.id] : current)
       replaced([target], [result])
     })
@@ -169,7 +188,7 @@ export function useLineEdits({ episodeId, lines, view, bounds, names, onChanged,
     growing.current = null
     void commitSpan(pending.line, pending.span)
   }
-  const flushLatest = useRef(flushGrow); flushLatest.current = flushGrow
+  flushLatest.current = flushGrow
   useEffect(() => () => flushLatest.current(), [])
   function grow(line: TranscriptSegment, by: number) {
     if (draft) {
@@ -242,23 +261,99 @@ export function useLineEdits({ episodeId, lines, view, bounds, names, onChanged,
     const base = { start: Math.min(...picked.map(line => line.start_time)), end: Math.max(...picked.map(line => line.end_time)), text: mergeText(picked.map(line => line.text)), speaker_label: picked[0].speaker_label, character_context_id: picked[0].character_context_id }
     setDraft({ kind: 'merge', id: null, ids: picked.map(line => line.id), ...base, base })
   }
-  async function save() {
-    if (!draft || !draft.text.trim() || draft.end <= draft.start) return
-    const body: LineBody = { start_time: draft.start, end_time: draft.end, text: draft.text.trim(), speaker_label: draft.speaker_label, character_context_id: draft.character_context_id }
-    const result = draft.kind === 'edit' ? await request<TranscriptSegment>(`/transcript-segments/${encodeURIComponent(draft.id!)}`, 'PUT', body)
-      : draft.kind === 'new' ? await request<TranscriptSegment>(`/episodes/${encodeURIComponent(episodeId)}/transcript`, 'POST', body)
-      : await request<TranscriptSegment>(`/episodes/${encodeURIComponent(episodeId)}/transcript/merge`, 'POST', { segment_ids: draft.ids, text: body.text, speaker_label: body.speaker_label, character_context_id: body.character_context_id })
-    if (!result) return
-    const old = draft.kind === 'edit' ? lines.filter(line => line.id === draft.id) : draft.kind === 'merge' ? lines.filter(line => draft.ids.includes(line.id)) : []
-    setDraft(null); setSelected([result.id]); replaced(old, [result])
+  /**
+   * Saves the draft; `speaker` also names who speaks it (a face picked while the words were being typed: one save for both).
+   * Returns the saved line, null when nothing was saved.
+   */
+  async function save(speaker?: { character_context_id: string | null }): Promise<TranscriptSegment | null> {
+    const current = draft
+    if (!current || !current.text.trim() || current.end <= current.start) return null
+    const body: LineBody = { start_time: current.start, end_time: current.end, text: current.text.trim(), speaker_label: current.speaker_label, character_context_id: speaker ? speaker.character_context_id : current.character_context_id }
+    const sources = current.kind === 'edit' ? lines.filter(line => line.id === current.id) : current.kind === 'merge' ? lines.filter(line => current.ids.includes(line.id)) : []
+    const outcome = await queued(async () => {
+      const old = sources.map(latest)
+      const result = current.kind === 'edit' ? await request<TranscriptSegment>(`/transcript-segments/${encodeURIComponent(old[0]?.id ?? current.id!)}`, 'PUT', body)
+        : current.kind === 'new' ? await request<TranscriptSegment>(`/episodes/${encodeURIComponent(episodeId)}/transcript`, 'POST', body)
+        : await request<TranscriptSegment>(`/episodes/${encodeURIComponent(episodeId)}/transcript/merge`, 'POST', { segment_ids: old.map(line => line.id), text: body.text, speaker_label: body.speaker_label, character_context_id: body.character_context_id })
+      if (result) note(old, old.map(() => result))
+      return result ? { old, result } : null
+    })
+    if (!outcome) return null
+    setDraft(existing => existing === current ? null : existing); setSelected([outcome.result.id]); replaced(outcome.old, [outcome.result])
+    return outcome.result
+  }
+
+  /** Saves a line's speaker (and `left_unknown`), in order with the other writes. Throws when it was not saved. */
+  function saveSpeaker(line: TranscriptSegment, characterId: string | null, leftUnknown = false): Promise<TranscriptSegment> {
+    return queued(async () => {
+      const target = latest(line)
+      const result = await send<TranscriptSegment>(`/transcript-segments/${encodeURIComponent(target.id)}`, 'PUT', { ...bodyOf(target), character_context_id: characterId, left_unknown: leftUnknown })
+      note([target], [result])
+      replaced([target], [result])
+      return result
+    })
+  }
+  /** The person accepts each line's speaker as it is. Throws when the request failed. */
+  function confirm(targets: TranscriptSegment[]): Promise<number> {
+    return queued(async () => {
+      const current = targets.map(latest)
+      const answer = await send<{ confirmed: number; lines?: { replaces: string; line: TranscriptSegment }[] }>(`/episodes/${encodeURIComponent(episodeId)}/transcript/confirm-speakers`, 'POST', { segment_ids: current.map(line => line.id) })
+      const byOld = new Map(current.map(line => [line.id, line]))
+      const pairs = (answer.lines ?? []).filter(item => byOld.has(item.replaces))
+      if (pairs.length) {
+        const old = pairs.map(item => byOld.get(item.replaces)!), next = pairs.map(item => item.line)
+        note(old, next); onReplaced?.(old, next)
+      }
+      onChanged()
+      return answer.confirmed
+    })
+  }
+  /** Joins a line with the one after it. Same speaker: saved at once; different speakers: a merge draft to pick who speaks. */
+  function mergeNext(line: TranscriptSegment) {
+    const target = latest(line)
+    const position = lines.findIndex(item => item.id === target.id || item.id === line.id)
+    const following = position >= 0 ? lines[position + 1] : undefined
+    if (!following) return
+    const pair = [lines[position], following]
+    const same = pair[0].character_context_id === pair[1].character_context_id && pair[0].speaker_label === pair[1].speaker_label
+    if (!same) {
+      setSelected(pair.map(item => item.id))
+      const base = { start: Math.min(...pair.map(item => item.start_time)), end: Math.max(...pair.map(item => item.end_time)), text: mergeText(pair.map(item => item.text)), speaker_label: pair[0].speaker_label, character_context_id: pair[0].character_context_id }
+      setDraft({ kind: 'merge', id: null, ids: pair.map(item => item.id), ...base, base })
+      toast({ message: 'The two lines have different speakers: pick who speaks the merged line, then save.' })
+      return
+    }
+    void queued(async () => {
+      const old = pair.map(latest)
+      const result = await request<TranscriptSegment>(`/episodes/${encodeURIComponent(episodeId)}/transcript/merge`, 'POST', { segment_ids: old.map(item => item.id), text: mergeText(old.map(item => item.text)), speaker_label: old[0].speaker_label, character_context_id: old[0].character_context_id })
+      if (!result) return
+      note(old, old.map(() => result)); setSelected([result.id]); replaced(old, [result])
+    })
+  }
+  /** Splits a line at every pause inside it (the server finds them: line_pauses.py). */
+  function splitPauses(line: TranscriptSegment) {
+    if (draft) { toast({ message: 'Save or cancel the line you are editing first.' }); return }
+    void queued(async () => {
+      const target = latest(line)
+      const result = await request<TranscriptSegment[]>(`/transcript-segments/${encodeURIComponent(target.id)}/split-pauses`, 'POST', {})
+      if (!result?.length) return
+      note([target], result); setSelected([result[0].id]); replaced([target], result)
+      toast({ tone: 'success', duration: 2500, message: `Split into ${result.length} lines at the pauses.` })
+    })
   }
   async function split(caret: number) {
     const line = draft?.kind === 'edit' ? lines.find(item => item.id === draft.id) : null
     if (!draft || !line) return
     const at = splitTime(line, draft.text, caret)
     if (at === null) { toast({ message: 'Put the text cursor inside the sentence to split it there.' }); return }
-    const result = await request<TranscriptSegment[]>(`/transcript-segments/${encodeURIComponent(line.id)}/split`, 'POST', { at, left: { text: draft.text.slice(0, caret).trim() }, right: { text: draft.text.slice(caret).trim() } })
-    if (result) { setDraft(null); setSelected([result[0].id]); replaced([line], result) }
+    const text = draft.text
+    const outcome = await queued(async () => {
+      const target = latest(line)
+      const result = await request<TranscriptSegment[]>(`/transcript-segments/${encodeURIComponent(target.id)}/split`, 'POST', { at, left: { text: text.slice(0, caret).trim() }, right: { text: text.slice(caret).trim() } })
+      if (result) note([target], result)
+      return result ? { target, result } : null
+    })
+    if (outcome) { setDraft(null); setSelected([outcome.result[0].id]); replaced([outcome.target], outcome.result) }
   }
   /** Deletes `target` (any line shown), else the line being edited; an Undo toast posts it back. */
   async function remove(target?: TranscriptSegment) {
@@ -266,12 +361,14 @@ export function useLineEdits({ episodeId, lines, view, bounds, names, onChanged,
     if (!first) return
     // A longer/shorter step still waiting for this line would write to a deleted line: drop it.
     if (growing.current && latest(growing.current.line).id === first.id) { window.clearTimeout(growing.current.timer); growing.current = null; setPreview(null) }
-    await chain.current
-    const line = latest(first)
-    if (await request(`/transcript-segments/${encodeURIComponent(line.id)}`, 'DELETE') === null) return
+    const line = await queued(async () => {
+      const current = latest(first)
+      return await request(`/transcript-segments/${encodeURIComponent(current.id)}`, 'DELETE') === null ? null : current
+    })
+    if (!line) return
     setDraft(current => !current || (current.kind === 'edit' && current.id === line.id) || (current.kind === 'merge' && current.ids.includes(line.id)) ? null : current)
     setSelected(current => current.filter(id => id !== line.id && id !== target?.id)); replaced([line], [])
-    const undo = async () => { const back = await request<TranscriptSegment>(`/episodes/${encodeURIComponent(episodeId)}/transcript`, 'POST', bodyOf(line)); if (back) replaced([], [back]) }
+    const undo = async () => { const back = await queued(() => request<TranscriptSegment>(`/episodes/${encodeURIComponent(episodeId)}/transcript`, 'POST', bodyOf(line))); if (back) replaced([], [back]) }
     toast({ message: 'Line deleted.', tone: 'success', action: { label: 'Undo', run: () => void undo() } })
   }
 
@@ -280,5 +377,5 @@ export function useLineEdits({ episodeId, lines, view, bounds, names, onChanged,
   const picked = draft?.kind === 'merge' ? lines.filter(item => draft.ids.includes(item.id)) : []
   const mixedSpeakers = picked.some(item => item.character_context_id !== picked[0].character_context_id || item.speaker_label !== picked[0].speaker_label)
 
-  return { selected, setSelected, live, draft, setDraft, working, handles, bands, playable, canSplit, mixedSpeakers, edit, add, merge, save, split, remove, grow, spanOf }
+  return { selected, setSelected, live, draft, setDraft, working, handles, bands, playable, canSplit, mixedSpeakers, edit, add, merge, save, split, remove, grow, spanOf, saveSpeaker, confirm, mergeNext, splitPauses, latest }
 }

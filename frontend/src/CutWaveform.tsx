@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react'
+import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react'
 import { clampEdge, moveSpan, percentIn, stamp, timeAt, type Span } from './lineEditView'
 import { layerScale, type WaveLayers } from './vocalsView'
 
@@ -31,13 +31,17 @@ type Props = {
   message?: string
   onSeek: (time: number) => void
   onSelectBand: (id: string, additive: boolean) => void
+  /** Drawn beside the playhead and moving with it (the speaker review: who speaks there). */
+  follow?: ReactNode
+  /** A taller graph, for room under `follow`. */
+  tall?: boolean
 }
 
 const NUDGE = 0.01
 const NUDGE_FAST = 0.1
 
 /** The waveform of the cut and of the lines that cross its edges, with the cut's boundaries and the timing handles. */
-export function CutWaveform({ view, cut, bars, voices, layers = 'both', gaps = [], onGap, bands, playhead, handles, message, onSeek, onSelectBand }: Props) {
+export function CutWaveform({ view, cut, bars, voices, layers = 'both', gaps = [], onGap, bands, playhead, handles, message, onSeek, onSelectBand, follow, tall }: Props) {
   const box = useRef<HTMLDivElement>(null)
   const [drag, setDrag] = useState<{ edge: 'start' | 'end'; value: number } | null>(null)
   const timer = useRef<number | undefined>(undefined)
@@ -89,8 +93,10 @@ export function CutWaveform({ view, cut, bars, voices, layers = 'both', gaps = [
     },
   })
 
+  const height_ = tall ? 'h-36' : 'h-24'
+  const playheadPercent = percentIn(view, playhead)
   if (message) return <div className="muted flex h-24 items-center justify-center rounded-md bg-[#11151d] text-xs">{message}</div>
-  return <div ref={box} className="relative h-24 touch-none select-none overflow-hidden rounded-md bg-[#11151d]" role="group" aria-label="Waveform of this cut and the lines that cross it" onPointerDown={event => { if (event.button === 0) onSeek(timeAt(view, fraction(event))) }}>
+  return <div ref={box} className={`relative ${height_} touch-none select-none overflow-hidden rounded-md bg-[#11151d]`} role="group" aria-label="Waveform of this cut and the lines that cross it" onPointerDown={event => { if (event.button === 0) onSeek(timeAt(view, fraction(event))) }}>
     {bars.length ? <svg viewBox={`0 0 ${bars.length} 100`} preserveAspectRatio="none" className="pointer-events-none absolute inset-0 h-full w-full" aria-hidden>
       {shown !== 'voices' && bars.map((peak, index) => <rect key={index} x={index + 0.1} y={(100 - height(peak)) / 2} width="0.8" height={height(peak)} rx="0.3" fill={shown === 'both' ? '#4a5263' : '#a58ad9'} />)}
       {shown !== 'original' && voices!.map((peak, index) => <rect key={`v${index}`} x={index + 0.1} y={(100 - height(peak)) / 2} width="0.8" height={height(peak)} rx="0.3" fill="#a58ad9" />)}
@@ -137,7 +143,9 @@ export function CutWaveform({ view, cut, bars, voices, layers = 'both', gaps = [
     })}
     {[{ at: startPercent, text: 'Cut start' }, { at: endPercent, text: 'Cut end' }].map(mark => <div key={mark.text} className="pointer-events-none absolute inset-y-0 z-[3] border-l border-dashed border-[#f2c879]" style={{ left: `${mark.at}%` }}>
       <span className={`absolute top-0 whitespace-nowrap bg-[#11151d]/80 px-1 text-[9px] font-semibold uppercase tracking-wide text-[#f2c879] ${mark.at > 85 ? 'right-0' : 'left-0'}`}>{mark.text}</span></div>)}
-    <span className="pointer-events-none absolute inset-y-0 z-[4] w-px bg-white" style={{ left: `${percentIn(view, playhead)}%` }} />
+    <span className="pointer-events-none absolute inset-y-0 z-[4] w-px bg-white" style={{ left: `${playheadPercent}%` }} />
+    {follow && playheadPercent >= 0 && playheadPercent <= 100 && <div className="pointer-events-none absolute top-4 z-[6]"
+      style={playheadPercent > 55 ? { right: `calc(${100 - playheadPercent}% + 4px)` } : { left: `calc(${playheadPercent}% + 4px)` }}>{follow}</div>}
     {handles && span && (['start', 'end'] as const).map(edge => {
       const value = span[edge]
       const active = drag?.edge === edge

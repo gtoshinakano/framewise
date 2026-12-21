@@ -1491,9 +1491,11 @@ def confirm_transcript_speakers(episode_id: str, body: SpeakerConfirmInput):
                          (new_id, episode_id, old["start_time"], old["end_time"], old["text"], old["speaker_label"], old["character_context_id"], "manual_edit",
                           old["model_id"], old["job_id"], segment_id, old["words_json"], "manual", None, old["evidence_json"]))
             conn.execute("UPDATE transcript_segments SET superseded_by=? WHERE id=?", (new_id, segment_id))
-            confirmed.append(new_id)
+            confirmed.append((segment_id, new_id))
         agent_log.settle(conn, episode_id)
-    return {"confirmed": len(confirmed), "skipped": skipped}
+    # ``lines``: each confirmed line's new revision, with the id it replaced, so an editor can follow it without a reload.
+    lines = [{"replaces": old_id, "line": serialize_transcript(db.one("SELECT * FROM transcript_segments WHERE id=?", (new_id,)))} for old_id, new_id in confirmed]
+    return {"confirmed": len(confirmed), "skipped": skipped, "lines": lines}
 
 
 @app.delete("/api/transcript-segments/{segment_id}")
@@ -1579,6 +1581,41 @@ def split_transcript_segment(segment_id: str, body: TranscriptSplitInput):
         agent_log.note_override(conn, 'transcript_segments', segment_id)
         agent_log.settle(conn, conn.execute('SELECT episode_id FROM transcript_segments WHERE id=?', (left_id,)).fetchone()[0])
     return [serialize_transcript(db.one("SELECT * FROM transcript_segments WHERE id=?", (item,))) for item in (left_id, right_id)]
+
+
+class TranscriptPauseSplitInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    min_pause: float = Field(default=0.35, ge=0.1, le=3, allow_inf_nan=False, description="Seconds of silence that count as a pause.")
+
+
+@app.post("/api/transcript-segments/{segment_id}/split-pauses")
+def split_transcript_on_pauses(segment_id: str, body: TranscriptPauseSplitInput | None = None):
+    """Divide one current line at every pause inside it (``line_pauses``); returns the parts in time order."""
+    from . import line_padding, line_pauses
+    min_pause = (body or TranscriptPauseSplitInput()).min_pause
+    segment = db.one("SELECT * FROM transcript_segments WHERE id=?", (segment_id,))
+    if not segment:
+        raise HTTPException(404, "Transcript segment not found")
+    episode = require_episode(segment["episode_id"])
+    directory = media.episode_dir(episode["project_id"], episode["id"])
+    track = vocal_track.ready_path(directory) or (directory / "audio.wav")
+    env = None
+    if track.is_file():
+        try:
+            env = line_padding.envelope(track, segment["start_time"], segment["end_time"])
+        except (ValueError, OSError):
+            env = None
+    with db.connect() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        try:
+            ids = line_pauses.split(conn, segment_id, env, segment["start_time"], min_pause)
+        except line_edit.LineEditError as exc:
+            raise HTTPException(exc.status, exc.message)
+        if not ids:
+            raise HTTPException(422, f"No pause of at least {min_pause:g} s inside this line.")
+        agent_log.note_override(conn, 'transcript_segments', segment_id)
+        agent_log.settle(conn, episode["id"])
+    return [serialize_transcript(db.one("SELECT * FROM transcript_segments WHERE id=?", (item,))) for item in ids]
 
 
 @app.post("/api/episodes/{episode_id}/transcript/assign-voice")
