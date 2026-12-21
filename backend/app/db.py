@@ -143,7 +143,7 @@ def init_db():
         CREATE TABLE IF NOT EXISTS cuts (
             id TEXT PRIMARY KEY, episode_id TEXT NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
             cut_index INTEGER NOT NULL, start_time REAL NOT NULL, end_time REAL NOT NULL,
-            first_frame_time REAL, last_frame_time REAL,
+            first_frame_time REAL, last_frame_time REAL, opening TEXT,
             active INTEGER NOT NULL DEFAULT 1,
             title TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '',
             notes TEXT NOT NULL DEFAULT '', results_json TEXT NOT NULL DEFAULT '{}',
@@ -744,6 +744,8 @@ def init_db():
         for column in ("first_frame_time", "last_frame_time"):
             if column not in cut_columns:
                 db.execute(f"ALTER TABLE cuts ADD COLUMN {column} REAL")
+        if "opening" not in cut_columns:
+            db.execute("ALTER TABLE cuts ADD COLUMN opening TEXT")
         db.execute("DROP INDEX IF EXISTS jobs_active_episode_idx")
         db.execute("DROP INDEX IF EXISTS jobs_running_episode_idx")
         db.executescript("""

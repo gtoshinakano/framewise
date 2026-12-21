@@ -293,8 +293,11 @@ def build(cuts, merged_lines, envelope=None, events=None, points=None):
     pauses = [pause for pause in find_pauses(envelope) if pause[1] <= duration + EPSILON] if envelope else []
     spans = []
     for cut in cuts:
-        spans.append({'id': cut['id'], 'number': cut['cut_index'] + 1, 't0': round(cut['start_time'] - origin, 3), 't1': round(cut['end_time'] - origin, 3),
-                      'start_time': cut['start_time'], 'end_time': cut['end_time'], 'first_frame_time': cut.get('first_frame_time')})
+        span = {'id': cut['id'], 'number': cut['cut_index'] + 1, 't0': round(cut['start_time'] - origin, 3), 't1': round(cut['end_time'] - origin, 3),
+                'start_time': cut['start_time'], 'end_time': cut['end_time'], 'first_frame_time': cut.get('first_frame_time')}
+        if cut.get('opening') is not None:
+            span['opening'] = cut['opening']
+        spans.append(span)
     boundaries = [_boundary(number, left, right, lines, envelope, origin) for number, (left, right) in enumerate(zip(spans, spans[1:]), 1)]
     _place(boundaries, points, origin)
     splits = {}
@@ -810,6 +813,8 @@ def expand(spans, timeline, voices=None, decisions=None):
             first = own.get('first_frame_time')
             time = first if isinstance(first, (int, float)) and own['start_time'] <= first < own['end_time'] else own['start_time']
             frame = {'cut': own['number'], 'cut_id': own['id'], 'time': time, 'strategy': 'cut_first_frame', 'continues_previous_shot': False}
+            if own.get('opening') is not None:
+                frame['opening'] = own['opening']
         parts = [position for position, owner in enumerate(owners) if owner['id'] == own['id']]
         shots.append({'index': index + 1, 'key': shot_key(span['start_time'], span['end_time']), 't0': t0, 't1': t1,
                       'start_time': span['start_time'], 'end_time': span['end_time'], 'duration': duration,

@@ -104,10 +104,21 @@ def rebuild(job, owner, path, requested=None):
         for unit in units:
             cut = unit.data
             first, last = media.cut_frame_times(cut['start_time'], cut['end_time'])
-            first = media.extract_cut_frame(proxy, Path(scratch) / 'first.jpg', first, cut['start_time'], cut['end_time'])
+            first_path = Path(scratch) / 'first.jpg'
+            first = media.extract_cut_frame(proxy, first_path, first, cut['start_time'], cut['end_time'])
+            opening = media.flat_frame(first_path)
+            if opening:
+                sample = first
+                limit = min(cut['start_time'] + 1.0, cut['end_time'] - 1 / 24)
+                while sample < limit:
+                    sample = min(sample + 1 / 24, limit)
+                    stepped = media.extract_cut_frame(proxy, first_path, sample, cut['start_time'], cut['end_time'])
+                    if not media.flat_frame(first_path):
+                        first = stepped
+                        break
             last = media.extract_cut_frame(proxy, Path(scratch) / 'last.jpg', last, cut['start_time'], cut['end_time'], last=True, probe_padding=1)
             with unit.publish(invalidate=False) as conn:
-                conn.execute('UPDATE cuts SET first_frame_time=?,last_frame_time=? WHERE id=?', (first, last, cut['id']))
+                conn.execute('UPDATE cuts SET first_frame_time=?,last_frame_time=?,opening=? WHERE id=?', (first, last, opening, cut['id']))
             for position in ('first', 'last'):
                 (path / 'thumbnails' / f"{cut['id']}_{position}.jpg").unlink(missing_ok=True)
 
@@ -132,7 +143,7 @@ def after_timeline_edit(conn, episode, changed, removed=(), *, rebuilding=()):
         elif (targets and targets <= removed) or (payload.get('frame_step') and payload.get('cut_id') in removed):
             cancelled.extend(worker.cancel_jobs(conn, [job], 'Cancelled because the target cut was archived'))
     structured_results.invalidate_cut_timing(conn, changed | removed)
-    conn.executemany('UPDATE cuts SET first_frame_time=NULL,last_frame_time=NULL WHERE id=?', [(cut_id,) for cut_id in changed])
+    conn.executemany('UPDATE cuts SET first_frame_time=NULL,last_frame_time=NULL,opening=NULL WHERE id=?', [(cut_id,) for cut_id in changed])
     rebuild.difference_update(rebuilding)
     if rebuild:
         worker.insert_job(conn, episode['id'], 'cutframes',
