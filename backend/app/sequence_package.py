@@ -229,8 +229,11 @@ def frame_view(shot, own, shots):
         previous = shots[shot['index'] - 2]['index'] if shot['index'] > 1 else None
         why = f'where shot {previous} stopped' if frame['continues_previous_shot'] else f'shot {previous} ran past the hard cut to finish a phrase'
         derived_from = f"cut {frame['cut']} first frame + its motion up to {later:.1f} s into the cut ({why})"
-    return {'description_source': 'observed' if observed else 'derived', 'derived_from': derived_from,
+    view = {'description_source': 'observed' if observed else 'derived', 'derived_from': derived_from,
             'continues_previous_shot': flag(frame['continues_previous_shot']), 'at': round(frame['time'] - shot['start_time'], 3)}
+    if frame.get('opening') is not None:
+        view['opening'] = frame['opening']
+    return view
 
 
 def picture_views(references, subjects):

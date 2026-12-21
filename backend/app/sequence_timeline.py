@@ -279,8 +279,8 @@ def build(cuts, merged_lines, envelope=None, events=None, points=None):
     """The sequence timeline.
 
     ``cuts`` are the active cuts of the range in order (``id``, ``cut_index``, ``start_time``,
-    ``end_time``, ``first_frame_time``). ``events`` maps a cut id to event start times in seconds from
-    that cut's start (from the video analysis), used to divide cuts longer than one shot. ``points`` are
+    ``end_time``, ``first_frame_time``, ``opening``). ``events`` maps a cut id to event start times in
+    seconds from that cut's start (from the video analysis), used to divide cuts longer than one shot. ``points`` are
     the shot boundaries the user placed on the Dialogue timeline (``[{after_cut_id, time}]``, episode
     seconds); each boundary carries its point as ``fixed`` (``{t, time, shift}``) or None.
     """
