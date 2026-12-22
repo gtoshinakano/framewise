@@ -1,7 +1,7 @@
 import { CharacterSelect } from './CharacterSelect'
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { AlertTriangle, Check, Crosshair, LoaderCircle, Merge, Minus, Pause, Play, Plus, Redo2, RefreshCw, Save, Scissors, Trash2, Undo2, WandSparkles, X } from 'lucide-react'
-import { applyVoice, changed, counts, diff, emptyHistory, gapAt, handAdded, insertLine, isNew, lineAt, mergeNext, nudge, payload, problemsById, record, redoStep, sameContent, setEdge, setSpeaker, setText, speakerOptions, splitAt, uncovered, undoStep, visibleLines, type Filter, type UndoHistory } from './compilationView'
+import { applyVoice, changed, counts, diff, emptyHistory, gapAt, handAdded, insertLine, isNew, lineAt, mergeNext, moveSide, moveWords, nudge, payload, problemsById, record, redoStep, sameContent, setEdge, setSpeaker, setText, speakerOptions, splitAt, uncovered, undoStep, visibleLines, type Filter, type UndoHistory } from './compilationView'
 import DialogueTimeline from './DialogueTimeline'
 import { boundaryMarkers, limits, lineColour, openingFrame, placePoint, pointWarnings, samePoints, type Marker } from './dialogueTimeline'
 import { PlayerSlot, usePlayer, usePlayerValue } from './SourcePlayer'
@@ -45,9 +45,10 @@ type RowProps = {
   options: { value: string; label: string }[]; characters: { id: string; name: string }[]
   onSelect: (id: string) => void; onPlay: (line: CompiledLine) => void; onEdit: (id: string, edit: (line: CompiledLine) => CompiledLine, what: Edited) => void
   onMerge: (id: string) => void; onSplit: (id: string) => void; onDelete: (id: string) => void; playhead: () => number
+  onMoveWords: (id: string, start: number, end: number) => void
 }
 
-const Row = memo(function Row({ projectId, line, selected, active, playing, colour, shotsInside, problems, duration, added, options, characters, onSelect, onPlay, onEdit, onMerge, onSplit, onDelete, playhead }: RowProps) {
+const Row = memo(function Row({ projectId, line, selected, active, playing, colour, shotsInside, problems, duration, added, options, characters, onSelect, onPlay, onEdit, onMerge, onSplit, onDelete, playhead, onMoveWords }: RowProps) {
   const composing = useRef(false)
   const [composition, setComposition] = useState<string | null>(null)
   const inputText = line.text.replace(/[\r\n]+/g, ' ')
@@ -88,6 +89,13 @@ const Row = memo(function Row({ projectId, line, selected, active, playing, colo
         <input type="text" lang="ja" data-dialogue-words className="field !py-1.5 text-[13px] leading-6" aria-label={`Words of ${line.id}`}
           value={composition ?? inputText} placeholder="Write the words of this line"
           onKeyDown={event => { if (event.key === 'Escape') event.stopPropagation() }}
+          title="Select words at the start and right-click to move them to the previous line; select words at the end to move them to the next line"
+          onContextMenu={event => {
+            const field = event.currentTarget, start = field.selectionStart ?? 0, end = field.selectionEnd ?? 0
+            if (composing.current || !moveSide(field.value, start, end)) return
+            event.preventDefault()
+            onMoveWords(line.id, start, end)
+          }}
           onCompositionStart={event => { composing.current = true; setComposition(event.currentTarget.value) }}
           onCompositionEnd={event => { composing.current = false; setComposition(null); editWords(event.currentTarget.value) }}
           onChange={event => {
@@ -250,6 +258,7 @@ export default function DialogueTab({ projectId, detail, working, autosaving, ac
       what === 'words' || what === 'start' || what === 'end' ? `${what}:${id}` : undefined), [change])
   const merge = useCallback((id: string) => change(`merge ${id} with the next line`, current => ({ ...current, lines: mergeNext(current.lines, current.lines.findIndex(line => line.id === id)) })), [change])
   const split = useCallback((id: string) => { const time = playhead(); change(`split ${id}`, current => ({ ...current, lines: splitAt(current.lines, current.lines.findIndex(line => line.id === id), time) })) }, [change, playhead])
+  const moveText = useCallback((id: string, start: number, end: number) => change(`move words of ${id}`, current => ({ ...current, lines: moveWords(current.lines, current.lines.findIndex(line => line.id === id), start, end) })), [change])
   const remove = useCallback((id: string) => change(`delete ${id}`, current => ({ ...current, lines: current.lines.filter(line => line.id !== id) })), [change])
   // Add a line before `lines[index]`: empty in the gap (from the playhead when it is there), or a copy of a transcript line.
   const add = useCallback((index: number, from?: SourceLine) => {
@@ -501,7 +510,7 @@ export default function DialogueTab({ projectId, detail, working, autosaving, ac
               {shown.map((line, index) => {
                 const row = <Row projectId={projectId} key={line.id} line={line} selected={selected === line.id} active={activeId === line.id} playing={!paused && playingId === line.id}
                   colour={colours.get(line.id) ?? lineColour(0)} shotsInside={inside.get(line.id) ?? ''} problems={problems[line.id] || []} duration={duration} added={isNew(line, newFrom)} options={options} characters={characters}
-                  onSelect={setSelected} onPlay={play} onEdit={edit} onMerge={merge} onSplit={split} onDelete={remove} playhead={playhead} />
+                  onSelect={setSelected} onPlay={play} onEdit={edit} onMerge={merge} onSplit={split} onDelete={remove} playhead={playhead} onMoveWords={moveText} />
                 // With every line shown, the list index is the draft index, so a gap knows where a new line goes.
                 return filter === 'all' ? [<Gap key={`gap-${line.id}`} index={index} restore={restorable.get(index) ?? []} disabled={busy} onAdd={add} />, row] : row
               })}

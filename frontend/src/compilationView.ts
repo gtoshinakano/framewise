@@ -61,6 +61,37 @@ export function splitAt(lines: CompiledLine[], index: number, time: number): Com
     ...lines.slice(index + 1)]
 }
 
+const joinWords = (a: string, b: string) => {
+  const left = a.trimEnd(), right = b.trim()
+  if (!left || !right) return left || right
+  return /[぀-ヿ㐀-鿿]$/.test(left) || /^[぀-ヿ㐀-鿿]/.test(right) ? left + right : `${left} ${right}`
+}
+
+/** Where a selection of a line's words can go: the start of the line moves to the previous line, the end to the next one.
+ *  Spaces around the words count as their edge; a selection of the whole line, of nothing or of the middle goes nowhere. */
+export function moveSide(text: string, start: number, end: number): 'previous' | 'next' | null {
+  if (end <= start || !text.slice(start, end).trim()) return null
+  const lead = text.length - text.trimStart().length, trail = text.trimEnd().length
+  const atStart = start <= lead, atEnd = end >= trail
+  if (atStart === atEnd) return null
+  return atStart ? 'previous' : 'next'
+}
+
+/** Move the selected words at the start of a line to the end of the previous line, or those at its end to the start of the next one.
+ *  The lines keep their times: a split at the right moment with the words cut in the wrong place is fixed by moving words. */
+export function moveWords(lines: CompiledLine[], index: number, start: number, end: number): CompiledLine[] {
+  const line = lines[index]
+  if (!line) return lines
+  const text = line.text.replace(/[\r\n]+/g, ' ')
+  const side = moveSide(text, start, end)
+  const other = side === 'previous' ? lines[index - 1] : side === 'next' ? lines[index + 1] : undefined
+  if (!side || !other) return lines
+  const moved = text.slice(start, end), rest = (text.slice(0, start) + text.slice(end)).trim()
+  const target = side === 'previous' ? setText(other, joinWords(other.text, moved)) : setText(other, joinWords(moved, other.text))
+  const source = setText(line, rest)
+  return lines.map((item, at) => at === index ? source : item === other ? target : item)
+}
+
 /** Give every line of one voice label the same character, and record the decision in the voices table. */
 export function applyVoice(content: Compilation, label: string, name: string | null, characters: { id: string; name: string }[]): Compilation {
   const person = name && name !== NARRATOR ? characters.find(item => item.name === name) : undefined

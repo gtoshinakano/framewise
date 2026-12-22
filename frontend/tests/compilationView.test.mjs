@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { applyVoice, changed, counts, diff, emptyHistory, gapAt, handAdded, insertLine, isNew, lineProblems, mergeNext, MERGE_MS, needsReview, nudge, record, redoStep, setSpeaker, setText, splitAt, uncovered, undoStep, visibleLines } from '../src/compilationView.ts'
+import { applyVoice, changed, counts, diff, emptyHistory, gapAt, handAdded, insertLine, isNew, lineProblems, mergeNext, MERGE_MS, moveSide, moveWords, needsReview, nudge, record, redoStep, setSpeaker, setText, splitAt, uncovered, undoStep, visibleLines } from '../src/compilationView.ts'
 
 const line = (id, t0, t1, text, extra = {}) => ({ id, t0, t1, text, original_text: text, subtitle_text: null, speaker_label: 'SPEAKER_01', character: 'Hero', character_context_id: 'h',
   continues_next: false, confidence: 'high', note: '', source_ids: [`s${id}`], subtitle_ids: [], parts: [{ t0, t1, text }], ...extra })
@@ -129,4 +129,28 @@ test('undo and redo walk the draft back and forth; typing in one field is one st
   assert.equal(redoStep(back.history, back.value).value, 'abcd')
   // A new edit after an undo ends the redo branch.
   assert.equal(record(back.history, 'abc', 'split C1', MERGE_MS * 9).future.length, 0)
+})
+
+test('selected words at the start of a line move to the end of the previous one, and at the end to the next one', () => {
+  const lines = [line('C1a', 0, 2, 'This long line has one '), line('C1b', 2, 5, 'comma, and a continuation text'), line('C2', 5, 6, 'Next')]
+  const back = moveWords(lines, 1, 0, 7)
+  assert.equal(back[0].text, 'This long line has one comma,')
+  assert.equal(back[1].text, 'and a continuation text')
+  assert.equal(back[0].t1, 2); assert.equal(back[1].t0, 2)
+  assert.equal(back[0].parts.at(-1).t1, 2)
+  const forward = moveWords(back, 1, 6, 23)
+  assert.equal(forward[1].text, 'and a')
+  assert.equal(forward[2].text, 'continuation text Next')
+  const ja = moveWords([line('A', 0, 1, 'おはよう'), line('B', 1, 2, 'ございます、元気')], 1, 0, 6)
+  assert.equal(ja[0].text, 'おはようございます、')
+  assert.equal(ja[1].text, '元気')
+})
+
+test('a selection in the middle, of the whole line or with no neighbour moves nothing', () => {
+  assert.equal(moveSide('one two three', 4, 7), null)
+  assert.equal(moveSide('one two three', 0, 13), null)
+  assert.equal(moveSide(' one two ', 0, 4), 'previous')
+  assert.equal(moveSide('one two ', 4, 8), 'next')
+  const lines = [line('C1', 0, 1, 'one two')]
+  assert.equal(moveWords(lines, 0, 0, 3), lines)
 })
