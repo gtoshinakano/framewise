@@ -70,6 +70,8 @@ FILTERS = {
     'summary_stale': ('Cut summary out of date', lambda r: _result(r, 'summary') == 'stale'),
     'summary_done': ('a current Cut summary', lambda r: _result(r, 'summary') == 'current'),
     'voices_open': ('transcript lines of the cut without a speaker', lambda r: r.get('voices_open', 0) > 0),
+    'absent_speakers': ('automatic lines given to a character nobody boxed in this scene (this cut and two on each side) who does '
+                        'not narrate', lambda r: r.get('absent_speakers', 0) > 0),
     'lines_to_fix': ('automatic transcript lines worth hearing again: not in the spoken language, very long, or a fragment',
                      lambda r: bool(r.get('lines_to_fix'))),
     'voice_without_line': ('voice on the voice track that no transcript line covers (a line the transcription missed, or a line '
@@ -183,7 +185,7 @@ def _boxes(conn, cut):
     if not run or run['cut_start'] != cut['start_time'] or run['cut_end'] != cut['end_time']:
         return {'state': 'missing' if not run else 'stale'}
     counts = conn.execute("""SELECT COUNT(*) AS boxes,
-            SUM(character_context_id IS NULL AND COALESCE(label_source,'')<>'manual') AS unnamed,
+            SUM(character_context_id IS NULL AND COALESCE(label_source,'') NOT IN ('manual','left')) AS unnamed,
             SUM(character_context_id IS NOT NULL AND label_source='auto') AS auto,
             SUM(character_context_id IS NOT NULL AND label_source='agent') AS agent,
             SUM(label_source='manual') AS person FROM character_detections WHERE run_id=? AND position='first'""", (run['id'],)).fetchone()
@@ -265,6 +267,7 @@ def table(conn, episode_id, numbers=None):
     for item in review_agent.failures(conn, episode_id, cuts):
         failed[item['cut']].append({'step': JOB_STEP.get(item['pipeline'], item['pipeline']), 'error': item['error']})
     language = review_agent_lines.spoken_language(conn, episode_id)['language']
+    narrating = review_agent.narrators(conn, episode_id)
     answers = {row['cut_id']: row['content'] for row in conn.execute(
         """SELECT b.cut_id,b.content FROM cut_brief_instructions b JOIN cuts c ON c.id=b.cut_id WHERE c.episode_id=? AND c.active=1""", (episode_id,))}
     rows = []
@@ -292,12 +295,20 @@ def table(conn, episode_id, numbers=None):
         if voices:
             row['voices_open'] = voices
         to_fix = {}
+        absent = 0
+        cast = None
         for line in review_agent.current_lines(conn, episode_id, cut['start_time'], cut['end_time']):
+            if line['character_context_id'] and not review_agent_lines.by_person(line):
+                if cast is None:
+                    cast = review_agent.scene_cast(conn, {**cut, 'episode_id': episode_id})
+                absent += review_agent.absent_speaker(conn, line, {**cut, 'episode_id': episode_id}, cast, narrating)
             if not review_agent_lines.by_person(line):
                 for flag in review_agent_lines.flags(line, language):
                     to_fix[flag] = to_fix.get(flag, 0) + 1
         if to_fix:
             row['lines_to_fix'] = to_fix
+        if absent:
+            row['absent_speakers'] = absent
         if cut['analysis_enabled']:
             missed = review_agent_lines.voice_without_line(conn, episode_id, cut['start_time'], cut['end_time'])
             if missed:

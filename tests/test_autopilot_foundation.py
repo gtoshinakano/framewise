@@ -163,7 +163,7 @@ class AutopilotFoundationTest(unittest.TestCase):
         self.assertEqual(profile['modes']['voices'], 'ask')
         self.assertNotIn('unknown_kind', profile['modes'])
         self.assertEqual(profile['claude'], {'enabled': False, 'max_items_per_run': 10})
-        self.assertEqual(profile['topics']['speaking'], {'rule': 'Lines with the face turned away are inner voice.', 'when_unsure': 'ask'})
+        self.assertEqual(profile['topics']['speaking'], {'rule': 'Lines with the face turned away are inner voice.', 'when_unsure': 'ask', 'accept_recommended': False})
         self.assertEqual(profile['characters'], {'mai': {'relevance': 'always'}})  # auto is the default; other projects' characters are dropped
         self.assertEqual(profile['look_alikes'], [['mai', 'nodoka']])
         self.assertIsNotNone(saved.json()['updated_at'])

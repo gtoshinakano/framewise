@@ -44,7 +44,7 @@ ERROR_CHARS = 240
 RULES = (
     ('subtitle_partial', r'subtitle images could not be read'),
     ('prerequisite_missing', r'has no keyframe analysis|run Keyframes first'),
-    ('prerequisite_stale', r'missing or older than (?:its|the) keyframe analysis'),
+    ('prerequisite_stale', r'missing or older than (?:its|the) keyframe analysis|performance beats of this cut are (?:missing|stale|older)'),
     ('gpu_memory', r'out of memory|failed to fit params|miopenStatus|hipError|HIP error|Local model failed to start|free device memory'),
     ('context_overflow', r'exceeds the available context size'),
     ('provider', r'OpenRouter returned|OpenRouter request|IncompleteRead|response was empty|rate limit|HTTP 429|HTTP 50\d|timed out|Connection (?:refused|reset)'),

@@ -151,8 +151,10 @@ SETTLED_TOPICS = ('pose', 'gaze', 'state', 'position')
 ASKED_TOPICS = tuple(topic for topic in TOPICS if topic not in SETTLED_TOPICS)
 MAX_QUESTIONS = 5
 MAX_SETTLED = 4
-BASES = ('keypoints', 'picture', 'gaze_rule')  # what settled an entry, strongest first
-SETTLED_BY = {'keypoints': 'the measured keypoints', 'picture': 'the pictures', 'gaze_rule': 'the gaze rule'}
+BASES = ('keypoints', 'picture', 'gaze_rule')  # what the reviewer may settle an entry with, strongest first
+# 'rule': the app's own delivery rule (EP5_FIXES C2), never offered to the model
+SETTLED_BY = {'keypoints': 'the measured keypoints', 'picture': 'the pictures', 'gaze_rule': 'the gaze rule', 'rule': 'the delivery rule'}
+FACING = 60  # |head yaw| at most this: the face is turned toward the camera
 
 
 def bases(vision=False):
@@ -483,6 +485,51 @@ def build_input(results, transcripts, context_items, subtitles=None, series=None
     return evidence
 
 
+CONFIRMED_BY = {'manual': 'the person', 'agent': 'an agent'}
+GENERIC_IDENTITY = re.compile(r'someone else|another person|unknown|nobody|no one|unregistered|background|stranger|a (?:boy|girl|man|woman|person|student)', re.I)
+
+
+def identity_evidence(context):
+    """EP5_FIXES C3: who the first-frame boxes are and who confirmed it, and the project's cast, so an identity question
+    is about a real doubt and names only real characters."""
+    confirmed = []
+    for box in ((context.get('character_detections') or {}).get('detections') or []):
+        name = box.get('character_name')
+        if name and box.get('position') == 'first' and not unregistered.is_card(name):
+            confirmed.append({'name': name, 'confirmed_by': CONFIRMED_BY.get(box.get('label_source'), 'recognition only (unconfirmed)')})
+    cast = sorted({item['title'] for item in context.get('context_items') or [] if item.get('kind') == 'character'
+                   and not unregistered.is_card(item.get('title') or '')})
+    if not confirmed and not cast:
+        return None
+    return {'first_frame': confirmed, 'cast': cast,
+            'rule': ('A name confirmed by the person or an agent is who that box is: never ask who they are. An identity question '
+                     'offers only names from cast (or "someone else").')}
+
+
+def ground_identity(questions, identity):
+    """Drop identity questions about a box the person confirmed, and options that name nobody in the project."""
+    if not identity:
+        return questions
+    cast = [name.casefold() for name in identity.get('cast') or []]
+    sure = {item['name'].casefold() for item in identity.get('first_frame') or [] if item.get('confirmed_by') == 'the person'}
+    out = []
+    for question in questions:
+        if question.get('topic') != 'identity' or question.get('settled'):
+            out.append(question)
+            continue
+        if str(question.get('character') or '').casefold() in sure:
+            continue
+        options = [option for option in question.get('options') or []
+                   if any(name in option['text'].casefold() for name in cast) or GENERIC_IDENTITY.search(option['text'])]
+        if len(options) < 2:
+            continue
+        ids = {option['id'] for option in options}
+        renamed = [{'id': OPTION_IDS[index], 'text': option['text']} for index, option in enumerate(options)]
+        old = {option['id']: OPTION_IDS[index] for index, option in enumerate(options)}
+        out.append({**question, 'options': renamed, 'recommended': old.get(question.get('recommended')) if question.get('recommended') in ids else None})
+    return [{**question, 'id': f'q{index}'} for index, question in enumerate(out, 1)]
+
+
 def generate(config, evidence, progress=None, cancel_check=None, usage_out=None, pictures=None):
     """``(output, model)``. ``pictures`` are ``(picture, jpeg bytes)`` pairs (``consistency_evidence.render``); with them the
     reviewer gets the picture instructions and writes ``visual_check``. Without a picture of the cut itself (only
@@ -493,4 +540,65 @@ def generate(config, evidence, progress=None, cancel_check=None, usage_out=None,
     result, model = chat_json(config['openrouter_model'], system(bool(images)), json.dumps(evidence, ensure_ascii=False), CHECK_FIELDS if images else FIELDS, progress=progress,
                               cancel_check=cancel_check, provider=config.get('text_provider', 'openrouter'), thinking=config.get('local_thinking', False), usage_out=usage_out,
                               validator=functools.partial(validate, labels=labels or None), response_format=question_format(labels or None), images=images or None)
+    if isinstance(result, dict) and isinstance(result.get('questions'), list):
+        result['questions'] = ground_identity(result['questions'], evidence.get('identity'))
     return result, model
+
+
+def delivery_rule(conn, cut_id, questions):
+    """EP5_FIXES C2: a speaker who is in the picture with the face toward the camera (first-frame head yaw within
+    ``FACING`` degrees) and whose voice is on the voice track over each of their lines speaks on screen, lip-synced: a
+    settled answer (basis ``rule``), and the review's speaking questions about them are dropped. Only a hidden face, a
+    silent track or a speaker outside the picture is left to the questions. Returns the new list of questions."""
+    from . import line_padding, line_reading
+    beats = conn.execute("""SELECT content FROM analysis_results WHERE cut_id=? AND superseded_by IS NULL AND stale_reason IS NULL
+        AND json_extract(settings_json,'$.structured_type')='performance_beats' ORDER BY rowid DESC LIMIT 1""", (cut_id,)).fetchone()
+    first = conn.execute("""SELECT content FROM analysis_results WHERE cut_id=? AND superseded_by IS NULL
+        AND json_extract(settings_json,'$.structured_type')='initial_frame' ORDER BY rowid DESC LIMIT 1""", (cut_id,)).fetchone()
+    cut = conn.execute('SELECT episode_id,start_time FROM cuts WHERE id=?', (cut_id,)).fetchone()
+    if not beats or not first or not cut:
+        return questions
+    try:
+        speech = (json.loads(beats['content']) or {}).get('speech') or []
+        people = (json.loads(first['content']) or {}).get('visible_characters') or []
+    except (TypeError, ValueError):
+        return questions
+    yaw = {}
+    for person in people:
+        pose = person.get('pose_detail') if isinstance(person, dict) and isinstance(person.get('pose_detail'), dict) else {}
+        if person.get('character') and isinstance(pose.get('head_yaw'), (int, float)):
+            yaw[person['character']] = pose['head_yaw']
+    track = line_padding.track_for(conn, cut['episode_id'])
+    by_speaker = {}
+    for line in speech:
+        if isinstance(line, dict) and line.get('speaker'):
+            by_speaker.setdefault(line['speaker'], []).append(line)
+    settled = []
+    for name, lines in by_speaker.items():
+        if name not in yaw or abs(yaw[name]) > FACING or track is None:
+            continue
+        voiced = True
+        for line in lines:
+            start, end = cut['start_time'] + float(line.get('start') or 0), cut['start_time'] + float(line.get('end') or 0)
+            level = line_padding.envelope(track, start, end) if end > start else []
+            if not len(level) or float(max(level)) <= line_reading.MISSED_DB:
+                voiced = False
+                break
+        if not voiced:
+            continue
+        stored = sorted({line.get('delivery') for line in lines if line.get('delivery')})
+        settled.append((name, stored))
+    if not settled:
+        return questions
+    names = {name.casefold() for name, _ in settled}
+    kept = [q for q in questions if not (isinstance(q, dict) and q.get('topic') == 'speaking' and str(q.get('character') or '').casefold() in names
+                                         and not q.get('settled'))]
+    for name, stored in settled:
+        other = next((item for item in stored if item != 'on_screen'), None)
+        options = [{'id': 'a', 'text': 'on screen, lip-synced'},
+                   {'id': 'b', 'text': (other or 'off screen').replace('_', ' ')}]
+        kept.append({'id': f'q{len(kept) + 1}', 'topic': 'speaking', 'character': name,
+                     'question': f'Speaking of {name}, settled by {SETTLED_BY["rule"]}.', 'options': options, 'recommended': 'a',
+                     'why': 'in the picture facing the camera, and the voice is on the voice track over each line', 'settled': 'rule'})
+    return kept
+

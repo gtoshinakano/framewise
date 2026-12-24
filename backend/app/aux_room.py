@@ -31,7 +31,7 @@ REQUEST_FILE = '.aux-release-request'
 # The aux worker's own jobs ask too (2026-12-23): WeVisOne for the subtitle strip reached 9.1 GB in the process while
 # loading, and failed beside ComfyUI's 6 GB; character detection failed beside ComfyUI's 13.8 GB on 2026-12-22.
 NEEDS_MB = {'transcribe': 8000, 'voice_sample': 3000, 'voice_resolver': 3000, 'vocals': 3000,
-            'subtitle_locate': 10500, 'character_detect': 3000}
+            'subtitle_locate': 10500, 'character_detect': 3000, 'second_ear': 4000}
 DEFAULT_NEED_MB = 4000
 
 

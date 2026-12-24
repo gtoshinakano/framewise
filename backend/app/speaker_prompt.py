@@ -21,8 +21,14 @@ UNREGISTERED_NOTE = ('\n6. A person shown on screen as "Unregistered N (unregist
                      'when they speak a line, answer "other", never a listed character.')
 
 
-def system_open(unregistered_on_screen=False):
-    return SYSTEM_OPEN + (UNREGISTERED_NOTE if unregistered_on_screen else '')
+# EP5_FIXES B2: added only when a window carries scene casts ("scene"), so the prompt is unchanged otherwise.
+SCENE_NOTE = ('\nScene rule: "scene" lists the characters boxed on this cut or the two on each side. A character outside it is not in the '
+              'scene: give them a line only when the line itself shows the voice comes from elsewhere (a phone, a call from off '
+              'screen, a memory, narration) or a decided line with the same label nearby is theirs; otherwise answer "unknown".')
+
+
+def system_open(unregistered_on_screen=False, scene=False):
+    return SYSTEM_OPEN + (UNREGISTERED_NOTE if unregistered_on_screen else '') + (SCENE_NOTE if scene else '')
 
 
 def answer_schema(ids, names):

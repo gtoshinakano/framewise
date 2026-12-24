@@ -10,7 +10,7 @@ from app import anime_bulk, aux_worker, inference_worker, job_kinds, keyframe_po
 
 class AuxWorkerTest(unittest.TestCase):
     def test_aux_lane_is_character_detection_and_the_subtitle_strip_on_the_aux_device(self):
-        self.assertEqual(job_kinds.pipelines_for('aux'), ('character_detect', 'subtitle_locate'))
+        self.assertEqual(job_kinds.pipelines_for('aux'), ('character_detect', 'subtitle_locate', 'second_ear'))
         for name in job_kinds.pipelines_for('aux'):
             self.assertEqual(job_kinds.KINDS[name].resources, frozenset({'aux_gpu'}))
         for name in job_kinds.pipelines_for('audio'):

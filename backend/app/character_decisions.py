@@ -43,7 +43,18 @@ KIND_BOXES = 'box_names'          # autopilot_profile.DECISIONS and agent_decisi
 KIND_TARGETS = 'target_frames'
 ESC_LABELS = 'box_label'          # unsure names, one per character (or per box without a shortlist leader)
 ESC_PERSON = 'new_person'         # one group of unknown boxes
+# A box left unnamed on purpose: 'manual' by the person (D32), 'left' by the review agent (EP5_FIXES B1). Both are settled:
+# never a gate, never relabelled by recognition or a resolver, never a gallery example (no character).
+SETTLED_UNNAMED = ('manual', 'left')
+
+
+def _kept(box, tier):
+    """A box an answer must not relabel: the person's own label always; the review agent's 'left' unless the person answers."""
+    return box['label_source'] == 'manual' or (box['label_source'] == 'left' and tier != 'human')
+
+
 ESC_TARGET = 'target_frame'       # the flagged target frames of one cut
+KIND_EMPTY = 'no_characters'      # EP5_FIXES D2: a cut nobody is on, marked "No characters" (cuts.no_characters)
 ESCALATIONS = (ESC_LABELS, ESC_PERSON, ESC_TARGET)
 VERSION = 1
 
@@ -420,7 +431,7 @@ def set_label(conn, box, character_id, source, *, kind=KIND_BOXES, tier='rules',
     reason = f'Agent ({tier}): {why}'[:2000] if character_id else None
     cursor = conn.execute("""UPDATE character_detections SET character_context_id=?,label_source=?,match_reason=?
         WHERE id=? AND character_context_id IS ? AND label_source IS ?""",
-                          (character_id, source if character_id or source == 'manual' else None, reason, box['id'], box['character_context_id'], box['label_source']))
+                          (character_id, source if character_id or source in SETTLED_UNNAMED else None, reason, box['id'], box['character_context_id'], box['label_source']))
     if not cursor.rowcount:
         return None
     if before['character_context_id'] != character_id:
@@ -430,7 +441,7 @@ def set_label(conn, box, character_id, source, *, kind=KIND_BOXES, tier='rules',
     cut = conn.execute('SELECT cut_id FROM character_detection_runs WHERE id=?', (box['run_id'],)).fetchone()
     return agent_log.record(conn, episode_id=episode_id, run_id=run_id, cut_id=cut['cut_id'] if cut else None, kind=kind, tier=tier,
                             target_table='character_detections', target_id=box['id'], before=before,
-                            after={'character_context_id': character_id, 'label_source': source if character_id or source == 'manual' else None, 'match_reason': reason},
+                            after={'character_context_id': character_id, 'label_source': source if character_id or source in SETTLED_UNNAMED else None, 'match_reason': reason},
                             evidence=evidence or {}, confidence=confidence, summary=f'{verb} a box as {name}: {why}'[:500])
 
 
@@ -439,7 +450,7 @@ def remove_box(conn, box_id, *, tier='rules', run_id=None, episode_id, why='', e
     if conn.execute('SELECT 1 FROM character_image_references WHERE detection_id=?', (box_id,)).fetchone():
         return None
     row = conn.execute('SELECT * FROM character_detections WHERE id=?', (box_id,)).fetchone()
-    if row is None or row['label_source'] == 'manual':
+    if row is None or row['label_source'] in SETTLED_UNNAMED:
         return None
     saved = dict(row)
     conn.execute('DELETE FROM character_detections WHERE id=?', (box_id,))
@@ -675,6 +686,10 @@ def target_settled(conn, evidence):
     run = conn.execute('SELECT * FROM target_detection_runs WHERE id=?', (evidence.get('run_id'),)).fetchone()
     if run is None:
         return True
+    current = conn.execute('''SELECT r.id FROM target_detection_runs r JOIN cuts c ON c.id=r.cut_id WHERE r.cut_id=? AND c.active=1
+        AND r.cut_start=c.start_time AND r.cut_end=c.end_time ORDER BY r.rowid DESC LIMIT 1''', (run['cut_id'],)).fetchone()
+    if not current or current['id'] != run['id']:
+        return True  # the run was replaced (Detect again, new boundaries): its frames are no longer anyone's to review
     frames, slots = visible_target_state(conn, run)
     by_ordinal = {frame.get('ordinal'): frame for frame in frames}
     for frame in evidence.get('frames') or []:
@@ -694,7 +709,7 @@ def close_settled(conn, episode_id):
             purpose = (item['evidence'] or {}).get('purpose')
             # A box is settled once it is gone, the person or the agent labelled it, or (an automatic label under review) it was cleared;
             # an unnamed box counts as settled by any label, recognition's included.
-            settled = all(box_id not in rows or rows[box_id]['label_source'] in ('manual', agent_log.AGENT)
+            settled = all(box_id not in rows or rows[box_id]['label_source'] in ('manual', 'left', agent_log.AGENT)
                           or (purpose == 'auto' and rows[box_id]['label_source'] is None)
                           or (purpose != 'auto' and rows[box_id]['label_source'] == 'auto') for box_id in ids)
         elif item['kind'] == ESC_TARGET:
@@ -705,6 +720,41 @@ def close_settled(conn, episode_id):
         if settled and agent_log.close_escalation(conn, item['id'], 'resolved', {'by': 'settled elsewhere'}):
             closed += 1
     return closed
+
+
+def publish_empty(conn, episode_id, payload, counts):
+    """EP5_FIXES D2: a cut whose finished first-frame detection found no box and whose current Target frames run has no
+    colour on any frame (ignored colours aside) shows nobody: mark it "No characters", one undoable decision. Only once per
+    cut (an undone or overridden decision is the person's last word); nothing is invalidated, because who is on the frames
+    did not change (D38)."""
+    run_id = payload.get('run_id')
+    cuts, boxes = episode_boxes(conn, episode_id, payload.get('first_index') or 0, payload.get('last_index'))
+    boxed = {box['cut_id'] for box in boxes}
+    candidates = [cut for cut in cuts if cut['analysis_enabled'] and not cut['no_characters'] and cut['run_id'] and not cut['pending']
+                  and cut['id'] not in boxed]
+    targets = {item['cut']['id']: item for item in target_runs(conn, candidates)}
+    for cut in candidates:
+        item = targets.get(cut['id'])
+        if not item or not item['frames']:
+            continue  # without the Target frames someone may still walk in later in the cut
+        live = {number for number, slot in item['slots'].items() if not slot['ignored']}
+        if any(found & live for found in item['here'].values()):
+            continue
+        if conn.execute('SELECT 1 FROM agent_decisions WHERE kind=? AND target_id=?', (KIND_EMPTY, cut['id'])).fetchone():
+            continue
+        conn.execute('UPDATE cuts SET no_characters=1 WHERE id=? AND no_characters=0', (cut['id'],))
+        agent_log.record(conn, episode_id=episode_id, run_id=run_id, cut_id=cut['id'], kind=KIND_EMPTY, tier='rules',
+                         target_table='cuts', target_id=cut['id'], before={'no_characters': 0}, after={'no_characters': 1},
+                         evidence={'first_frame_boxes': 0, 'target_frames': len(item['frames'])},
+                         summary=f"Cut {cut['cut_index'] + 1}: nobody on the first frame or the Target frames; marked No characters")
+        counts['marked_no_characters'] += 1
+
+
+def undo_empty(conn, decision):
+    row = conn.execute('SELECT no_characters FROM cuts WHERE id=?', (decision['target_id'],)).fetchone()
+    if not row or not row['no_characters']:
+        raise agent_log.UndoConflict('The cut is no longer marked No characters')
+    conn.execute('UPDATE cuts SET no_characters=0 WHERE id=?', (decision['target_id'],))
 
 
 def publish(conn, job, payload):
@@ -719,6 +769,8 @@ def publish(conn, job, payload):
     # Gates (unnamed boxes, unknown people, flagged frames) took the Claude budget first; automatic labels get what is left.
     if reviews:
         publish_reviews(conn, episode_id, payload, counts, names, reviews)
+    if parts.get('boxes') and parts.get('targets'):
+        publish_empty(conn, episode_id, payload, counts)
     return dict(counts)
 
 
@@ -786,7 +838,7 @@ def answer_labels(conn, escalation_id, *, confirm=(), reject=(), character_id=No
     done = []
     for box_id in confirm:
         box = _box_state(conn, box_id)
-        if box and box['label_source'] not in ('manual',):
+        if box and not _kept(box, tier):
             decision = set_label(conn, box, proposed, source, tier=tier, run_id=run_id, episode_id=episode_id,
                                  why=f"{tier} confirmed it on the sheet" + (f': {note}' if note else ''), evidence={'escalation': escalation_id}, names=names)
             done.append(decision)
@@ -855,7 +907,7 @@ def answer_person(conn, escalation_id, *, choice, character_id=None, title=None,
             raise Refused('Choose a character from this project')
         for box_id in chosen:
             box = _box_state(conn, box_id)
-            if not box or box['label_source'] == 'manual' or (choice == 'new' and box_id == representative):
+            if not box or _kept(box, tier) or (choice == 'new' and box_id == representative):
                 continue
             source = 'manual' if tier == 'human' and box_id == representative else agent_log.AGENT
             done.append(set_label(conn, box, character_id, source, tier=tier, run_id=run_id, episode_id=episode_id,
@@ -868,7 +920,7 @@ def answer_person(conn, escalation_id, *, choice, character_id=None, title=None,
         if tier == 'human':  # the person left them unnamed: their last word, never grouped and asked again (HARNESS.md D32)
             for box_id in chosen:
                 box = _box_state(conn, box_id)
-                if box and box['label_source'] != 'manual' and not box['character_context_id']:
+                if box and not _kept(box, tier) and not box['character_context_id']:
                     done.append(set_label(conn, box, None, 'manual', tier=tier, run_id=run_id, episode_id=episode_id,
                                           why='the person left the box unnamed', evidence={'escalation': escalation_id}, names=names))
     else:
@@ -1153,3 +1205,4 @@ def undo_target(conn, decision):
 
 agent_log.UNDO_KINDS[KIND_BOXES] = undo_boxes
 agent_log.UNDO_KINDS[KIND_TARGETS] = undo_target
+agent_log.UNDO_KINDS[KIND_EMPTY] = undo_empty

@@ -34,6 +34,12 @@ ready for the beats"), work in **batches**, never cut by cut:
    report: what you did per stage (counts), what you left and why, with links for anything left.
 
 Do not stop to ask the person in this mode: decide, and leave only what truly cannot be decided (it stays for them).
+The worklist also holds the open inbox questions (a flagged Target frame, an unsure name, an unknown voice): settling the
+item settles the question. A frame you could not mark right (a suspect or an unboxed person) stays an item: fix it.
+
+**Your cuts.** When the person gives you a range (`framewise_focus(..., cuts="2-60")`, or `FW_CUTS` in chat.sh) you own
+those cuts while you work; another agent's live range is refused to you, and so is a cut another agent changed after you
+read it (read it again). Work only inside your range.
 Never call `framewise_cut`/`framewise_look` per item when the batch already gave the evidence; use them only for an item
 the batch could not settle, and at most a handful of times per cut: in a crowded scene settle the people who matter
 (the named colours) and ignore the background colours, then go on.
@@ -195,7 +201,13 @@ Per cut: `framewise_cut(cut, surface="characters")`, then `framewise_detect_peop
   (holding their hand, carrying them) is usually a cast member too: check the neighbouring cuts' people and the
   descriptions (clothes, hair) before deciding. Only a minor person who is clearly **not** in the cast and who speaks
   or acts gets `unregistered` (the app makes the next `Unregistered N`; reuse the same number for the same person in
-  the block). When you cannot tell who a person who matters is, leave the box unnamed: the person decides.
+  the block). When you cannot tell who a person who matters is, leave the box unnamed: the person decides. To settle an
+  unnamed box for good (nobody nameable, not a background person to remove), names `leave` with a `why` of what the
+  picture shows: the box is marked left and leaves the worklist. A cropped or far classmate to unbox: `remove` with
+  `"background": true`.
+- Continuity: a person with no face to compare (back turned, cropped) who is clearly the same as a character named on a
+  cut at most two away (same outfit, same place) may be named with `"continuity": true` and a `why`; look-alike pairs
+  from the profile still need a YES from `framewise_compare`.
 - A cut with nobody in it, **in any frame**: `{"do": "no_characters", "value": true}`. A black, faded or empty first
   frame is not enough: check `people_on_later_frames` and the targets sheet with `all_frames=true` first (cuts often
   fade in). The app refuses it while later frames show people.
@@ -217,6 +229,9 @@ first frame: fix it there. Each colour is one person across frames.
 addressed — a name the line *addresses* is not the speaker).
 - When the picture decides, `framewise_look(cut, surface="voices", question="Whose mouth moves in L2?")`.
 - `framewise_vocal_activity` tells where a voice is really heard; `framewise_listen` re-hears the words.
+- Scene check: a character who is not boxed or coloured in this cut or the two on each side is not in the scene.
+  Giving them a line needs `"off_screen": true` and a `why` (a phone call, a voice from the next room); otherwise the
+  line belongs to someone in the scene. Narrators set in the Autopilot profile are always allowed.
 - Apply `{"do": "speaker", "lines": ["L1","L3"], "character": "Name"}`; a minor person without a record:
   `"character": "unregistered"`. If nothing can tell: `{"do": "leave", "lines": [...]}` (the person will not be asked again).
 - Lines marked `set_by_person` are final.
@@ -272,6 +287,10 @@ refuses it.
 - For emotion, expression and anything visual, `framewise_look(cut, surface="review", question=...)` first.
 - Answer every open question: `{"question": "q1", "option": "b", "why": "..."}`. Choose the recommended option
   unless the look or the evidence clearly says otherwise.
+- No option fits: `{"do": "answer_text", "question": "q2", "text": "...", "why": "..."}`. An answer an agent wrote that
+  turns out wrong: `{"do": "change", "question": "q1", "option": "a", "why": "..."}`. The person's own answers stay.
+- Emotion questions are usually answered already by the profile (the recommended option); a speaker facing the camera
+  with voice on the track is settled lip-synced by the app.
 
 ## Queue steps (block mode)
 

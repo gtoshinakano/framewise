@@ -93,6 +93,58 @@ class BeatsTest(unittest.TestCase):
         self.assertIn({'kind': 'on_screen_speaker_not_seen', 'line': 'S2', 'speaker': 'S1'}, out['checks'])
         self.assertEqual(out['contract'], 'beats-v1')
 
+    def test_an_answered_delivery_is_given_to_the_model_enforced_and_stales_beats_that_differ(self):
+        self.seed()
+        from app import review_answers
+        with db.connect() as conn:
+            review_answers.save_answers(conn, 'c1', '- Speaking (Hero): a thought, inner voice')
+        data, ctx, _ = self.gather()
+        self.assertEqual(data['speech'][0]['answered'], 'inner_voice')
+        with self.assertRaisesRegex(ValueError, 'answered delivery for Hero is inner_voice'):
+            beats.validate(answer(('S1', 'S2')), ctx)
+        with db.connect() as conn:
+            conn.execute('INSERT INTO analysis_results(id,cut_id,kind,title,content,settings_json) VALUES (?,?,?,?,?,?)',
+                         ('b', 'c1', 'cut_description', 'performance_beats', json.dumps({'speech': [{'line': 'S1', 'speaker': 'Hero', 'delivery': 'on_screen'}]}),
+                          json.dumps({'structured_type': 'performance_beats'})))
+            self.assertTrue(beats.delivery_answered(conn, 'c1'))
+            self.assertEqual(conn.execute("SELECT stale_reason FROM analysis_results WHERE id='b'").fetchone()[0], 'Delivery answered')
+
+    def test_delivery_rule_settles_a_facing_voiced_speaker(self):
+        from pathlib import Path
+        from app import consistency_summary, line_padding
+        with db.connect() as conn:
+            first = {'visible_characters': [{'character': 'Hero', 'pose_detail': {'head_yaw': 30}}]}
+            conn.execute('INSERT INTO analysis_results(id,cut_id,kind,title,content,settings_json) VALUES (?,?,?,?,?,?)',
+                         ('f', 'c1', 'cut_description', 'initial_frame', json.dumps(first), json.dumps({'structured_type': 'initial_frame'})))
+            conn.execute('INSERT INTO analysis_results(id,cut_id,kind,title,content,settings_json) VALUES (?,?,?,?,?,?)',
+                         ('b', 'c1', 'cut_description', 'performance_beats',
+                          json.dumps({'speech': [{'line': 'S1', 'speaker': 'Hero', 'start': 0.2, 'end': 0.9, 'delivery': 'inner_voice'}]}),
+                          json.dumps({'structured_type': 'performance_beats'})))
+            asked = [{'id': 'q1', 'topic': 'speaking', 'character': 'Hero', 'question': 'Lip-synced?', 'options': [], 'recommended': 'a'},
+                     {'id': 'q2', 'topic': 'emotion', 'character': 'Hero', 'question': 'Calm?', 'options': [], 'recommended': 'a'}]
+            with patch.object(line_padding, 'track_for', lambda conn, episode: Path('/x')), \
+                    patch.object(line_padding, 'envelope', lambda track, start, end: [-20.0]):
+                out = consistency_summary.delivery_rule(conn, 'c1', asked)
+            self.assertEqual([(q['topic'], q.get('settled')) for q in out], [('emotion', None), ('speaking', 'rule')])
+            self.assertEqual(out[1]['options'][1]['text'], 'inner voice')
+            with patch.object(line_padding, 'track_for', lambda conn, episode: Path('/x')), \
+                    patch.object(line_padding, 'envelope', lambda track, start, end: [-90.0]):
+                self.assertEqual(consistency_summary.delivery_rule(conn, 'c1', asked), asked)  # no voice on the track: asked
+
+    def test_a_beat_shorter_than_the_minimum_is_folded_into_its_neighbour(self):
+        # Ep 6 cut 16: one 0.10 s beat between two anchors failed the job after three good answers
+        self.seed()
+        _, ctx, _ = self.gather()
+        ctx = {**ctx, 'anchors': sorted(set(ctx['anchors']) | {0.9}), 'max_beats': 5}
+        bad = answer(('S1', 'S2'))
+        short = {**bad['beats'][1], 'start': 0.8, 'end': 0.9, 'intent': 'blinks'}
+        bad['beats'] = [bad['beats'][0], short, {**bad['beats'][1], 'start': 0.9}]
+        out = beats.validate(bad, ctx)
+        self.assertEqual([(beat['start'], beat['end']) for beat in out['beats']], [(0.0, 0.8), (0.8, 2.0)])
+        self.assertEqual(out['beats'][1]['intent'], 'blinks; then greets')
+        self.assertEqual(len(out['app_repairs']), 1)
+        self.assertNotIn('app_repairs', beats.validate(answer(('S1', 'S2')), ctx))
+
     def test_validator_sentences_go_back_to_the_model(self):
         self.seed()
         _, ctx, _ = self.gather()
@@ -214,6 +266,50 @@ class BeatsTest(unittest.TestCase):
         self.assertIsNone(db.one("SELECT id FROM jobs WHERE pipeline='performance_beats'"))
 
 
+class StaleBeatsFirstTest(unittest.TestCase):
+    """EP5_FIXES A3: a review of a cut whose beats are only stale queues the beats first instead of failing."""
+    setUp = analysis_tests.AnalysisTest.setUp
+    tearDown = analysis_tests.AnalysisTest.tearDown
+    seed = BeatsTest.seed
+
+    def beats_result(self, stale=None, based_on='kf'):
+        with db.connect() as conn:
+            conn.execute("""INSERT INTO analysis_results(id,cut_id,kind,title,content,settings_json,stale_reason)
+                VALUES ('beats','c1','cut_description','Performance beats',?,?,?)""",
+                         (json.dumps({'contract': 'beats-v1', 'beats': [], 'speech': [], 'based_on': {'keyframe_analysis': based_on}}),
+                          json.dumps({'structured_type': 'performance_beats'}), stale))
+
+    def test_stale_beats_are_queued_before_the_review(self):
+        from app import summary_queue
+        self.seed()
+        self.beats_result(stale='Speaker changed')
+        body = self.client.post('/api/episodes/e/consistency-summaries?from_cut=1&to_cut=1')
+        self.assertEqual(body.status_code, 200, body.text)
+        review = db.one("SELECT payload_json FROM jobs WHERE pipeline='consistency_summary'")
+        beats_job = db.one("SELECT id FROM jobs WHERE pipeline='performance_beats'")['id']
+        self.assertIn(beats_job, json.loads(review['payload_json'])['depends_on'])
+        # A second request reuses the waiting beats job.
+        with db.connect() as conn:
+            summary_queue.prerequisites(conn, 'e', 'c1', {})
+        self.assertEqual(db.one("SELECT COUNT(*) AS n FROM jobs WHERE pipeline='performance_beats'")['n'], 1)
+
+    def test_current_beats_queue_nothing_more(self):
+        self.seed()
+        self.beats_result()
+        self.client.post('/api/episodes/e/consistency-summaries?from_cut=1&to_cut=1')
+        self.assertIsNone(db.one("SELECT id FROM jobs WHERE pipeline='performance_beats'"))
+
+    def test_the_failure_says_which_case(self):
+        from app import summary_queue
+        self.seed()
+        results = {'initial_frame': {'content': {}}, 'keyframe_analysis': {'id': 'kf', 'content': {}}}
+        self.assertIn('missing', summary_queue.missing_evidence(results))
+        results['performance_beats'] = {'content': {'based_on': {'keyframe_analysis': 'kf'}}, 'stale_reason': 'Speaker changed'}
+        self.assertIn('stale (Speaker changed)', summary_queue.missing_evidence(results))
+        results['performance_beats'] = {'content': {'based_on': {'keyframe_analysis': 'old'}}}
+        self.assertIn('older than its keyframe analysis', summary_queue.missing_evidence(results))
+
+
 class ChainTest(unittest.TestCase):
     setUp = analysis_tests.AnalysisTest.setUp
     tearDown = analysis_tests.AnalysisTest.tearDown
@@ -276,3 +372,15 @@ class ChainTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class AnsweredDeliveryTest(unittest.TestCase):
+    """EP5_FIXES C2: saved "- Speaking (Name): …" answers fix the delivery the beats must give."""
+
+    def test_answers_name_deliveries(self):
+        from app import performance_beats
+        text = '- Emotion (Mai): calm\n- Speaking (Mai): on screen, lip-synced\n- Speaking (Sakuta): a thought (inner voice)\n'
+        self.assertEqual(performance_beats.answered_deliveries(text), {'Mai': 'on_screen', 'Sakuta': 'inner_voice'})
+        self.assertEqual(performance_beats.delivery_of('off screen, from the corridor'), 'off_screen')
+        self.assertIsNone(performance_beats.delivery_of('he sounds angry'))
+

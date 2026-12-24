@@ -754,6 +754,13 @@ KINDS = {kind.pipeline: kind for kind in (
          keys=lambda payload, cut_ids: ['subtitle_locate'], lane='aux', handler='subtitle_locate.process', resources=frozenset({'aux_gpu'}),
          scope=lambda payload: Scope(frozenset({'original', 'proxy', 'transcript'}), frozenset({'subtitle_band'})),
          priority_class=lambda payload: 'batch', inputs=_subtitle_inputs, gather=_subtitle_gather, invalidates=lambda conn, job: None),
+    # A second ear (second_ear.py, EP5_FIXES B3): Whisper re-hears the automatic lines on the voice track; it writes only
+    # line_hearings, which the review agent's lines stage reads. Nothing is marked stale.
+    Kind('second_ear', 'Second ear (Whisper)', True, cancel_running=_always, retry=_always,
+         keys=lambda payload, cut_ids: ['second_ear'], lane='aux', handler='second_ear.process', resources=frozenset({'aux_gpu'}),
+         affects_episode=False, scope=lambda payload: Scope(frozenset({'vocals', 'transcript'}), frozenset({'hearings'})),
+         priority_class=lambda payload: 'batch', inputs=lambda conn, job: _second_ear().inputs(conn, job),
+         gather=lambda conn, job: _second_ear().gather(conn, job), invalidates=lambda conn, job: None),
     Kind('transcribe', 'Transcription', True, audio_range=_transcribe_range, cancel_running=_always,
          keys=lambda payload, cut_ids: [_transcribe_key(payload)], lane='audio', resources=frozenset({'aux_gpu', 'audio'}),
          scope=_transcription_scope, priority_class=lambda payload: 'interactive' if payload.get('range') else 'batch',
@@ -828,6 +835,11 @@ def kind_of(pipeline):
 
 
 GPU_PIPELINES = tuple(name for name, kind in KINDS.items() if kind.gpu)
+
+
+def _second_ear():
+    from . import second_ear
+    return second_ear
 
 
 def pipelines_for(lane):

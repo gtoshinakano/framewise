@@ -177,9 +177,11 @@ def invalidate(conn, job):
 
 def invalidate_saved_brief(conn, cut_id):
     from .structured_results import invalidate_sequence_reviews
+    from . import performance_beats
     conn.execute("""UPDATE analysis_results SET stale_reason='Production decisions changed'
         WHERE cut_id=? AND superseded_by IS NULL AND title='Cut summary'""", (cut_id,))
     invalidate_sequence_reviews(conn, [cut_id], 'Production decisions changed')
+    performance_beats.delivery_answered(conn, cut_id)  # EP5_FIXES C2: an answered delivery the beats do not follow
 
 
 def generate(config, evidence, progress=None, cancel_check=None, usage_out=None):

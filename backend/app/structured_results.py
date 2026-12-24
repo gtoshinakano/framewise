@@ -129,6 +129,29 @@ def invalidate_transcript(conn, episode_id, start=0, end=None, reason='Transcrip
     invalidate_notes(conn, ids, reason)
 
 
+def invalidate_review(conn, cut_ids, reason):
+    """Only the consistency review, its drafts and the Cut summary (and sequence reviews) of these cuts."""
+    if not cut_ids:
+        return
+    targets = json.dumps(list(cut_ids))
+    conn.execute("""UPDATE analysis_results SET stale_reason=? WHERE cut_id IN (SELECT value FROM json_each(?)) AND superseded_by IS NULL
+        AND (title='Cut summary' OR json_extract(settings_json,'$.structured_type')='consistency_summary')""", (reason, targets))
+    conn.execute('UPDATE cut_review_drafts SET stale_reason=? WHERE cut_id IN (SELECT value FROM json_each(?))', (reason, targets))
+    invalidate_sequence_reviews(conn, cut_ids, reason)
+
+
+def speaker_changed(conn, episode_id, start=0, end=None, reason='Speaker changed'):
+    """A line's speaker changed, nothing else (EP5_FIXES A4): the cuts' beats take the new speakers in place
+    (``performance_beats.follow_speakers``) and only the review and Cut summary turn stale; a cut whose beats cannot follow
+    turns stale like after any transcript change. Call it after the new transcript revisions are written."""
+    from . import performance_beats
+    ids = [row['id'] for row in conn.execute('''SELECT id FROM cuts WHERE episode_id=? AND active=1 AND end_time>?
+        AND (? IS NULL OR start_time<?)''', (episode_id, start, end, end))]
+    followed = [cut_id for cut_id in ids if performance_beats.follow_speakers(conn, cut_id)]
+    invalidate_review(conn, followed, reason)
+    invalidate_notes(conn, [cut_id for cut_id in ids if cut_id not in followed], reason)
+
+
 def invalidate_context(conn, project_id, episode_id, reason='Series context changed'):
     ids = [row['id'] for row in conn.execute('''SELECT c.id FROM cuts c JOIN episodes e ON e.id=c.episode_id
         WHERE c.active=1 AND e.project_id=? AND (? IS NULL OR e.id=?)''', (project_id, episode_id, episode_id))]

@@ -76,6 +76,12 @@ def open_items(data, eligible):
             item['cut'] = cuts[i]['cut_index']
             if not cuts[i]['no_characters'] and cuts[i]['id'] in casts:
                 item['on_screen'] = list(casts[cuts[i]['id']])
+            if row['id'] in eligible and row['speaker_source'] not in DECIDED:
+                scene = {}
+                for other in cuts[max(0, i - 2):i + 3]:
+                    scene.update(casts.get(other['id']) or {})
+                if scene:
+                    item['scene'] = [name for name in scene if not name.endswith('(unregistered)')]
         pt = audio_lines.subtitle_overlap(row, data['subtitles'])
         if pt:
             item['pt'] = ' / '.join(cue['text'].replace('\n', ' ') for cue in pt)[:240]
@@ -125,7 +131,8 @@ def process(job_id, owner):
         # The answer's names: registered characters only. An Unregistered person is "other" (voice_resolver gives the line to
         # the card when it is the only one boxed in the cut).
         names = {row['title']: row['id'] for row in reversed(data['characters']) if not row.get('unregistered')}
-        system = speaker_prompt.system_open(any('(unregistered)' in name for item in shown for name in item.get('on_screen') or ()))
+        system = speaker_prompt.system_open(any('(unregistered)' in name for item in shown for name in item.get('on_screen') or ()),
+                                            scene=any(item.get('scene') for item in shown))
         models = {}
         failed_windows = []
 

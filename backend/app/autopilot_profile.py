@@ -10,6 +10,11 @@ The profile is small on purpose and every field is optional; the defaults are th
 - ``characters``: per character, whether it always matters (box it even as a fragment), is background (never box
   it), or is decided by the relevance rule (the default, left out of the stored profile).
 - ``look_alikes``: pairs of characters the agent must never tell apart on its own.
+- ``narrators``: characters who narrate this project (a voice over the picture): a line of theirs is never "absent from
+  the scene" (EP5_FIXES B2).
+- ``topics.<topic>.accept_recommended``: the review's recommended option is saved as the answer in the review's own
+  transaction instead of asking (EP5_FIXES D1; on for ``emotion`` by default since 2026-12-24, which replaces D35's
+  "emotions are always asked"), unless it contradicts the beats or the dialogue.
 - ``notes``: anything else the agent should know when it decides for this project.
 
 Jobs that use it snapshot it in their payload, like ``visual_models.snapshot``; a run stores it in ``agent_runs.policy_json``.
@@ -39,6 +44,7 @@ OFF_BY_DEFAULT = ('review_answers', 'cut_summaries')
 # leaves each line, so these two are Apply or Off; a stored or sent "ask" reads as apply.
 NEVER_ASK = ('missed_cuts', 'line_splits')
 TOPICS = consistency_summary.TOPICS
+ACCEPT_BY_DEFAULT = ('emotion',)  # EP5_FIXES D1: Ep 5 kept the recommended opening emotion 209 times of 266
 WHEN_UNSURE = ('evidence', 'recommended', 'ask')
 RELEVANCE = ('auto', 'always', 'background')
 MAX_RULE = 600
@@ -52,9 +58,10 @@ def defaults():
         'version': VERSION,
         'modes': {key: 'off' if key in OFF_BY_DEFAULT else 'apply' for key in DECISIONS},
         'claude': {'enabled': True, 'max_items_per_run': DEFAULT_CLAUDE_ITEMS},
-        'topics': {topic: {'rule': '', 'when_unsure': 'evidence'} for topic in TOPICS},
+        'topics': {topic: {'rule': '', 'when_unsure': 'evidence', 'accept_recommended': topic in ACCEPT_BY_DEFAULT} for topic in TOPICS},
         'characters': {},
         'look_alikes': [],
+        'narrators': [],
         'notes': '',
     }
 
@@ -96,7 +103,9 @@ def normalize(raw, character_ids):
         when = entry.get('when_unsure', 'evidence')
         if when not in WHEN_UNSURE:
             raise ProfileError(f'{topic}: "when unsure" must be one of {", ".join(WHEN_UNSURE)}')
-        profile['topics'][topic] = {'rule': _text(entry.get('rule'), MAX_RULE, f'The {topic} rule'), 'when_unsure': when}
+        accept = entry.get('accept_recommended', topic in ACCEPT_BY_DEFAULT)
+        profile['topics'][topic] = {'rule': _text(entry.get('rule'), MAX_RULE, f'The {topic} rule'), 'when_unsure': when,
+                                    'accept_recommended': bool(accept)}
     known = set(character_ids)
     for character_id, entry in (raw.get('characters') or {}).items():
         relevance = (entry or {}).get('relevance', 'auto') if isinstance(entry, dict) else entry
@@ -114,6 +123,10 @@ def normalize(raw, character_ids):
         if first in known and second in known:
             pairs.add(tuple(sorted((first, second))))
     profile['look_alikes'] = [list(pair) for pair in sorted(pairs)]
+    narrators = raw.get('narrators') or []
+    if not isinstance(narrators, (list, tuple)):
+        raise ProfileError('Narrators are a list of characters')
+    profile['narrators'] = sorted({str(item) for item in narrators if str(item) in known})
     profile['notes'] = _text(raw.get('notes'), MAX_NOTES, 'Notes')
     return profile
 

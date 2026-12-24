@@ -83,6 +83,7 @@ def _profile_default_model():
 
 
 AGENT_MODEL = os.environ.get('FW_AGENT_MODEL', '').strip() or _profile_default_model()
+AGENT_NAME = os.environ.get('FW_AGENT_NAME', '').strip() or 'omp-reviewer'  # which agent owns a session's cuts (EP5_FIXES B4)
 LOOK_LABEL = LOOK_MODEL or f"the loaded model at {LOOK_URL.rsplit('/v1/', 1)[0]}"
 
 
@@ -101,7 +102,7 @@ PROTOCOL = '2025-06-18'
 # (framewise_start_block: one block in the fixed phase order, run-block.sh).
 STATE = {'mode': None, 'episode': None, 'episode_name': None, 'from_cut': None, 'to_cut': None, 'run_id': None, 'cuts': {},
          'look_cost': 0.0, 'looks': 0, 'looks_at': {}, 'refusals': {}, 'heard': set(), 'words_heard': set(), 'finish_refused': 0, 'compared': {},
-         'protected_seen': set(), 'last_queued': None, 'refs_seen': False}
+         'protected_seen': set(), 'last_queued': None, 'refs_seen': False, 'seen': {}, 'own_cuts': None}
 # Budgets that keep a stuck session from circling (live run 4: 466 looks at five frames, F1 marked reviewed 15 times).
 LOOKS_PER_FRAME = int(os.environ.get('FW_LOOKS_PER_FRAME', '4'))
 LOOKS_PER_BLOCK = int(os.environ.get('FW_LOOKS_PER_BLOCK', '120'))
@@ -116,23 +117,34 @@ class ToolError(Exception):
 
 # --- Framewise API ------------------------------------------------------------------------------------------------------------
 
+RESTART_WAIT = 60  # seconds a refused connection is retried: the app restarts in about 15
+
+
 def api(method, path, body=None, params=None, raw=False, timeout=120):
     query = ('?' + urllib.parse.urlencode({k: v for k, v in (params or {}).items() if v is not None})) if params else ''
     data = None if body is None else json.dumps(body).encode()
     request = urllib.request.Request(FRAMEWISE + path + query, data=data, method=method, headers={'Content-Type': 'application/json'} if data else {})
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            payload = response.read()
-    except urllib.error.HTTPError as exc:
-        text = exc.read().decode('utf-8', 'replace')
+    waited = 0
+    while True:
         try:
-            text = json.loads(text).get('detail', text)
-        except ValueError:
-            pass
-        raise ToolError(f'Framewise {exc.code}: {text if isinstance(text, str) else json.dumps(text)[:600]}') from None
-    except (urllib.error.URLError, OSError) as exc:
-        raise ToolError(f'Framewise at {FRAMEWISE} is not reachable: {exc}') from None
-    return payload if raw else (json.loads(payload) if payload else {})
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                payload = response.read()
+            return payload if raw else (json.loads(payload) if payload else {})
+        except urllib.error.HTTPError as exc:
+            text = exc.read().decode('utf-8', 'replace')
+            try:
+                text = json.loads(text).get('detail', text)
+            except ValueError:
+                pass
+            raise ToolError(f'Framewise {exc.code}: {text if isinstance(text, str) else json.dumps(text)[:600]}') from None
+        except (urllib.error.URLError, OSError) as exc:
+            # the app is being recreated (Ep 6: an API redeploy refused connections for ~15 s and Hermes gave up its
+            # session): a refused connection never reached the app, so it is waited out for a minute and sent again
+            if isinstance(getattr(exc, 'reason', exc), ConnectionRefusedError) and waited < RESTART_WAIT:
+                time.sleep(5)
+                waited += 5
+                continue
+            raise ToolError(f'Framewise at {FRAMEWISE} is not reachable: {exc}') from None
 
 
 def episode_id(args):
@@ -405,6 +417,7 @@ def tool_cut(args):
     cut = cut_id(args)
     surface = args.get('surface') or 'characters'
     params = {'all_frames': 'true'} if args.get('all_frames') else None
+    STATE['seen'][cut] = time.time()  # reading it again is what the refusal asks for (Ep 6 cut 3: setdefault kept the first read)
     packet = api('GET', f'/api/cuts/{cut}/review-agent/{surface}', params=params)
     packet['open_in_app'] = link(STATE['episode'] or episode_id(args), cut, surface)
     return packet
@@ -731,6 +744,7 @@ def tool_compare(args):
         raise ToolError('Name the character to compare with')
     packet = api('GET', f'/api/cuts/{cut}/review-agent/characters')
     frame = 'first'
+    like = None  # the first-frame box compared: its references are chosen by likeness (EP5_FIXES C1)
     colour = args.get('colour')
     if colour is None and str(args.get('box') or '').strip().isdigit():
         colour = int(str(args['box']).strip())  # "2": a Target-frames colour, not a first-frame box
@@ -773,8 +787,9 @@ def tool_compare(args):
         if not box:
             raise ToolError(f'"{wanted}" is not a first-frame box (give box, e.g. "B2"); boxes: {", ".join(item["box"] for item in packet.get("boxes") or []) or "none"}')
         xyxy = box['xyxy']
+        like = box.get('id')
     refs = api('GET', f"/api/episodes/{STATE['episode'] or episode_id(args)}/review-agent/references",
-               params={'character': character, 'exclude_cut': cut, 'near_cut': cut})['references']
+               params={'character': character, 'exclude_cut': cut, 'near_cut': cut, **({'like': like} if like else {})})['references']
     key = (cut, character.lower())
     if not refs:
         STATE['compared'].setdefault(key, []).append((xyxy, 'NO_REFERENCE'))
@@ -848,8 +863,17 @@ def _identity_check(cut, surface, actions):
             continue  # Unregistered cards and unknown names have their own refusals in the app
         if action.get('carried_name'):
             continue  # a split keeps the old box's name on its largest person
+        around = {key.lower(): value for key, value in (packet.get('named_in_cuts_around') or {}).items()}
+        here = packet.get('cut') or 0
+        if (action.get('continuity') and len(str(action.get('why') or '').strip()) >= 12
+                and any(abs(int(number) - int(here)) <= 2 for number in around.get(name.lower()) or [])):
+            # EP5_FIXES C1: the same person confirmed in the cut next to it; the app checks the rest (look-alikes, who confirmed)
+            continue
         box = boxes.get(str(action.get('box') or '').upper()) if action['do'] == 'name' else None
         xyxy = box['xyxy'] if box else action.get('xyxy')
+        # the same request may move the box first (refine, then name): the compared rectangle is the new one (EP5_FIXES E7)
+        moved = [a.get('xyxy') for a in actions if isinstance(a, dict) and a.get('do') in ('resize', 'move_box') and a.get('xyxy')
+                 and str(a.get('box') or '').upper() == str(action.get('box') or '').upper()]
         candidates = (box or {}).get('candidates') or []
         top = max([c.get('score') or 0 for c in candidates] + [0])
         # a gallery candidate counts only when it leads (cut 244: a third-place 0.6 "Grandfather Sasano" named the bookshop keeper)
@@ -857,7 +881,8 @@ def _identity_check(cut, surface, actions):
         if box and ((box.get('character') or '').lower() == name.lower() or strong):
             continue
         tries = STATE['compared'].get((cut, name.lower()), [])
-        matching = [verdict for seen, verdict in tries if xyxy and comfy_tools.iou(seen, [float(v) for v in xyxy]) >= 0.6]
+        matching = [verdict for seen, verdict in tries if (xyxy and comfy_tools.iou(seen, [float(v) for v in xyxy]) >= 0.6)
+                    or any(comfy_tools.iou(seen, [float(v) for v in other]) >= 0.9 for other in moved)]
         if 'YES' in matching:
             continue
         if 'NO_REFERENCE' in [verdict for _seen, verdict in tries]:
@@ -867,7 +892,8 @@ def _identity_check(cut, surface, actions):
             reason = f'framewise_compare answered {matching[-1]} for {name} on this box: do not name it {name}. Leave it unnamed if no one matches.'
         else:
             reason = (f'Compare first: framewise_compare(cut, box or xyxy, character="{name}") shows the box beside pictures that surely '
-                      f'show {name}. Name it only after a YES.')
+                      f'show {name}. Name it only after a YES. If {name} is named on a cut at most two away in the same scene and this '
+                      'is clearly the same person (no face to compare, same outfit and place), send "continuity": true with a why.')
         refused.append({'action': action, 'reason': reason})
     return refused
 
@@ -1011,7 +1037,7 @@ def _split_check(cut, surface, actions):
     three two-person boxes by keeping one person and forgetting the other. Runs the request as a dry run and checks every
     detected person inside a removed box is still covered by some box."""
     removes = [a for a in actions or [] if isinstance(a, dict) and a.get('do') in ('remove', 'delete', 'remove_box', 'delete_box')]
-    if surface != 'characters' or not removes or any(a.get('not_a_person') for a in removes):
+    if surface != 'characters' or not removes or any(a.get('not_a_person') or a.get('background') for a in removes):
         return []
     try:
         before = api('GET', f'/api/cuts/{cut}/review-agent/characters')
@@ -1048,7 +1074,8 @@ def _split_check(cut, surface, actions):
     where = '; '.join(f"[{', '.join(str(round(v)) for v in person['xyxy'])}] (score {person['score']:.2f})" for person in lost)
     return [{'action': action, 'reason': f'The box you remove holds a person your new boxes do not cover: {where}. A split keeps everyone: '
              'add a box for that person too (name them, or leave the name out if unsure), in the same request. If the detection is '
-             'not a person (a poster, a reflection), send the remove again with "not_a_person": true.'} for action in removes]
+             'not a person (a poster, a reflection), send the remove again with "not_a_person": true; a cropped or far background '
+             'person nobody names is "background": true.'} for action in removes]
 
 
 def tool_apply(args):
@@ -1083,7 +1110,21 @@ def tool_apply(args):
     if not blocked:
         blocked = _identity_check(cut, surface, actions)
     if blocked:
-        return {'refused': blocked, **_budget_note()}
+        # EP5_FIXES E3: the other actions still go through; every refusal comes back with the cut as it is after
+        held = [item['action'] for item in blocked]
+        rest = [a for a in actions or [] if not any(a is h for h in held)]
+        if surface == 'characters':
+            # a split (boxes added and one removed in the same request) goes whole or not at all: holding either side holds both
+            # (Ep 6 cut 3: the new boxes were refused by the identity check and the removal alone dropped two people)
+            kinds = {'add': ('add', 'add_box'), 'remove': ('remove', 'delete', 'remove_box', 'delete_box')}
+            has = lambda actions, kind: any(isinstance(a, dict) and a.get('do') in kinds[kind] for a in actions)
+            if has(actions or [], 'add') and has(actions or [], 'remove') and (has(held, 'add') or has(held, 'remove')):
+                rest = [a for a in rest if not (isinstance(a, dict) and a.get('do') in kinds['add'] + kinds['remove'])]
+        if not rest:
+            return {'refused': blocked, **_budget_note()}
+        result = tool_apply({**args, 'actions': rest})
+        result['refused'] = [*blocked, *(result.get('refused') or [])]
+        return {**result, **_budget_note()}
 
     def key(action):
         return (cut, surface, json.dumps({k: v for k, v in (action or {}).items() if k != 'why'}, sort_keys=True, ensure_ascii=False))
@@ -1091,8 +1132,11 @@ def tool_apply(args):
     if repeated:
         return {'refused': [{'action': action, 'reason': 'Refused twice already with the same reason: do not send it again. '
                              'Do what the earlier refusal said, or move on.'} for action in repeated], **_budget_note()}
+    seen = args.get('seen') or STATE['seen'].get(cut) or ((STATE.get('batch') or {}).get('served'))
     result = api('POST', f'/api/cuts/{cut}/review-agent/{surface}', {'actions': actions, 'run_id': STATE['run_id'], 'model': AGENT_MODEL,
-                                                                      'dry_run': bool(args.get('dry_run'))})
+                                                                      'dry_run': bool(args.get('dry_run')), **({'seen': seen} if seen else {})})
+    if not args.get('dry_run'):
+        STATE['seen'][cut] = time.time()  # its own change is what it saw last
     for item in result.get('refused') or []:
         if isinstance(item.get('action'), dict):
             STATE['refusals'][key(item['action'])] = STATE['refusals'].get(key(item['action']), 0) + 1
@@ -1188,10 +1232,12 @@ def tool_hear(args):
         seconds += heard['seconds']
         whisper = heard['whisper']
         for item in heard['lines']:
-            phrases = [{'text': word['text'], 'from': round(a + word['start'], 2), 'to': round(a + word['end'], 2)} for word in item.get('words') or []]
+            phrases = [{'text': _tame(word['text'])[0], 'from': round(a + word['start'], 2), 'to': round(a + word['end'], 2)} for word in item.get('words') or []]
+            item['text'], looped = _tame(item.get('text'))
             if item.get('found_by'):
-                if (item.get('text') or '').strip():
-                    extra.append({'from': round(a + item['start'], 2), 'to': round(a + item['end'], 2), 'text': item['text'], 'near': item.get('speaker')})
+                if item['text'].strip():
+                    extra.append({'from': round(a + item['start'], 2), 'to': round(a + item['end'], 2), 'text': item['text'], 'near': item.get('speaker'),
+                                  **({'whisper_looped': 'a sustained sound (a sigh, a scream, music), not words'} if looped else {})})
                 continue
             entry = by_line.setdefault(item['speaker'], {'text': '', 'phrases': []})
             entry['text'] = (entry['text'] + joiner + (item.get('text') or '')).strip()
@@ -1581,15 +1627,20 @@ def _close_run(reason):
             pass
 
 
-def _open_session(episode, name=None):
-    """One undoable agent run per episode the person works on; every change the agent applies is grouped under it."""
-    if STATE['mode'] == 'session' and STATE['episode'] == episode and STATE['run_id']:
+def _open_session(episode, name=None, cuts=None):
+    """One undoable agent run per episode the person works on; every change the agent applies is grouped under it.
+    With ``cuts`` the session owns only those cuts: another agent's live session cannot write there (EP5_FIXES B4)."""
+    cuts = cuts if cuts is not None else (STATE.get('own_cuts') if STATE['episode'] == episode else None)
+    if STATE['mode'] == 'session' and STATE['episode'] == episode and STATE['run_id'] and STATE.get('own_cuts') == cuts:
+        STATE['alive_at'] = 0
+        _keep_alive()
         return STATE['run_id']
     _close_run('the person switched to another episode' if STATE['run_id'] else '')
-    run = api('POST', f'/api/episodes/{episode}/review-agent/runs', {'agent': 'omp-reviewer', 'model': AGENT_MODEL})
+    run = api('POST', f'/api/episodes/{episode}/review-agent/runs', {'agent': AGENT_NAME, 'model': AGENT_MODEL, **({'cuts': cuts} if cuts else {})})
     STATE['cuts'].pop(episode, None)
     STATE.update(mode='session', episode=episode, episode_name=name, from_cut=None, to_cut=None, run_id=run['id'], looks=0, look_cost=0.0,
-                 looks_at={}, refusals={}, heard=set(), words_heard=set(), finish_refused=0, compared={}, protected_seen=set(), last_queued=None, refs_seen=False)
+                 looks_at={}, refusals={}, heard=set(), words_heard=set(), finish_refused=0, compared={}, protected_seen=set(), last_queued=None, refs_seen=False,
+                 seen={}, own_cuts=cuts)
     subtitle_refs.forget()  # subtitles fetched for another episode are dropped with it
     return run['id']
 
@@ -1613,7 +1664,7 @@ def tool_focus(args):
                 'note': ('No episode matches: ' if not matches else 'More than one episode matches: ') +
                         'ask the person which one they mean (list the names), then call framewise_focus again with it.'}
     chosen = matches[0]
-    _open_session(chosen['id'], chosen['name'])
+    _open_session(chosen['id'], chosen['name'], str(args['cuts']) if args.get('cuts') else None)
     overview = api('GET', f"/api/episodes/{chosen['id']}/review-agent/cuts", params={'rows': 'false'})
     sequences = [{'cuts': f"{block['from_cut']}-{block['to_cut']}", 'title': block.get('sequence')}
                  for block in api('GET', f"/api/episodes/{chosen['id']}/review-agent/blocks").get('blocks') or [] if block.get('sequence')]
@@ -1623,6 +1674,7 @@ def tool_focus(args):
             'cuts': overview['cuts_checked'], 'cuts_with': overview['counts'], 'sequences': sequences,
             'running': activity['jobs'], 'episode_jobs': activity['episode_jobs'], 'failed': activity['failed'],
             'cast': [f"{item['name']} ({item['boxed_in_episode']} boxes, {item['lines_in_episode']} lines)" for item in cast[:12] if not item['unregistered']],
+            **({'own_cuts': STATE['own_cuts']} if STATE.get('own_cuts') else {}),
             'note': ('Every later call works on this episode until the person names another (framewise_focus again). Cut numbers are the '
                      "editor's. cuts_with counts cuts per filter (framewise_cuts(where=...) lists them). Cuts in sequences are left alone.")}
 
@@ -1730,8 +1782,8 @@ DECIDE_HELP = {
               'ruled out], "why": "..."} (a minor person who matters but has no record; same person in the episode = same card: '
               'give "character": "Unregistered N" to reuse one), {"item": 8, "do": "add"} or {"do": "ignore"} for a kind "not_boxed" item (a person the detectors see that has no box: add it when they matter, ignore background, posters, reflections), {"item": 7, "do": "split", "names": ["Left person", "Right person"]} (one box over two or more people: the detectors box each; names left to right, or none: the old name stays with the largest person and the others come back unnamed), {"item": 6, "do": "new_character", "name": "Kippei\'s classmate", '
               '"why": "..."} (a recurring person who speaks or acts in several cuts and has no record: the name the lines say, or '
-              'a role), {"item": 5, "do": "leave", "why": "..."} (only when you truly '
-              'cannot tell). Every item needs an answer.'),
+              'a role), {"item": 5, "do": "leave", "why": "what the picture shows"} (an unnamed box nobody can name and that is not a '
+              'background person: written to the app as left unnamed, so the cut is no longer held; undoable). Every item needs an answer.'),
     'empty': ('Per item: {"item": 1, "do": "none"} (nobody identifiable on any of its frames: marks No characters), '
               '{"item": 2, "do": "people", "why": "..."} (someone you could name is on the FIRST frame: boxes are added for the name '
               'stage) or {"item": 3, "do": "later", "why": "Kippei rises into the shot from F2"} (the first frame is really empty and '
@@ -1808,6 +1860,27 @@ def tool_worklist(args):
     return report
 
 
+STOCK = re.compile(r'ご視聴ありがとうございました|ご覧いただきありがとうございま|チャンネル登録|高評価|字幕|'
+                   r'(?i:thank(?:s| you) for watching|subscribe|subtitles? by|amara\.org)')
+
+
+def _stock(text):
+    """Whisper's stock phrases (backend second_ear.STOCK: keep both in step)."""
+    return bool(STOCK.search(text or ''))
+
+
+LOOP = re.compile(r'(.{1,6}?)\1{4,}', re.S)
+
+
+def _tame(text):
+    """Whisper's loops shortened: ``(text, looped)``. A run of one sound or a short phrase repeated more than four times
+    keeps three copies and an ellipsis (Ep 6 cut 65: about 1,000 「ぁ」 in a reply threw Hermes's model into a repetition
+    loop that ended the run)."""
+    text = text or ''
+    shorter = LOOP.sub(lambda match: match.group(1) * 3 + '…', text)
+    return shorter, shorter != text
+
+
 def _hear_for_batch(cut_number, cut):
     """framewise_hear on one cut, reduced to what a decision needs."""
     try:
@@ -1817,6 +1890,11 @@ def _hear_for_batch(cut_number, cut):
     lines = []
     for row in heard.get('lines') or []:
         item = {'line': row['line'], 'heard': _collapse(row.get('heard'))}
+        if _stock(row.get('heard')):
+            # Whisper's closing-credits phrase over a cheer, music or silence (Ep 6 cuts 2-5): never what was said
+            item = {'line': row['line'], 'heard': '', 'heard_note': "Whisper's stock phrase over a sound it could not read: not what was said"}
+            lines.append(item)
+            continue
         if _repetitive(row.get('heard')):
             item['heard_note'] = 'one sound held or repeated: a yell, a cry, a laugh, or Whisper looping over music'
         if row.get('same_words') is not None:
@@ -1828,6 +1906,8 @@ def _hear_for_batch(cut_number, cut):
         lines.append(item)
     gaps = []
     for gap in heard.get('speech_without_line') or []:
+        if _stock(gap.get('text')):
+            continue  # Whisper's stock phrase over a sound it could not read (Ep 6 cut 43): nothing was said there
         if _repetitive(gap.get('text')):
             # Whisper loops one sound (「うおおお…」 hundreds of times) over a yell, a cry, a laugh, or music: never words
             gaps.append({**{k: v for k, v in gap.items() if k != 'text'}, 'text': _collapse(gap.get('text')), 'sound_only': True,
@@ -1870,6 +1950,7 @@ def tool_batch(args):
     if not STATE['run_id']:
         _open_session(episode)
     stage = args.get('stage')
+    served = time.time()  # EP5_FIXES B4: what another agent changes after this is refused until the cut is read again
     found = api('GET', f'/api/episodes/{episode}/review-agent/batch',
                 params={'stage': stage, 'cuts': _cuts_arg(args), 'size': args.get('size'), 'skipped': ','.join(sorted(_skipped(episode)))})
     items = found.get('items') or []
@@ -1901,7 +1982,7 @@ def tool_batch(args):
         if hint:
             row['suggested'] = hint
             suggested[row['item']] = hint
-    STATE['batch'] = {'stage': stage, 'items': numbered, 'episode': episode, 'suggested': suggested}
+    STATE['batch'] = {'stage': stage, 'items': numbered, 'episode': episode, 'suggested': suggested, 'served': served}
     images = []
     if SEE_IMAGES:
         keys = [item['key'] for item in items if item.get('kind') != 'not_boxed']
@@ -2201,7 +2282,7 @@ def _suggest_lines(row):
             return None
         if 'fragment' in flags and not (entry.get('heard') or '').strip(' 、。のあ'):
             actions.append({'do': 'remove', 'lines': [line], 'why': 'a fragment Whisper heard nothing (or a stray sound) in'})
-        elif 'not_in_spoken_language' in flags and _japanese(entry.get('heard')):
+        elif 'not_in_spoken_language' in flags and _japanese(entry.get('heard')) and not entry.get('heard_note'):
             actions.append({'do': 'rewrite', 'line': line, 'text': entry['heard'], 'heard_by': 'whisper',
                             'why': f"not written in the spoken language; Whisper heard 「{entry['heard']}」"})
         else:
@@ -2312,15 +2393,18 @@ def tool_decide(args):
                     add(number, cut_number, 'characters', {'do': 'name', 'box': box, 'character': character, 'not_these': decision.get('not_these') or [], 'why': why})
                 else:
                     add(number, cut_number, 'characters', {'do': 'name', 'box': box, 'character': character, 'why': why,
-                                                          **({'one_person': True} if decision.get('one_person') else {})})
+                                                          **({'one_person': True} if decision.get('one_person') else {}),
+                                                          **({'continuity': True} if decision.get('continuity') else {})})
             elif do in ('remove', 'delete', 'background'):
                 add(number, cut_number, 'characters', {'do': 'remove', 'box': box, 'why': why or 'background person',
-                                                      **({'not_a_person': True} if decision.get('not_a_person') else {})})
+                                                      **({'not_a_person': True} if decision.get('not_a_person') else {}),
+                                                      **({'background': True} if do == 'background' or decision.get('background') else {})})
             elif do == 'split':
                 # One box over two or more people: the detectors give each person's box; they are added unnamed (the
                 # next names batch names them) and the big box is removed.
                 try:
-                    report = tool_detect_people({'cut': cut_number, 'frame': 'first', 'threshold': GUARD_THRESHOLD})['comparison']
+                    seen_people = tool_detect_people({'cut': cut_number, 'frame': 'first', 'threshold': GUARD_THRESHOLD})
+                    report = seen_people['comparison']
                 except Exception as exc:
                     left.append({'item': number, 'note': f'split: the detectors are not available ({exc}); leave it'})
                     continue
@@ -2332,6 +2416,12 @@ def tool_decide(args):
                 # boxed as B2) gets no second one
                 others = [entry['detection'] for entry in report.get('matched') or [] if str(entry.get('box')).upper() != box.upper()]
                 inside = [xyxy for xyxy in inside if not any(comfy_tools.iou(xyxy, other) >= 0.6 for other in others)]
+                # a person who lies inside another loose box (one no detection matches) is that box's person, not a new one
+                # (Ep 6 cut 34: Yuzuyu's loose box held her detection, the split boxed her again and the names given left to
+                # right landed one person off)
+                loose = [b['xyxy'] for b in seen_people.get('app_boxes') or []
+                         if str(b.get('name')).upper() != box.upper() and b.get('name') in (report.get('no_detection') or [])]
+                inside = [xyxy for xyxy in inside if not any(comfy_tools.inside(xyxy, other) >= 0.8 for other in loose)]
                 ordered = sorted(inside, key=lambda b: b[0])
                 names = decision.get('names') if isinstance(decision.get('names'), list) else []
                 if not ordered:
@@ -2345,7 +2435,10 @@ def tool_decide(args):
                     name = names[index] if index < len(names) else None
                     carried = False
                     add(number, cut_number, 'characters', {'do': 'add', 'xyxy': [round(v, 1) for v in xyxy], 'why': why or f'split {box}: one box per person',
-                                                          **({'character': name} if name else {}), **({'carried_name': True} if carried else {})})
+                                                          **({'character': name} if name else {}), **({'carried_name': True} if carried else {}),
+                                                          # the names a split gives pass the same identity check as any name: a
+                                                          # continuity answer is carried to the new boxes (Ep 6 cut 21 lost it)
+                                                          **({'continuity': True} if name and decision.get('continuity') else {})})
                 # the old name leaves with the big box for now: the new boxes come back in the names batch (cut 198: the
                 # continuity guard refused a right split because "Misako" left the cut)
                 add(number, cut_number, 'characters', {'do': 'remove', 'box': box, 'why': why or 'replaced by one box per person',
@@ -2356,9 +2449,14 @@ def tool_decide(args):
             elif do == 'unregistered':
                 add(number, cut_number, 'characters', {'do': 'name', 'box': box, 'character': decision.get('character') or 'unregistered',
                                                       'not_these': decision.get('not_these') or [], 'why': why})
+            elif do == 'leave' and len(str(why).strip()) >= 12 and not item.get('now'):
+                # EP5_FIXES B1: an unnamed box left on purpose is written to the app ('left'), so the gate settles too
+                add(number, cut_number, 'characters', {'do': 'leave', 'box': box, 'why': why})
             elif do in ('leave', 'skip', 'unsure'):
                 _skipped(episode).add(item['key'])
-                left.append({'item': number, 'left': why})
+                left.append({'item': number, 'left': why, **({'note': 'only skipped this session: the cut stays held; give "why" '
+                                                                       '(what the picture shows) to leave it unnamed for good'}
+                                                                    if do == 'leave' and not item.get('now') else {})})
             elif decision.get('actions'):
                 for action in decision['actions']:
                     add(number, cut_number, 'characters', action)
@@ -2397,6 +2495,20 @@ def tool_decide(args):
                 left.append({'item': number, 'note': 'use "none" or "people"'})
         elif stage == 'targets':
             actions = list(decision.get('actions') or [])
+            # ignores and merges before names: naming colour 3 Satsuki is refused while colour 2, ignored in the same
+            # answer, still carries the name (Ep6 cuts 56, 59)
+            for colour in decision.get('ignore_colours') or []:
+                actions.append({'do': 'ignore_colour', 'colour': int(colour), 'why': why or 'background person'})
+            for pair in decision.get('merge') or []:
+                if isinstance(pair, dict):
+                    pair = [pair.get('colour') or pair.get('from'), pair.get('into') or pair.get('to')]
+                try:
+                    colour, into = int(pair[0]), int(pair[1])
+                except (TypeError, ValueError, IndexError, KeyError):
+                    left.append({'item': number, 'note': f'merge {json.dumps(pair)[:60]} not understood: give "merge": [[colour, into], ...], '
+                                                         'e.g. [[3, 1]] puts colour 3 into colour 1'})
+                    continue
+                actions.append({'do': 'merge', 'colour': colour, 'into': into, 'why': why or 'same person'})
             for colour, name in (decision.get('name_colour') or {}).items():
                 extra = {}
                 if isinstance(name, dict):  # {"2": {"character": "...", "not_these": [...], "why": "..."}}
@@ -2405,15 +2517,17 @@ def tool_decide(args):
                 not_these = extra.get('not_these') or decision.get('not_these')
                 actions.append({'do': 'name_colour', 'colour': int(colour), 'character': name, 'why': extra.get('why') or why,
                                 **({'not_these': not_these} if not_these else {})})
-            for colour in decision.get('ignore_colours') or []:
-                actions.append({'do': 'ignore_colour', 'colour': int(colour), 'why': why or 'background person'})
-            for pair in decision.get('merge') or []:
-                actions.append({'do': 'merge', 'colour': int(pair[0]), 'into': int(pair[1]), 'why': why or 'same person'})
             ok = decision.get('frames_ok')
-            if ok == 'all' or ok is True or do in ('ok', 'all_ok') or (isinstance(ok, list) and 'all' in [str(x).lower() for x in ok]):
+            said_all = ok == 'all' or ok is True or do in ('ok', 'all_ok') or (isinstance(ok, list) and 'all' in [str(x).lower() for x in ok])
+            if said_all:
                 ok = [frame for frame in item.get('flagged') or []]
+                if any(isinstance(a, dict) and a.get('do') not in (None, 'reviewed') for a in actions):
+                    # the fixes can flag frames again (Ep6 cut 47: a merge cleared the reviews Detect again had kept, so the
+                    # item had no flagged frame and "all" marked none): the frames flagged after the fixes are marked too
+                    actions.append({'do': 'reviewed', 'frame': '*', 'why': why or 'boxes and names checked'})
             touched = {(str(a.get('frame') or '*').upper(), int(a.get('colour') or 0)) for a in actions if isinstance(a, dict)}
             touched |= {('*', int(a.get('colour') or 0)) for a in actions if isinstance(a, dict) and a.get('do') in ('merge', 'ignore_colour')}
+            held_open = False
             for frame in ok or []:
                 if frame == 'F1':
                     continue
@@ -2423,14 +2537,18 @@ def tool_decide(args):
                 if open_suspects:
                     # the tracker likely swapped or doubled someone there (cut 54); "right" would hide it
                     left.append({'item': number, 'note': f'{frame} not marked right: ' + '; '.join(sus['note'] for sus in open_suspects)})
+                    held_open = True
                     continue
                 missing = None if checked else _unboxed_people(cut_number, frame, touched)
                 if missing:
                     left.append({'item': number, 'note': f'{frame} not marked right: {missing}'})
+                    held_open = True
                     continue
                 actions.append({'do': 'reviewed', 'frame': frame, 'why': why or 'boxes and names checked'})
-            # answered once this session: what is still flagged afterwards is the person's (cut 47 came back three batches in a row)
-            _skipped(episode).add(item['key'])
+            # answered once this session: what is still flagged afterwards is the person's (cut 47 came back three batches in a row).
+            # A frame held open by a suspect stays an item (EP5_FIXES B1): the gate still holds the cut, so the worklist must too.
+            if not held_open:
+                _skipped(episode).add(item['key'])
             if not actions:
                 left.append({'item': number, 'left': why or 'left for the person'})
             for action in actions:
@@ -2481,7 +2599,8 @@ def tool_decide(args):
             elif decision.get('character'):
                 add(number, cut_number, 'voices', {'do': 'speaker', 'lines': [item['key']], 'character': decision['character'],
                                                    **({'not_these': decision['not_these']} if decision.get('not_these') else {}),
-                                                   **({'says_own_name': True} if decision.get('says_own_name') else {}), 'why': why})
+                                                   **({'says_own_name': True} if decision.get('says_own_name') else {}),
+                                                   **({'off_screen': True} if decision.get('off_screen') else {}), 'why': why})
             else:
                 left.append({'item': number, 'note': 'give "character" or do "leave"'})
     if not batch.get('answered'):
@@ -2506,7 +2625,33 @@ def tool_decide(args):
         actions = [action for _item, action in entries]
         if surface == 'voices' and stage == 'lines':
             STATE['words_heard'].add(cut_id({'cut': cut_number}))
-        result = _apply_on(cut_number, surface, actions)
+        held_reviewed = []
+        if surface == 'targets' and any(a.get('do') == 'reviewed' for a in actions) and any(a.get('do') != 'reviewed' for a in actions):
+            # the fixes go first; a refused fix keeps its frames open (Ep6 cut 40: Marika's promotes were refused,
+            # yet the frames were marked right and the item left the worklist without her)
+            fixes = [a for a in actions if a.get('do') != 'reviewed']
+            result = _apply_on(cut_number, surface, fixes)
+            reviewed = [a for a in actions if a.get('do') == 'reviewed' and a.get('frame') != '*']
+            later = next((a for a in actions if a.get('do') == 'reviewed' and a.get('frame') == '*'), None)
+            if later and not result.get('refused'):
+                try:
+                    now = api('GET', f"/api/cuts/{cut_id({'cut': cut_number})}/review-agent/targets").get('flagged') or []
+                except ToolError:
+                    now = []
+                marked = {a.get('frame') for a in reviewed}
+                reviewed += [{**later, 'frame': frame} for frame in now if frame not in marked and frame != 'F1']
+            if result.get('refused'):
+                held_reviewed = reviewed
+                for number_of in dict.fromkeys(n for n, _a in entries):
+                    _skipped(batch['episode']).discard((numbered.get(number_of) or {}).get('key'))
+                    left.append({'item': number_of, 'note': 'frames not marked right: a fix of this cut was refused; '
+                                                            'fix it (the reason says how), then mark the frames'})
+            else:
+                more = _apply_on(cut_number, surface, reviewed) if reviewed else {}
+                result = {'applied': (result.get('applied') or []) + (more.get('applied') or []),
+                          'refused': more.get('refused') or []}
+        else:
+            result = _apply_on(cut_number, surface, actions)
         if stage == 'lines' and surface == 'voices' and not result.get('refused') and not any(a.get('do') == 'checked' for a in actions):
             # remembered by the app: the cut leaves the worklist until its lines or its voice track change
             reason = '; '.join(dict.fromkeys(str(a.get('why') or '') for a in actions if a.get('why')))[:300] or 'lines fixed as heard'
@@ -2584,7 +2729,9 @@ TOOLS = [
      'have each open item, sequences, running and failed jobs, the cast. Call it first whenever the person names an episode. Without '
      'arguments it says which episode is in focus.',
      {'episode': {'type': 'string', 'description': 'e.g. "Episode 3", "3", or "Episode 3 of Seishun Buta Yarou"'},
-      'project': {'type': 'string', 'description': 'the project (story) name, part of it, or its initials'}}),
+      'project': {'type': 'string', 'description': 'the project (story) name, part of it, or its initials'},
+      'cuts': {'type': 'string', 'description': 'only when the person gives you a cut range ("2-60"): your session owns those cuts and '
+               'another agent cannot write there; you cannot write outside them while another agent owns them'}}),
     ('framewise_cuts', tool_cuts, 'Check cuts across the episode: which cuts match a filter (where="unnamed_boxes", "keyframes_missing|target_frames_stale", '
      '"summary_missing,!questions_open"; framewise_filters lists them all) and, for up to 15 cuts (or show="rows"), each cut\'s state: '
      'boxes, keyframes, Target frames, results (missing/current/stale), open questions and speakers, running and failed jobs, what the '
@@ -2745,10 +2892,26 @@ def log_call(name, args, started, ok, value):
         pass
 
 
+ALIVE_EVERY = 60  # seconds between "still working" marks of the session's run
+
+
+def _keep_alive():
+    """A session's run stays live (owning its cuts, EP5_FIXES B4) while the agent works, not only when it writes: a slow
+    agent reading for ten minutes lost its cuts, and a repeated focus reused a run that had already gone quiet (Ep 6)."""
+    if STATE.get('mode') != 'session' or not STATE.get('run_id') or time.time() - STATE.get('alive_at', 0) < ALIVE_EVERY:
+        return
+    STATE['alive_at'] = time.time()
+    try:
+        api('POST', f"/api/agent-runs/{STATE['run_id']}/active")
+    except Exception:  # noqa: BLE001 - a missed mark must never fail the tool the agent called
+        pass
+
+
 def call(name, args):
     entry = next((item for item in TOOLS if item[0] == name), None)
     if entry is None:
         raise ToolError(f'Unknown tool {name}')
+    _keep_alive()
     started = time.time()
     try:
         value = entry[1](args or {})

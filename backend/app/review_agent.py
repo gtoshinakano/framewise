@@ -79,7 +79,7 @@ def cut_row(conn, cut_id):
 NEAR_CUTS = 6  # how far a scene's own agent-named boxes are taken as references
 
 
-def references(conn, project_id, character_id, *, exclude_cut=None, limit=4, near_cut=None):
+def references(conn, project_id, character_id, *, exclude_cut=None, limit=4, near_cut=None, like=None):
     """Pictures that show ``character_id`` for sure, to compare a box with: saved character references, then first-frame
     boxes the **person** labelled (never the gallery's own label), largest first, one per cut.
 
@@ -104,6 +104,35 @@ def references(conn, project_id, character_id, *, exclude_cut=None, limit=4, nea
             JOIN character_detection_runs r ON r.id=d.run_id JOIN cuts c ON c.id=r.cut_id JOIN episodes e ON e.id=c.episode_id
             WHERE d.character_context_id=? AND d.label_source='manual' AND d.position='first' AND c.active=1 AND e.project_id=?""",
                         (character_id, character_id, project_id)).fetchall()
+    if like:
+        # EP5_FIXES C1: the pictures most like the box asked about, by CCIP, with the agent's confirmed boxes of this episode
+        # too (a front-facing reference says little about a boy in profile; his own confirmed profile two cuts away does)
+        here = conn.execute('SELECT c.episode_id FROM character_detections d JOIN character_detection_runs r ON r.id=d.run_id '
+                            'JOIN cuts c ON c.id=r.cut_id WHERE d.id=?', (like,)).fetchone()
+        if here:
+            rows += conn.execute("""SELECT d.id, d.box_json, r.cut_id, r.frames_json, 'confirmed by an agent in this episode' AS source, 2 AS rank
+                FROM character_detections d JOIN character_detection_runs r ON r.id=d.run_id JOIN cuts c ON c.id=r.cut_id
+                WHERE d.character_context_id=? AND d.label_source='agent' AND d.position='first' AND c.active=1 AND c.episode_id=?
+                AND r.rowid=(SELECT MAX(r2.rowid) FROM character_detection_runs r2 WHERE r2.cut_id=r.cut_id)""",
+                                 (character_id, here['episode_id'])).fetchall()
+            vectors = character_decisions.stored_vectors(conn, [like] + [row['id'] for row in rows])
+            target = vectors.get(like)
+            if target is not None:
+                score = {row['id']: character_decisions._dot(target, vectors[row['id']]) for row in rows if row['id'] in vectors}
+                rows = sorted(rows, key=lambda row: -score.get(row['id'], -1.0))
+                found, cuts = [], set()
+                for row in list(nearby) + [row for row in rows if row['id'] in score]:
+                    if row['cut_id'] in cuts or row['cut_id'] == exclude_cut:
+                        continue
+                    frame = next((item for item in json.loads(row['frames_json'] or '[]') if item.get('position') == 'first'), {})
+                    cuts.add(row['cut_id'])
+                    found.append({'cut_id': row['cut_id'], 'xyxy': json.loads(row['box_json']), 'image_size': frame.get('image_size') or [1280, 720],
+                                  'source': row['source'], **({'likeness': round(score[row['id']], 2)} if row['id'] in score else {})})
+                    if len(found) >= limit:
+                        break
+                if found:
+                    return found
+            rows = [row for row in rows if row['rank'] < 2]
     found, cuts = [], set()
     def area(row):
         box = json.loads(row['box_json'])
@@ -190,6 +219,36 @@ def people_around(conn, cut, span=3):
     return found
 
 
+CONTINUITY_CUTS = 2
+
+
+def look_alikes(conn, episode_id, character_id):
+    """Characters the project's Autopilot profile says this one must never be told apart from on looks alone."""
+    from . import autopilot_profile
+    try:
+        pairs = autopilot_profile.profile_for(conn, episode_id).get('look_alikes') or []
+    except Exception:
+        return set()
+    return {b if a == character_id else a for a, b in pairs if character_id in (a, b)}
+
+
+def continuity_basis(conn, cut, character_id, action):
+    """EP5_FIXES C1: a name carried from the same scene. The character must be confirmed (by the person or an agent) on a
+    first frame within ``CONTINUITY_CUTS`` cuts, have no look-alike in the profile, and ``why`` must say what matches.
+    Returns the evidence to log, else raises Refused."""
+    if len(str(action.get('why') or '').strip()) < 12:
+        raise Refused('"continuity" needs why: what matches the confirmed box in the cut next to it (outfit, hair, place in the scene)')
+    if look_alikes(conn, cut['episode_id'], character_id):
+        raise Refused('This character has a look-alike in the Autopilot profile: continuity is not enough, framewise_compare must say YES')
+    row = conn.execute("""SELECT c.cut_index FROM character_detections d JOIN character_detection_runs r ON r.id=d.run_id JOIN cuts c ON c.id=r.cut_id
+        WHERE d.character_context_id=? AND d.label_source IN ('agent','manual') AND d.position='first' AND c.active=1 AND c.episode_id=?
+        AND c.id<>? AND ABS(c.cut_index-?)<=? AND r.rowid=(SELECT MAX(r2.rowid) FROM character_detection_runs r2 WHERE r2.cut_id=r.cut_id)
+        ORDER BY ABS(c.cut_index-?) LIMIT 1""", (character_id, cut['episode_id'], cut['id'], cut['cut_index'], CONTINUITY_CUTS, cut['cut_index'])).fetchone()
+    if not row:
+        raise Refused(f'Nobody confirmed this character on the first frames within {CONTINUITY_CUTS} cuts: continuity does not apply; compare instead')
+    return {'confirmed_on_cut': row['cut_index'] + 1}
+
+
 def first_frame_people(conn, cut_id):
     """Titles of the characters on the cut's current first-frame boxes."""
     run = conn.execute('SELECT id FROM character_detection_runs WHERE cut_id=? ORDER BY rowid DESC LIMIT 1', (cut_id,)).fetchone()
@@ -206,6 +265,44 @@ def neighbour_people(conn, cut, span=2):
                             (cut['episode_id'], cut['cut_index'] - span, cut['cut_index'] + span, cut['id'])).fetchall():
         found |= first_frame_people(conn, row['id'])
     return {title for title in found if not unregistered.TITLE.match(title)}
+
+
+def scene_cast(conn, cut, span=2):
+    """EP5_FIXES B2: character ids anyone can see in this scene: named first-frame boxes and named Target colours of the cut
+    and the ``span`` cuts on each side (current runs of the cuts' boundaries)."""
+    found = set()
+    for row in conn.execute("""SELECT id,start_time,end_time FROM cuts WHERE episode_id=? AND active=1 AND cut_index BETWEEN ? AND ?""",
+                            (cut['episode_id'], cut['cut_index'] - span, cut['cut_index'] + span)).fetchall():
+        found |= {item[0] for item in conn.execute("""SELECT DISTINCT d.character_context_id FROM character_detections d
+            WHERE d.position='first' AND d.character_context_id IS NOT NULL
+              AND d.run_id=(SELECT r.id FROM character_detection_runs r WHERE r.cut_id=? ORDER BY r.rowid DESC LIMIT 1)""", (row['id'],))}
+        found |= {item[0] for item in conn.execute("""SELECT DISTINCT s.character_context_id FROM target_slots s
+            WHERE s.ignored=0 AND s.character_context_id IS NOT NULL
+              AND s.run_id=(SELECT r.id FROM target_detection_runs r WHERE r.cut_id=? AND r.cut_start=? AND r.cut_end=? ORDER BY r.rowid DESC LIMIT 1)""",
+                                                   (row['id'], row['start_time'], row['end_time']))}
+    return found
+
+
+def narrators(conn, episode_id):
+    from . import autopilot_profile
+    try:
+        return set(autopilot_profile.profile_for(conn, episode_id).get('narrators') or [])
+    except Exception:
+        return set()
+
+
+def absent_speaker(conn, line, cut, cast=None, narrating=None):
+    """True when an automatic line's character is nowhere in the scene (not boxed or coloured in this cut or the two on each
+    side) and does not narrate: Ep 5 gave Kyouko's confession to Reiko, who was not there. Never for a line a person or an
+    agent decided, an Unregistered card or a line without a character."""
+    character_id = line['character_context_id']
+    if not character_id or (line['speaker_source'] or '') in ('manual', 'agent', 'left_unknown'):
+        return False
+    if unregistered.is_card(_name(conn, {}, character_id) or ''):
+        return False
+    cast = scene_cast(conn, cut) if cast is None else cast
+    narrating = narrators(conn, cut['episode_id']) if narrating is None else narrating
+    return character_id not in cast and character_id not in narrating
 
 
 def _new_card_allowed(conn, cut, action):
@@ -798,8 +895,7 @@ def review_packet(conn, cut_id):
                       'options': [{'id': option.get('id'), 'text': option.get('text')} for option in question.get('options') or []],
                       'recommended': question.get('recommended'), 'why': question.get('why'),
                       **({'answered': chosen} if chosen is not None else {})})
-    contradictions = [{key: item.get(key) for key in ('character', 'picture', 'claim', 'seen')} for item in content.get('visual_check') or []
-                      if isinstance(item, dict) and item.get('verdict') == 'contradicts']
+    contradictions = review_decisions.contradictions(content, ('character', 'picture', 'claim', 'seen'))
     packet.update(result_id=review['id'], summary=content.get('summary'), questions=asked, open=[item['id'] for item in asked if 'answered' not in item],
                   contradictions=contradictions, answers_saved=answers or '', **({'stale': review['stale_reason']} if review.get('stale_reason') else {}))
     summary = conn.execute("""SELECT id,stale_reason,created_at FROM analysis_results WHERE cut_id=? AND superseded_by IS NULL AND title='Cut summary'
@@ -970,8 +1066,8 @@ def undo_lines(conn, decision):
             'evidence_json': source['evidence_json'] if source else row['evidence_json'], 'origin': source['origin'] if source else row['origin']})
         conn.execute('UPDATE transcript_segments SET superseded_by=? WHERE id=?', (restored, row['id']))
     if rows:
-        structured_results.invalidate_transcript(conn, decision['episode_id'], min(current[i['id']]['start_time'] for i in rows),
-                                                 max(current[i['id']]['end_time'] for i in rows), reason='Speaker changed')
+        structured_results.speaker_changed(conn, decision['episode_id'], min(current[i['id']]['start_time'] for i in rows),
+                                                 max(current[i['id']]['end_time'] for i in rows))
 
 
 agent_log.UNDO_KINDS[KIND_EDITS] = undo_edits
@@ -1091,8 +1187,10 @@ def _character_action(conn, ctx, action):
                     summary=f"Added a first-frame box{' for ' + _name(conn, names, character_id) if character_id else ''}", evidence={'box_id': box_id})
     if do == 'new_character':
         return _new_character(conn, ctx, action, boxes)
+    if do == 'leave':
+        return _leave_box(conn, ctx, action, boxes, data)
     if do not in ('name', 'confirm', 'remove', 'resize'):
-        raise Refused(f"Unknown characters action '{do}'; use name, confirm, remove, resize (box + xyxy), add (xyxy), new_character or no_characters")
+        raise Refused(f"Unknown characters action '{do}'; use name, confirm, remove, resize (box + xyxy), add (xyxy), leave, new_character or no_characters")
     _need(action, 'box')
     box = _box_ref(boxes, action['box'])
     label = f"B{boxes.index(box) + 1}"
@@ -1122,9 +1220,13 @@ def _character_action(conn, ctx, action):
             raise Refused(f'{twin} is already {_name(conn, names, character_id)} on this frame: one person has one box. If {label} is '
                           f'someone else, name them; if it is the same person, remove the duplicate; if {twin} is wrong, rename it first')
         names.setdefault(character_id, _name(conn, names, character_id))  # a card made in this request is not cached yet
+        continuity = None
+        if do == 'name' and action.get('continuity'):
+            continuity = continuity_basis(conn, cut, character_id, action)
         decision = character_decisions.set_label(conn, row, character_id, agent_log.AGENT, tier=TIER, run_id=ctx['run_id'], episode_id=cut['episode_id'],
                                                  why=action.get('why') or ('looks like ' + _name(conn, names, character_id)), names=names,
-                                                 evidence={'box': label, **({'model': ctx['model']} if ctx.get('model') else {})})
+                                                 evidence={'box': label, **({'model': ctx['model']} if ctx.get('model') else {}),
+                                                           **({'continuity': continuity} if continuity else {})})
         if not decision:
             raise Refused(f'{label} changed while this was applied; read the packet again')
         return decision
@@ -1147,6 +1249,32 @@ def _character_action(conn, ctx, action):
         return _log(conn, ctx, kind=KIND_EDITS, table='character_detection_runs', target=data['id'], before=before,
                     after=snapshot(conn, 'character_detection_runs', data['id']), why=action.get('why'), summary=f'Moved first-frame box {label}')
     raise Refused(f"Unknown characters action '{do}'; use name, confirm, remove, add, resize or no_characters")
+
+
+def _leave_box(conn, ctx, action, boxes, data):
+    """EP5_FIXES B1: the agent leaves a box unnamed on purpose (nobody nameable, and not a background person to remove).
+    ``label_source='left'``: settled for every gate like the person's own unnamed box, never relabelled by recognition or a
+    resolver, never a gallery example; undoable, and the person can name it any time."""
+    cut = ctx['cut']
+    _need(action, 'box')
+    box = _box_ref(boxes, action['box'])
+    label = f"B{boxes.index(box) + 1}"
+    if box.get('label_source') == 'manual':
+        raise Refused(f'{label} was set by the person; it stays as they left it')
+    if box.get('label_source') == 'left':
+        raise Refused(f'{label} is already left unnamed')
+    if box.get('character_context_id') and box.get('label_source') == agent_log.AGENT:
+        raise Refused(f'{label} has a confirmed name; rename it, or remove it if it is a background person')
+    why = str(action.get('why') or '').strip()
+    if len(why) < 12:
+        raise Refused('"leave" needs why: what the picture shows and why nobody can be named (a background person is "remove" instead)')
+    row = {'id': box['id'], 'run_id': data['id'],
+           'character_context_id': box.get('character_context_id'), 'label_source': box.get('label_source'), 'match_reason': box.get('match_reason')}
+    decision = character_decisions.set_label(conn, row, None, 'left', tier=TIER, run_id=ctx['run_id'], episode_id=cut['episode_id'],
+                                             why=why, names=ctx['names'], evidence={'box': label, 'left': True})
+    if not decision:
+        raise Refused(f'{label} changed while this was applied; read the packet again')
+    return decision
 
 
 KIND_NEW_CHARACTER = 'reviewer_new_character'
@@ -1298,11 +1426,16 @@ def _target_action(conn, ctx, action):
             _need(action, 'frame', 'xyxy')
             frame = frame_of(action['frame'])
             colour = str(action.get('colour') or 'new').strip().lower()
+            if colour.isdigit() and 1 <= int(colour) <= target_tracking.MAX_SLOTS and int(colour) - 1 not in slots:
+                colour = 'new'  # EP5_FIXES E1: an unused colour number opens that colour
+                wanted = int(str(action['colour']).strip()) - 1
+            else:
+                wanted = None
             if colour == 'new':  # a new colour (a person no colour follows yet); the tab's own default would reuse a free colour
-                slot = next((number for number in range(target_tracking.MAX_SLOTS) if number not in slots), None)
+                slot = wanted if wanted is not None else next((number for number in range(target_tracking.MAX_SLOTS) if number not in slots), None)
                 if slot is None:
                     raise Refused('Every colour is already in use; add the box to an existing colour')
-                conn.execute("INSERT INTO target_slots(run_id,slot,origin) VALUES (?,?,'appeared')", (run['id'], slot))
+                conn.execute("INSERT OR IGNORE INTO target_slots(run_id,slot,origin) VALUES (?,?,'appeared')", (run['id'], slot))
                 slots[slot] = {'slot': slot, 'ignored': False}
             else:
                 slot = slot_of(action['colour'])
@@ -1310,7 +1443,14 @@ def _target_action(conn, ctx, action):
             summary = f"Added a box on {action['frame']} (colour {made['slot'] + 1})"
         elif do in ('promote', 'reject', 'split'):
             _need(action, 'candidate')
-            slot = slot_of(action['colour']) if action.get('colour') not in (None, '') else None
+            raw = str(action.get('colour') or '').strip()
+            if do == 'promote' and raw.isdigit() and 1 <= int(raw) <= target_tracking.MAX_SLOTS and int(raw) - 1 not in slots:
+                # EP5_FIXES E1, as for add_box: an unused colour number opens that colour
+                slot = int(raw) - 1
+                conn.execute("INSERT OR IGNORE INTO target_slots(run_id,slot,origin) VALUES (?,?,'appeared')", (run['id'], slot))
+                slots[slot] = {'slot': slot, 'ignored': False}
+            else:
+                slot = slot_of(action['colour']) if raw else None
             api.decide_candidate_in(conn, run['id'], str(action['candidate']), api.CandidateDecision(action=do, slot=slot))
             summary = f"{do.title()} candidate {str(action['candidate'])[:8]}"
         elif do == 'merge':
@@ -1421,6 +1561,14 @@ def _voice_action(conn, ctx, action):
         _need(action, 'character')
         character_id = resolve_character(conn, cut['project_id'], cut['episode_id'], action['character'], cut=cut, action=action)
         source, confidence = agent_log.AGENT, 'high'
+        if character_id not in scene_cast(conn, cut) and character_id not in narrators(conn, cut['episode_id']) \
+                and not unregistered.is_card(_name(conn, ctx['names'], character_id) or ''):
+            # EP5_FIXES B2: nobody sees them in this scene, so the voice comes from somewhere else (off screen, a phone, a
+            # memory); attribution_said alone gave whole scenes to absent characters
+            if not action.get('off_screen') or len(str(action.get('why') or '').strip()) < 12:
+                raise Refused(f"{_name(conn, ctx['names'], character_id)} is not boxed on this cut or the two on each side. If the "
+                              'voice really is theirs (off screen, a phone, a memory), send "off_screen": true and say in "why" where '
+                              'the voice comes from; otherwise give the line to someone in the scene')
         addressed = [line for line in lines if says_name(conn, character_id, line['text'])]
         if addressed and not action.get('says_own_name'):
             raise Refused(f"{', '.join(repr(line['text'][:30]) for line in addressed)} says {_name(conn, ctx['names'], character_id)}'s name: "
@@ -1451,8 +1599,7 @@ def _voice_action(conn, ctx, action):
         raise Refused('Those lines already say that')
     changed = [row for row, _ in made if row['character_context_id'] != (character_id if do == 'speaker' else row['character_context_id'])]
     if changed:  # the agent corrects in the person's place, so results built on the old speaker turn stale like after the person's edit
-        structured_results.invalidate_transcript(conn, cut['episode_id'], min(row['start_time'] for row in changed), max(row['end_time'] for row in changed),
-                                                 reason='Speaker changed')
+        structured_results.speaker_changed(conn, cut['episode_id'], min(row['start_time'] for row in changed), max(row['end_time'] for row in changed))
     who = _name(conn, ctx['names'], character_id) if do == 'speaker' else 'unknown (kept as it is)'
     text = ' / '.join(row['text'][:24] for row, _ in made)
     return _log(conn, ctx, kind=KIND_LINES, table='transcript_segments', target=made[0][0]['id'],
@@ -1472,15 +1619,31 @@ def _review_actions(conn, ctx, actions):
     answers = review_answers.saved_answers(conn, cut['id'])
     picks, refused = [], []
     for action in actions:
+        do = str(action.get('do') or 'answer').lower()
         question = by_id.get(str(action.get('question') or ''))
+        answered = question is not None and review_decisions.selection(answers, question, questions) is not None
         if question is None:
             refused.append((action, f"{action.get('question')} is not an open question of this cut's review ({', '.join(by_id) or 'none'})"))
-        elif review_decisions.selection(answers, question, questions) is not None:
-            refused.append((action, f"{question['id']} is already answered"))
+        elif do not in ('answer', 'change', 'answer_text'):
+            refused.append((action, f'Unknown review action "{do}"; use answer (option), change (option, for an answer an agent wrote) or answer_text (text)'))
+        elif do == 'change' and not answered:
+            refused.append((action, f"{question['id']} is not answered yet: use answer"))
+        elif do == 'change' and not review_decisions.written_by_agent(conn, cut['id'], question, answers, questions):
+            # EP5_FIXES C3: the person's answer is their last word
+            refused.append((action, f"{question['id']} was answered by the person; their answer stays"))
+        elif do != 'change' and answered:
+            refused.append((action, f"{question['id']} is already answered" + (' (by an agent: use change to correct it)'
+                                                                               if review_decisions.written_by_agent(conn, cut['id'], question, answers, questions) else '')))
+        elif do == 'answer_text':
+            text = ' '.join(str(action.get('text') or '').split())
+            if len(text) < 3 or len(str(action.get('why') or '').strip()) < 8:
+                refused.append((action, 'answer_text needs text (the answer, a complete statement) and why: no option fits'))
+            else:
+                picks.append({'question': question, 'option': None, 'text': text[:240], 'why': action.get('why')})
         elif not action.get('option') or review_decisions.option_text(question, action['option']) is None:
             refused.append((action, f"{question['id']} has options {', '.join(str(o.get('id')) for o in question.get('options') or [])}"))
         else:
-            picks.append({'question': question, 'option': action['option'], 'why': action.get('why')})
+            picks.append({'question': question, 'option': action['option'], 'why': action.get('why'), **({'replace': True} if do == 'change' else {})})
     decision = None
     if picks:
         decision = review_decisions.apply_answers(conn, episode_id=cut['episode_id'], cut_id=cut['id'], result_id=review['id'], questions=questions,
@@ -1488,7 +1651,64 @@ def _review_actions(conn, ctx, actions):
     return decision, [pick for pick in picks], refused
 
 
-def apply(conn, cut_id, surface, actions, *, run_id=None, model=None, dry_run=False):
+LIVE_MINUTES = 10  # EP5_FIXES B4: a running review run active this recently owns its cuts
+
+
+def run_cuts(policy):
+    """The editor's cut numbers a run owns: ``[(first, last)]`` from a block's from/to or a session's ``cuts``; [] for the episode."""
+    if policy.get('from_cut') and policy.get('to_cut'):
+        return [(int(policy['from_cut']), int(policy['to_cut']))]
+    return [tuple(pair) for pair in policy.get('cuts') or []]
+
+
+def live_runs(conn, episode_id, exclude=None):
+    """Running review agent runs of the episode active in the last ``LIVE_MINUTES`` with the cuts they own."""
+    found = []
+    for row in conn.execute(f"""SELECT id,agent,policy_json,COALESCE(active_at,started_at) AS active FROM agent_runs
+            WHERE episode_id=? AND status='running' AND COALESCE(active_at,started_at) >= datetime('now','-{LIVE_MINUTES} minutes')""",
+                            (episode_id,)).fetchall():
+        policy = _load(row['policy_json'], {}) or {}
+        if row['id'] == exclude or policy.get('tier') != TIER:
+            continue
+        found.append({'id': row['id'], 'agent': row['agent'], 'cuts': run_cuts(policy), 'active': row['active']})
+    return found
+
+
+def _ranges_text(pairs):
+    return ', '.join(f'{a}' if a == b else f'{a}-{b}' for a, b in pairs) or 'the whole episode'
+
+
+def overlapping_run(conn, episode_id, pairs, exclude=None):
+    """Another live run that owns cuts overlapping ``pairs`` (empty = the whole episode), else None. A session over the whole
+    episode owns nothing: it only cannot write where another owns."""
+    for run in live_runs(conn, episode_id, exclude):
+        if run['cuts'] and (not pairs or any(a <= d and c <= b for a, b in pairs for c, d in run['cuts'])):
+            return run
+    return None
+
+
+def check_owner(conn, cut, run_id, seen=None):
+    """EP5_FIXES B4: another agent's live run owns this cut, or changed it after this agent read it: refuse.
+
+    Only another run's decisions count: the app's own rules (a review accepting an emotion, a settled reading) write
+    decisions without a run, and each action checks what it changes itself (Ep 6 cut 3: a re-run review's accepted
+    emotion refused an answer to another question as "changed by another agent")."""
+    number = cut['cut_index'] + 1
+    for run in live_runs(conn, cut['episode_id'], exclude=run_id):
+        if run['cuts'] and any(a <= number <= b for a, b in run['cuts']):
+            raise Refused(f"Cut {number} belongs to another agent's session ({run['agent'] or 'agent'}, cuts {_ranges_text(run['cuts'])}); "
+                          'leave it to them and work on your own cuts')
+    if seen is not None:
+        changed = conn.execute("""SELECT d.created_at,r.agent FROM agent_decisions d LEFT JOIN agent_runs r ON r.id=d.run_id
+            WHERE d.cut_id=? AND d.run_id IS NOT NULL AND d.run_id<>COALESCE(?,'') AND d.undone_at IS NULL
+              AND d.created_at > datetime(?, 'unixepoch') ORDER BY d.created_at DESC LIMIT 1""",
+                               (cut['id'], run_id, float(seen))).fetchone()
+        if changed:
+            raise Refused(f"Cut {number} was changed by {changed['agent'] or 'another agent'} after you read it: read it again "
+                          'before deciding (your answer was about what it showed before)')
+
+
+def apply(conn, cut_id, surface, actions, *, run_id=None, model=None, dry_run=False, seen=None):
     """Apply ``actions`` (``[{do, …, why}]``) on one surface of one cut in the caller's write transaction.
 
     Each action runs in its own savepoint: one refusal never undoes the others. Returns ``{applied, refused}``; with
@@ -1504,15 +1724,23 @@ def apply(conn, cut_id, surface, actions, *, run_id=None, model=None, dry_run=Fa
         raise Refused('That agent run is not one of this episode')
     if any(first <= cut['cut_index'] <= last for first, last, _id, _title in sequence_ranges(conn, cut['episode_id'])):
         raise Refused('This cut belongs to a sequence; the review agent leaves sequenced cuts alone')
+    check_owner(conn, cut, run_id, seen)
+    if run_id and not dry_run:
+        conn.execute('UPDATE agent_runs SET active_at=CURRENT_TIMESTAMP WHERE id=?', (run_id,))
     ctx = {'cut': cut, 'run_id': run_id, 'model': model, 'names': names_by_id(conn, cut['project_id'])}
     applied, refused = [], []
     if surface == 'review':
         decision, picks, rejects = _review_actions(conn, ctx, actions)
         refused = [{'action': action, 'reason': reason} for action, reason in rejects]
-        applied = [{'action': {'do': 'answer', 'question': pick['question']['id'], 'option': pick['option']}, 'decision_id': decision} for pick in picks] if decision else []
+        applied = [{'action': {'do': 'change' if pick.get('replace') else 'answer', 'question': pick['question']['id'],
+                               **({'option': pick['option']} if pick.get('option') else {'text': pick.get('text')})}, 'decision_id': decision}
+                   for pick in picks] if decision else []
     else:
         handler = {'characters': _character_action, 'targets': _target_action, 'voices': _voice_action}[surface]
         before = first_frame_people(conn, cut['id']) if surface == 'characters' else set()
+        # EP5_FIXES E2: B1, B2… mean the boxes of the packet the request was written from, whatever an earlier action
+        # of the same request removed or added
+        handles = {f'B{index}': box['id'] for index, box in enumerate(first_frame(conn, cut['id'])[2], 1)} if surface == 'characters' else {}
         conn.execute('SAVEPOINT reviewer_request')
         for action in actions:
             action = flatten_action(action)
@@ -1525,14 +1753,20 @@ def apply(conn, cut_id, surface, actions, *, run_id=None, model=None, dry_run=Fa
             for alias in ('box', 'bbox', 'rect'):  # a rectangle given under another name (a box handle B1 stays a handle)
                 if 'xyxy' not in action and isinstance(action.get(alias), (list, tuple)):
                     action = {**{k: v for k, v in action.items() if k != alias}, 'xyxy': list(action[alias])}
+            given = action
+            if isinstance(action.get('box'), str) and action['box'].strip().upper() in handles:
+                action = {**action, 'box': handles[action['box'].strip().upper()]}
             conn.execute('SAVEPOINT reviewer_action')
             try:
                 decision = handler(conn, ctx, action)
             except (Refused, KeyError) as exc:
                 conn.execute('ROLLBACK TO reviewer_action')
-                refused.append({'action': action, 'reason': str(exc.args[0]) if exc.args else 'refused'})
+                reason = str(exc.args[0]) if exc.args else 'refused'
+                if given is not action:
+                    reason = reason.replace(f'"{action["box"]}" is not a box of this cut (use B1, B2…)', f'{given["box"]} was already removed by this request')
+                refused.append({'action': given, 'reason': reason})
             else:
-                applied.append({'action': action, 'decision_id': decision})
+                applied.append({'action': given, 'decision_id': decision})
             conn.execute('RELEASE reviewer_action')
         dropped = _dropped_identities(conn, cut, before, actions) if surface == 'characters' and applied else []
         if dropped:

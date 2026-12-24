@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { addPair, orderCharacters, relevanceOf, removePair, sameProfile, statText, TOPIC_HELP, withRelevance } from '../src/autopilotView.ts'
+import { addPair, orderCharacters, relevanceOf, removePair, sameProfile, statText, TOPIC_HELP, withRelevance, toggleNarrator } from '../src/autopilotView.ts'
 
 const profile = () => ({ version: 1, modes: { voices: 'apply' }, claude: { enabled: true, max_items_per_run: 40 }, topics: {}, characters: {}, look_alikes: [], notes: '' })
 
@@ -37,4 +37,10 @@ test('main characters come first, then by name', () => {
 
 test('every consistency topic has help text', () => {
   for (const topic of ['pose', 'gaze', 'state', 'speaking', 'emotion', 'position', 'identity', 'camera', 'objects', 'other']) assert.ok(TOPIC_HELP[topic]?.label, topic)
+})
+
+test('narrators toggle in and out, sorted', () => {
+  assert.deepEqual(toggleNarrator(undefined, 'b', true), ['b'])
+  assert.deepEqual(toggleNarrator(['c'], 'a', true), ['a', 'c'])
+  assert.deepEqual(toggleNarrator(['a', 'c'], 'a', false), ['c'])
 })

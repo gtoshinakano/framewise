@@ -103,6 +103,20 @@ class AnswersTest(unittest.TestCase):
             conn.execute("UPDATE cut_brief_instructions SET content=? WHERE cut_id='c1'", (text + '\n- Emotion (Mai): Relaxed brows, slight smile: calm',))
             self.assertEqual(review_report._consistency(conn, 'c1')['questions'], 0)
 
+    def test_the_profile_accepts_the_recommended_emotion(self):
+        """EP5_FIXES D1 (HARNESS D39): emotion is accept_recommended by default."""
+        with db.connect() as conn:
+            decision = rd.apply_accepted(conn, episode_id='e', cut_id='c1', result_id='r-c1', content={'questions': self.questions}, model='m')
+            self.assertIn(f"- Emotion (Mai): {EMOTION['options'][0]['text']}",
+                          conn.execute("SELECT content FROM cut_brief_instructions WHERE cut_id='c1'").fetchone()[0])
+            self.assertEqual(conn.execute('SELECT tier FROM agent_decisions WHERE id=?', (decision,)).fetchone()[0], 'rules')
+            gate = review_report._consistency(conn, 'c1')
+            self.assertEqual(gate['questions'], 0)
+            # Ep 6: a picture contradicting the character's pose or mouth held 27 of 65 emotions whose recommendation
+            # already followed the pictures; a contradiction no longer holds the accepted answer
+            doubted = {'questions': self.questions, 'visual_check': [{'character': 'Mai', 'verdict': 'contradicts'}]}
+            self.assertIsNotNone(rd.apply_accepted(conn, episode_id='e', cut_id='c2', result_id='r-c2', content=doubted, model='m'))
+
 
 if __name__ == '__main__':
     unittest.main()

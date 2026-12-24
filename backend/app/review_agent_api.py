@@ -20,6 +20,8 @@ class ReviewRunStart(BaseModel):
     to_cut: int | None = Field(default=None, ge=1, description='Last cut number of the block (inclusive); omit for a session over the whole episode.')
     agent: str = Field(default='omp-reviewer', max_length=80)
     model: str | None = Field(default=None, max_length=200, description='The model that decides (provenance only).')
+    cuts: str | None = Field(default=None, max_length=400, description='A session that owns only these cuts ("2-60", "5,8-12"): '
+                             'another live agent cannot write there (EP5_FIXES B4). Omit for the whole episode.')
 
 
 class ReviewQueueRequest(BaseModel):
@@ -46,6 +48,7 @@ class ReviewActions(BaseModel):
     run_id: str | None = Field(default=None, description='The agent run from POST .../review-agent/runs; groups the decisions for undo.')
     model: str | None = Field(default=None, max_length=200)
     dry_run: bool = Field(default=False, description='Apply, report, then roll everything back.')
+    seen: float | None = Field(default=None, description='Unix seconds when the agent read what it decides on: refused when another agent changed the cut since.')
 
 
 class ReferenceActions(BaseModel):
@@ -104,11 +107,12 @@ def get_cast(episode_id: str):
 
 
 @router.get('/api/episodes/{episode_id}/review-agent/references', summary='Pictures that surely show a character (saved references, boxes the person labelled)')
-def get_references(episode_id: str, character: str, exclude_cut: str | None = None, near_cut: str | None = None):
+def get_references(episode_id: str, character: str, exclude_cut: str | None = None, near_cut: str | None = None, like: str | None = None):
     def work(conn):
         episode = review_agent.episode_row(conn, episode_id)
         character_id = review_agent.resolve_character(conn, episode['project_id'], episode_id, character, create_card=False)
-        return {'character': character, 'references': review_agent.references(conn, episode['project_id'], character_id, exclude_cut=exclude_cut, near_cut=near_cut)}
+        return {'character': character, 'references': review_agent.references(conn, episode['project_id'], character_id, exclude_cut=exclude_cut,
+                                                                              near_cut=near_cut, like=like)}
     return _read(work)
 
 
@@ -118,14 +122,43 @@ def start_run(episode_id: str, body: ReviewRunStart):
         raise HTTPException(422, 'Give both from_cut and to_cut for a block, or neither for a session over the episode')
     if body.from_cut is not None and body.to_cut < body.from_cut:
         raise HTTPException(422, 'to_cut must not come before from_cut')
-    purpose = f'review block {body.from_cut}-{body.to_cut}' if body.from_cut is not None else 'review session (cuts the person asks about)'
+    if body.cuts and body.from_cut is not None:
+        raise HTTPException(422, 'Give cuts for a session, or from_cut and to_cut for a block')
+    pairs = _pairs(_numbers(body.cuts)) if body.cuts else []
+    if body.from_cut is not None:
+        pairs = [(body.from_cut, body.to_cut)]
+    purpose = (f'review block {body.from_cut}-{body.to_cut}' if body.from_cut is not None else
+               f'review session, cuts {review_agent._ranges_text(pairs)}' if pairs else 'review session (cuts the person asks about)')
     with db.connect() as conn:
         conn.execute('BEGIN IMMEDIATE')
         if not agent_log.episode_exists(conn, episode_id):
             raise HTTPException(404, 'Episode not found')
+        if pairs:
+            other = review_agent.overlapping_run(conn, episode_id, pairs)
+            while other and body.agent and other['agent'] == body.agent:
+                # the same agent started again (a restarted session): its earlier run hands the cuts over, so it is not
+                # locked out of its own range for the ten minutes the old run still counts as live
+                agent_log.finish_run(conn, other['id'], {'text': 'replaced by a new session of the same agent'})
+                other = review_agent.overlapping_run(conn, episode_id, pairs)
+            if other:
+                raise HTTPException(409, f"Cuts {review_agent._ranges_text(pairs)} overlap another agent's live session ({other['agent']}, cuts "
+                                         f"{review_agent._ranges_text(other['cuts'])}): choose other cuts")
         run_id = agent_log.start_run(conn, episode_id, agent=body.agent, purpose=purpose,
-                                     policy={'tier': review_agent.TIER, 'from_cut': body.from_cut, 'to_cut': body.to_cut, 'model': body.model})
-    return {'id': run_id, 'episode_id': episode_id, 'from_cut': body.from_cut, 'to_cut': body.to_cut}
+                                     policy={'tier': review_agent.TIER, 'from_cut': body.from_cut, 'to_cut': body.to_cut, 'model': body.model,
+                                             **({'cuts': [list(pair) for pair in pairs]} if body.cuts else {})})
+    return {'id': run_id, 'episode_id': episode_id, 'from_cut': body.from_cut, 'to_cut': body.to_cut,
+            **({'cuts': review_agent._ranges_text(pairs)} if body.cuts else {})}
+
+
+def _pairs(numbers):
+    """Consecutive runs of cut numbers: [1, 2, 3, 7] -> [(1, 3), (7, 7)]."""
+    pairs = []
+    for number in sorted(set(numbers or [])):
+        if pairs and number == pairs[-1][1] + 1:
+            pairs[-1] = (pairs[-1][0], number)
+        else:
+            pairs.append((number, number))
+    return pairs
 
 
 @router.get('/api/episodes/{episode_id}/review-agent/cuts', summary='Every cut (or the ones named) with what is done, missing, stale, open, running, failed and edited by hand')
@@ -352,7 +385,8 @@ def post_actions(cut_id: str, surface: Surface, body: ReviewActions):
     with db.connect() as conn:
         conn.execute('BEGIN IMMEDIATE')
         try:
-            result = review_agent.apply(conn, cut_id, surface, body.actions, run_id=body.run_id, model=body.model, dry_run=body.dry_run)
+            result = review_agent.apply(conn, cut_id, surface, body.actions, run_id=body.run_id, model=body.model, dry_run=body.dry_run,
+                                        seen=body.seen)
         except KeyError as exc:
             raise HTTPException(404, f'{exc.args[0] if exc.args else "item"} not found') from exc
         except review_agent.Refused as exc:

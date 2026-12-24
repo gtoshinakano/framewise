@@ -1465,9 +1465,14 @@ def update_transcript_segment(segment_id: str, body: TranscriptInput):
         conn.execute("UPDATE transcript_segments SET superseded_by=? WHERE id=?", (new_id, segment_id))
         agent_log.note_override(conn, 'transcript_segments', segment_id)
         agent_log.settle(conn, episode['id'])  # a voice or line-split question this line settles closes (cut dialog, Audio tab)
-        structured_results.invalidate_transcript(conn, episode['id'], segment['start_time'], segment['end_time'])
-        if (segment['start_time'], segment['end_time']) != (body.start_time, body.end_time):
-            structured_results.invalidate_transcript(conn, episode['id'], body.start_time, body.end_time)
+        if (segment['start_time'], segment['end_time'], segment['text']) == (body.start_time, body.end_time, body.text):
+            if segment['character_context_id'] != body.character_context_id or (segment['speaker_label'] or None) != (body.speaker_label or None):
+                # Only the speaker changed: the beats follow it in place (EP5_FIXES A4)
+                structured_results.speaker_changed(conn, episode['id'], segment['start_time'], segment['end_time'])
+        else:
+            structured_results.invalidate_transcript(conn, episode['id'], segment['start_time'], segment['end_time'])
+            if (segment['start_time'], segment['end_time']) != (body.start_time, body.end_time):
+                structured_results.invalidate_transcript(conn, episode['id'], body.start_time, body.end_time)
     return serialize_transcript(db.one("SELECT * FROM transcript_segments WHERE id=?", (new_id,)))
 
 
@@ -1635,7 +1640,7 @@ def assign_voice(episode_id: str, body: AssignVoiceInput):
                          (new_id, line["episode_id"], line["start_time"], line["end_time"], line["text"], line["speaker_label"], body.character_context_id, "manual_edit", line["model_id"], line["job_id"], line["id"], line["words_json"], "manual", None, line["evidence_json"]))
             conn.execute("UPDATE transcript_segments SET superseded_by=? WHERE id=?", (new_id, line["id"]))
         if lines:
-            structured_results.invalidate_transcript(conn, episode_id)
+            structured_results.speaker_changed(conn, episode_id)
             from . import voice_resolver
             voice_resolver.close_settled(conn, episode_id)
     return {"updated": len(lines)}
@@ -1733,6 +1738,7 @@ def set_cut_no_characters(cut_id: str, body: NoCharactersInput):
         if not cut:
             raise HTTPException(404, 'Cut not found')
         conn.execute('UPDATE cuts SET no_characters=? WHERE id=?', (int(body.no_characters), cut_id))
+        agent_log.note_override(conn, 'cuts', cut_id, now={'no_characters': int(body.no_characters)})
         if bool(cut['no_characters']) != body.no_characters:
             structured_results.invalidate_detections(conn, cut_id, reason='The cut’s character setting changed', pictures=True)
         detect_pending = worker.pending_jobs(conn, cut['episode_id'], ('character_detect',), [cut_id])
@@ -2335,7 +2341,8 @@ def _batch_text_processing(conn, episode_id, options, cuts, configuration):
         config = {**configuration(cut), **options['text_choices']}
         results = structured_results.list_results(cut_id, conn=conn)
         pending = worker.pending_jobs(conn, episode_id, ('analyze', 'performance_beats'), [cut_id])
-        if not pending and summary_queue.missing_evidence({item['type']: item for item in results}):
+        if not pending and summary_queue.missing_evidence({item['type']: item for item in results},
+                                                          pending_beats=summary_queue.beats_needed(conn, cut_id)):
             skipped += 1
             continue
         consistency = {'cut_id': cut_id, 'config': config, 'batch': True}

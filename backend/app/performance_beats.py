@@ -18,7 +18,9 @@ starts; a change to its inputs restarts the job before it can save.
 The result is the ``performance_beats`` analysis result (contract ``beats-v1``, ``based_on`` the keyframe and
 first-frame results it read). It has no approval status.
 """
+import re
 import json
+import uuid
 import logging
 import os
 import time
@@ -58,7 +60,7 @@ SYSTEM = '''You are the performance director for one cut of an anime episode tha
 ## SPEECH
 
 - Give every line exactly one delivery: on_screen (the speaker is visible and lip-synced), off_screen (the speaker is not in the picture), inner_voice (the speaker is visible but the mouth does not move: a thought, or the face turned away) or narrative (a voice over the picture, too far or too small for lip sync).
-- Follow suggested unless the keyframes clearly contradict it; when it is null, decide from on_screen and mouth.
+- A line with answered has its delivery decided (the person's answer or the review's delivery rule): give exactly that. Otherwise follow suggested unless the keyframes clearly contradict it; when it is null, decide from on_screen and mouth.
 - A beat's mouth value agrees with its lines: a character with an on_screen line in the beat is speaking.
 - Never quote, paraphrase or summarise speech, and never mention subtitles or on-screen text.
 
@@ -134,12 +136,117 @@ def speech_lines(transcript, cut, keyframes):
     return lines
 
 
+# EP5_FIXES C2: a saved answer "- Speaking (Name): …" fixes that speaker's delivery in this cut (the person's or an agent's
+# answer, or the consistency review's delivery rule). Words in the answer text name the delivery.
+_DELIVERY_WORDS = (('inner_voice', re.compile(r'inner voice|thought|thinks|monolog', re.I)),
+                   ('narrative', re.compile(r'narrat|voice[- ]over', re.I)),
+                   ('off_screen', re.compile(r'off[- ]?screen|not (?:in|on) (?:the )?(?:picture|screen)|unseen', re.I)),
+                   ('on_screen', re.compile(r'on[- ]?screen|lip[- ]?sync|visibly (?:speaks|talks)|mouth moves', re.I)))
+_SPEAKING = re.compile(r'^\s*-\s*Speaking\s*\(([^)]+)\)\s*:\s*(.+)$', re.I | re.M)
+
+
+def delivery_of(text):
+    for delivery, pattern in _DELIVERY_WORDS:
+        if pattern.search(text or ''):
+            return delivery
+    return None
+
+
+def answered_deliveries(answers):
+    """{speaker name: delivery} from the saved answers' "- Speaking (Name): …" lines; the last line of a name wins."""
+    found = {}
+    for name, text in _SPEAKING.findall(answers or ''):
+        delivery = delivery_of(text)
+        if delivery:
+            found[name.strip()] = delivery
+    return found
+
+
+def delivery_answered(conn, cut_id):
+    """After the answers changed: mark the current beats stale when an answered delivery differs from theirs."""
+    from . import review_answers
+    fixed = answered_deliveries(review_answers.saved_answers(conn, cut_id))
+    if not fixed:
+        return False
+    row = conn.execute("""SELECT id,content FROM analysis_results WHERE cut_id=? AND superseded_by IS NULL AND stale_reason IS NULL
+        AND json_extract(settings_json,'$.structured_type')='performance_beats' ORDER BY rowid DESC LIMIT 1""", (cut_id,)).fetchone()
+    if not row:
+        return False
+    try:
+        speech = (json.loads(row['content']) or {}).get('speech') or []
+    except ValueError:
+        return False
+    if any(isinstance(item, dict) and item.get('speaker') in fixed and item.get('delivery') != fixed[item['speaker']] for item in speech):
+        conn.execute("UPDATE analysis_results SET stale_reason='Delivery answered' WHERE id=?", (row['id'],))
+        return True
+    return False
+
+
 def anchors_for(duration, keyframes, lines):
     times = {0.0, round(duration, 2)}
     times.update(round(frame['t'], 2) for frame in keyframes.get('frames') or [] if isinstance(frame.get('t'), (int, float)))
     for line in lines:
         times.update((line['start'], line['end']))
     return sorted(t for t in times if 0 <= t <= duration + 1e-6)
+
+
+def follow_speakers(conn, cut_id):
+    """EP5_FIXES A4 (2026-12-24): after a speaker fix, carry the new speakers into the cut's current beats instead of
+    writing them again. Returns True when the beats are right afterwards (patched, unaffected, absent or already stale),
+    False when only a new run can fix them (the caller then marks them stale).
+
+    The app rebuilds the cut's speech lines the way ``gather`` does; the beats keep their acting and deliveries and take
+    the new speakers only when the lines still have the same number and seconds, no lip-synced line moves to a speaker
+    who is not in the picture, and the beats' acting never names an old speaker."""
+    row = next((item for item in conn.execute("""SELECT * FROM analysis_results WHERE cut_id=? AND superseded_by IS NULL
+                AND json_extract(settings_json,'$.structured_type')='performance_beats' ORDER BY rowid DESC""", (cut_id,))), None)
+    if not row or row['stale_reason']:
+        return True
+    try:
+        content = json.loads(row['content'])
+    except ValueError:
+        return False
+    speech = content.get('speech') if isinstance(content, dict) else None
+    if not isinstance(speech, list):
+        return False
+    cut = conn.execute('SELECT * FROM cuts WHERE id=? AND active=1', (cut_id,)).fetchone()
+    by_type = {item['type']: item for item in structured_results.list_results(cut_id, conn=conn)}
+    keyframes = by_type.get('keyframe_analysis')
+    if not cut or not keyframes or not keyframe_view.is_keyframes(keyframes.get('content')):
+        return False
+    transcript = _rows(conn, '''SELECT t.id,t.start_time,t.end_time,t.text,t.words_json,t.speaker_label,t.character_context_id,t.origin,c.title AS character_name
+                               FROM transcript_segments t LEFT JOIN context_items c ON c.id=t.character_context_id
+                               WHERE t.episode_id=? AND t.superseded_by IS NULL AND t.deleted=0 AND t.start_time<? AND t.end_time>? AND trim(t.text)!=''
+                               ORDER BY t.start_time,t.id''', (cut['episode_id'], cut['end_time'], cut['start_time']))
+    lines = speech_lines(transcript, cut, keyframes['content'])
+    if len(lines) != len(speech):
+        return False
+    acting = json.dumps([content.get('beats'), content.get('summary')], ensure_ascii=False)
+    patched, changes = [], []
+    for item, line in zip(speech, lines):
+        if not isinstance(item, dict) or abs(float(item.get('start') or 0) - line['start']) > .05 or abs(float(item.get('end') or 0) - line['end']) > .05:
+            return False
+        if item.get('character_context_id') == line['character_context_id'] and item.get('speaker') == line['speaker']:
+            patched.append(item)
+            continue
+        old = item.get('speaker') or ''
+        if old and item.get('character_context_id') and old in acting:
+            return False  # the acting itself names the old speaker
+        if item.get('delivery') == 'on_screen' and not line['on_screen']:
+            return False  # a lip-synced line whose new speaker is not in the picture needs a new delivery
+        changes.append({'line': item.get('line'), 'from': old, 'to': line['speaker']})
+        patched.append({**item, 'speaker': line['speaker'], 'character_context_id': line['character_context_id'], 'suggested': line['suggested']})
+    if not changes:
+        return True
+    settings = json.loads(row['settings_json'] or '{}')
+    settings['speakers_followed'] = [*(settings.get('speakers_followed') or []), *changes][-40:]
+    new_id = str(uuid.uuid4())
+    conn.execute('''INSERT INTO analysis_results (id,cut_id,kind,title,content,origin,model_id,job_id,prompt,settings_json,context_json,parent_id)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)''',
+                 (new_id, cut_id, row['kind'], row['title'], json.dumps({**content, 'speech': patched}, ensure_ascii=False), row['origin'],
+                  row['model_id'], row['job_id'], row['prompt'], json.dumps(settings, ensure_ascii=False), row['context_json'], row['id']))
+    conn.execute('UPDATE analysis_results SET superseded_by=? WHERE id=?', (new_id, row['id']))
+    return True
 
 
 def gather(conn, cut_id):
@@ -159,6 +266,11 @@ def gather(conn, cut_id):
                                ORDER BY t.start_time,t.id''', (cut['episode_id'], cut['end_time'], cut['start_time']))
     duration = round(cut['end_time'] - cut['start_time'], 2)
     lines = speech_lines(transcript, cut, keyframes['content'])
+    from . import review_answers
+    fixed = answered_deliveries(review_answers.saved_answers(conn, cut_id))
+    for line in lines:
+        if fixed.get(line['speaker']):
+            line['answered'] = fixed[line['speaker']]
     anchors = anchors_for(duration, keyframes['content'], lines)
     roster = {person['name']: person.get('character_context_id') for person in keyframes['content'].get('roster') or [] if person.get('name')}
     for frame in keyframes['content'].get('frames') or []:
@@ -181,7 +293,8 @@ def gather(conn, cut_id):
         opening = _without_ids(prompt_context.frame_view(first['content']))
     max_beats = max(1, min(MAX_BEATS, len(anchors) - 1))
     data = {'cut': {'duration': duration}, 'opening_frame': opening or 'unavailable', 'keyframes': prompt_context.keyframe_view(keyframes['content'], 'beats'),
-            'speech': [{key: line[key] for key in ('line', 'start', 'end', 'speaker', 'on_screen', 'mouth', 'suggested')} for line in lines] or 'nobody speaks in this cut',
+            'speech': [{**{key: line[key] for key in ('line', 'start', 'end', 'speaker', 'on_screen', 'mouth', 'suggested')},
+                        **({'answered': line['answered']} if line.get('answered') else {})} for line in lines] or 'nobody speaks in this cut',
             'characters': sorted(roster), 'anchors': anchors, 'max_beats': max_beats}
     if series:
         data['series'] = series
@@ -298,6 +411,25 @@ def validate(answer, ctx):
             errors.append(f"The edge at {before['end']:.2f} s between beats {number - 1} and {number} is not an anchor; use one of {', '.join(f'{a:.2f}' for a in sorted(close))}.")
             continue
         before['end'] = after['start'] = edge
+    repairs = []
+    if not errors:
+        # Ep 6 cut 16: a good answer was refused three times for one 0.10 s beat between two anchors. The app folds a
+        # beat shorter than MIN_BEAT into its longer neighbour (the edge between them goes; the other edges stay on
+        # anchors) and keeps the short beat's intent after the neighbour's.
+        while len(beats) > 1:
+            short = next((index for index, beat in enumerate(beats) if beat['end'] - beat['start'] < MIN_BEAT - 1e-6), None)
+            if short is None:
+                break
+            sides = [index for index in (short - 1, short + 1) if 0 <= index < len(beats)]
+            into = max(sides, key=lambda index: beats[index]['end'] - beats[index]['start'])
+            gone, kept = beats[short], beats[into]
+            repairs.append(f"beat {gone['start']:.2f}-{gone['end']:.2f} s (shorter than {MIN_BEAT} s) was folded into the beat {kept['start']:.2f}-{kept['end']:.2f} s")
+            raw = dict(kept['raw'])
+            extra = _text(gone['raw'].get('intent'), 200)
+            if extra and extra not in (_text(raw.get('intent'), 200) or ''):
+                raw['intent'] = '; then '.join(part for part in ((_text(raw.get('intent'), 200), extra) if into < short else (extra, _text(raw.get('intent'), 200))) if part)
+            beats[into] = {'start': min(gone['start'], kept['start']), 'end': max(gone['end'], kept['end']), 'raw': raw}
+            del beats[short]
     for number, beat in enumerate(beats, 1):
         if beat['end'] - beat['start'] < MIN_BEAT - 1e-6:
             errors.append(f"Beat {number} ({beat['start']:.2f}-{beat['end']:.2f} s) is shorter than {MIN_BEAT} s; merge it with a neighbour.")
@@ -315,6 +447,9 @@ def validate(answer, ctx):
             errors.append(f'{line}: delivery must be one of {", ".join(DELIVERIES)}.')
         else:
             given[line] = delivery
+    for line in ctx['lines']:
+        if line.get('answered') and given.get(line['line']) not in (None, line['answered']):
+            errors.append(f"{line['line']}: the answered delivery for {line['speaker']} is {line['answered']}; use it.")
     missing = [line for line in line_ids if line not in given]
     if missing:
         errors.append(f'Give a delivery for every line; missing: {", ".join(missing)}.')
@@ -353,7 +488,8 @@ def validate(answer, ctx):
             checks.append({'kind': 'on_screen_speaker_not_seen', 'line': item['line'], 'speaker': item['speaker']})
         if item['suggested'] and item['delivery'] != item['suggested']:
             checks.append({'kind': 'delivery_differs_from_suggestion', 'line': item['line'], 'suggested': item['suggested'], 'chosen': item['delivery']})
-    return {'contract': CONTRACT, 'duration': duration, 'summary': _text(answer.get('summary'), 600), 'beats': out, 'speech': speech, 'checks': checks}
+    return {'contract': CONTRACT, 'duration': duration, 'summary': _text(answer.get('summary'), 600), 'beats': out, 'speech': speech, 'checks': checks,
+            **({'app_repairs': repairs} if repairs else {})}
 
 
 # -- queueing ------------------------------------------------------------------------------------------------------------

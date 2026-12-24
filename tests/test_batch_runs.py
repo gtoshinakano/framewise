@@ -72,7 +72,7 @@ class BatchRunsTest(unittest.TestCase):
         preview = self.client.get('/api/episodes/e/batch-runs/preview', params={'stage': 'prepare'}).json()
         self.assertTrue(preview['available'])
         self.assertEqual([step['step'] for step in preview['steps']],
-                         ['media', 'hardcuts', 'missed_cuts', 'transcribe', 'subtitles', 'line_splits', 'voices', 'boxes', 'target_frames', 'cast'])
+                         ['media', 'hardcuts', 'missed_cuts', 'transcribe', 'subtitles', 'line_splits', 'voices', 'second_ear', 'boxes', 'target_frames', 'cast'])
         steps = {step['step']: step for step in preview['steps']}
         self.assertEqual((steps['media']['state'], steps['hardcuts']['state'], steps['subtitles']['state']), ('done', 'will_run', 'off'))
         evaluate = self.client.get('/api/episodes/e/batch-runs/preview', params={'stage': 'evaluate'}).json()

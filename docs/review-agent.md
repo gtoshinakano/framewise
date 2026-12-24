@@ -426,6 +426,14 @@ Each guard comes from a mistake a live run made; the refusal says what to do ins
 | Look budget | MCP | a 5th look at one picture, the 121st in a block |
 | Repeat | MCP | an action already refused twice for the same reason |
 | Empty queue | MCP `framewise_queue` | answers `queued_nothing` with `do_now` instead of a silent success |
+| Absent speaker | `_voice_action` (`scene_cast`: named boxes and colours of the cut ±2; profile `narrators`) | a line given to a character not in the scene, unless `off_screen: true` with a `why` (EP5_FIXES B2) |
+| Two agents | `apply` (`check_owner`, `agent_runs.active_at`, 10 min; the MCP marks its run active on any tool call, at most once a minute) | writing a cut another live run owns, or a cut another agent's run changed after this one read it (`seen`; the app's own rules do not count) (B4) |
+| Leave a box | `_leave_box` | `leave` on the person's box, an already-left box or one with a confirmed name; a `why` under 12 characters (B1) |
+| Continuity name | `continuity_basis` | `continuity: true` without a confirmed box of that character within 2 cuts, a short `why`, or for a profile look-alike (C1) |
+| Review answers | `_review_actions` | `change` on the person's answer; `answer_text` without text and why (C3) |
+| Split goes whole | MCP `tool_apply` | the removal of a split when any of its new boxes is held (Ep6 cut 3: the remove applied while the adds were refused, dropping people) |
+| Loose box | MCP split (`_detect_people` `no_detection`) | a split box over a person whose detection lies ≥ 0.8 inside another, looser box (Ep6 cut 34: Yuzuyu added twice, names one person off) |
+| Frames stay open | MCP `tool_decide` (targets) | marking a cut's frames right when one of its fixes in the same answer was refused (Ep6 cut 40: Marika's promotes refused, frames marked right) |
 
 Packets also carry `you_decided_before` (live reviewer decisions on the cut), `people_on_later_frames`,
 `same_person_on_two_colours` (with the merge to send), `named_in_cuts_around` and a mirror note on F1; the cast
@@ -433,6 +441,26 @@ Packets also carry `you_decided_before` (live reviewer decisions on the cut), `p
 `would_be`, the packet the actions would leave. Readiness counts a cut's voice need only
 while one of its own lines is open (the episode-wide voice questions cover many cuts each). Nested actions
 (`{"add_box": {...}}`) and `box`/`bbox` rectangles are accepted.
+
+**EP5_FIXES (2026-12-24).** Box handles `B1`… mean the packet the request was written from for the whole request (a
+removal does not renumber the later handles). `add_box` with an unused colour number opens that colour. The MCP
+applies what passes its own checks and returns every refusal with `now`. The worklist (`review_agent_batch.worklist`)
+also yields the open `target_frame`, `box_label`/`new_person` and `voice` escalations, so every gate has an item. The
+lines stage shows the **second ear** (`second_ear.py`, `line_hearings`: Whisper large-v3-turbo on the voice track, run
+in Prepare on the aux worker) beside each automatic line: `heard_other_words` when it heard different words, and what
+it heard in voice stretches no line covers.
+
+**Episode 6 live run (2026-12-24).** Fixes made while Claude (cuts 2–60) and Hermes (61–130) worked the episode:
+`promote` with an unused colour number opens it, like `add_box`; `framewise_decide` sends a cut's ignores and merges
+before its names (naming colour 3 was refused while colour 2, ignored in the same answer, still had the name); a deleted
+first-frame box leaves the Target F1 mirror (trigger `target_mirror_follows_opening_delete`, beside the A1 ones);
+`targets_behind` leaves out first-frame boxes whose colour is ignored; the lines check (`checked_print`) is the lines'
+words and times, not their revision ids, so giving a speaker later does not put the cut back in the lines stage (older
+checks still count, `is_checked`); a lines check also covers the other cuts whose lines are all among the checked ones;
+a restarted agent (same `agent` name) takes its range back from its own earlier live run; the MCP waits out a refused
+connection for up to 60 s (an API redeploy ended Hermes's first run); the second ear drops Whisper's stock phrases
+(ご視聴ありがとうございました…), loops and impossibly fast text (`second_ear.unreliable`), and its FastAPI-free helpers
+are in `line_reading.py` (the aux worker has no FastAPI).
 
 Undo is row by row for boxes, colours, frame reviews and candidates, and follows the revision chain for lines, so
 decisions undo newest first even when a later decision or Detect again touched the same run.

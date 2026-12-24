@@ -190,3 +190,26 @@ class QuestionsTest(unittest.TestCase):
         self.assertEqual(prompt_context.series_context(context), {'synopsis': 'A school story', 'episode': 'Ep 1', 'scene_notes': [{'title': 'Classroom scene', 'notes': 'rainy day'}],
                                                                   'notes': [{'kind': 'world', 'title': 'School', 'content': 'a calm school'}]})
         self.assertEqual(prompt_context.series_context({}), {})
+
+
+class IdentityGroundingTest(unittest.TestCase):
+    """EP5_FIXES C3: identity questions name real characters and never doubt a box the person confirmed."""
+
+    def test_grounding(self):
+        from app import consistency_summary as cs
+        identity = cs.identity_evidence({'character_detections': {'detections': [
+            {'position': 'first', 'character_name': 'Mai', 'label_source': 'manual'},
+            {'position': 'first', 'character_name': 'Sakuta', 'label_source': 'auto'}]},
+            'context_items': [{'kind': 'character', 'title': 'Mai'}, {'kind': 'character', 'title': 'Sakuta'}, {'kind': 'character', 'title': 'Unregistered 1'}]})
+        self.assertEqual(identity['cast'], ['Mai', 'Sakuta'])
+        self.assertEqual(identity['first_frame'][1]['confirmed_by'], 'recognition only (unconfirmed)')
+        questions = [
+            {'id': 'q1', 'topic': 'identity', 'character': 'Mai', 'options': [{'id': 'a', 'text': 'Mai'}, {'id': 'b', 'text': 'Sakuta'}], 'recommended': 'a'},
+            {'id': 'q2', 'topic': 'identity', 'character': 'Sakuta', 'recommended': 'b',
+             'options': [{'id': 'a', 'text': 'Kunimi'}, {'id': 'b', 'text': 'Sakuta'}, {'id': 'c', 'text': 'someone else'}]},
+            {'id': 'q3', 'topic': 'emotion', 'character': 'Mai', 'options': [{'id': 'a', 'text': 'calm'}, {'id': 'b', 'text': 'sad'}]}]
+        out = cs.ground_identity(questions, identity)
+        self.assertEqual([q['id'] for q in out], ['q1', 'q2'])
+        self.assertEqual(out[0]['options'], [{'id': 'a', 'text': 'Sakuta'}, {'id': 'b', 'text': 'someone else'}])
+        self.assertEqual(out[0]['recommended'], 'a')
+        self.assertEqual(out[1]['topic'], 'emotion')

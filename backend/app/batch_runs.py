@@ -183,6 +183,35 @@ def plan_voices(conn, ctx):
                           'gives unknown voices to characters when two signals agree; asks you once about the rest')
 
 
+def plan_second_ear(conn, ctx):
+    """EP5_FIXES B3: separate the voices (when not done) and let Whisper re-hear every automatic line on the RTX."""
+    from . import aux_state, second_ear
+    if not aux_state.serves(second_ear.PIPELINE):
+        return settled('off', 'off: no aux worker serves the second ear (Whisper on the RTX)')
+    if worker.pending_jobs(conn, ctx['episode_id'], ('vocals', second_ear.PIPELINE)):
+        return will_run('re-hears the automatic lines with Whisper (already queued)')
+    if _job_done(conn, ctx['episode_id'], second_ear.PIPELINE):
+        return settled('done', 'ran once already; the review agent hears edited lines itself')
+    return will_run('separates the voices if needed, then Whisper re-hears every automatic line (nothing is changed)')
+
+
+def start_second_ear(ctx, step):
+    from . import media, second_ear, vocal_track
+    with _write() as conn:
+        episode = conn.execute('SELECT project_id FROM episodes WHERE id=?', (ctx['episode_id'],)).fetchone()
+        depends = []
+        if vocal_track.state(media.episode_dir(episode['project_id'], ctx['episode_id']))['state'] != 'ready':
+            depends.append(vocal_track.queue(conn, ctx['episode_id']))
+        job_id = second_ear.queue(conn, ctx['episode_id'], depends_on=[job for job in depends if job])
+    return [job for job in (*depends, job_id) if job]
+
+
+def stats_second_ear(conn, ctx, step, jobs):
+    from . import second_ear
+    stats = second_ear.summary(conn, ctx['episode_id'])
+    return stats, f"Whisper heard {_plural(stats['heard'], 'line')}; {stats['differ']} with other words for the review agent"
+
+
 def plan_boxes(conn, ctx):
     cuts = _stage_cuts(conn, ctx)
     if not cuts:
@@ -495,7 +524,7 @@ def stats_boxes(conn, ctx, step, jobs):
             boxes += 1
             if row['character_context_id']:
                 named += 1
-            elif row['label_source'] != 'manual':
+            elif row['label_source'] not in ('manual', 'left'):
                 unnamed += 1
     stats = {'cuts': detected, 'boxes': boxes, 'named': named, 'unnamed': unnamed, 'not_detected': without}
     text = f"{_plural(boxes, 'box', 'boxes')} on {_plural(detected, 'cut')}: {named} named" + (f', {unnamed} without a name' if unnamed else '')
@@ -589,6 +618,7 @@ STEPS = {step.name: step for step in (
     Step('subtitles', 'Read burned-in subtitles', plan_subtitles, start_subtitles, ('subtitle_locate', 'subtitles'), stats_subtitles),
     Step('line_splits', 'Split lines at hard cuts', plan_line_splits, start_line_splits, ('line_splits',), stats_line_splits),
     Step('voices', 'Give voices to characters', plan_voices, start_voices, ('voice_resolver', 'speaker_attribution'), stats_voices),
+    Step('second_ear', 'Hear the lines again (Whisper)', plan_second_ear, start_second_ear, ('vocals', 'second_ear'), stats_second_ear),
     Step('boxes', 'Box and recognize characters', plan_boxes, start_boxes, ('character_detect',), stats_boxes),
     Step('target_frames', 'Find people on the target frames', plan_target_frames, start_target_frames, ('character_detect', 'keyframes'), stats_target_frames),
     Step('cast', 'Settle names and target frames', plan_cast, start_cast, ('character_decisions',), stats_cast),
@@ -599,7 +629,8 @@ STEPS = {step.name: step for step in (
     Step('consistency', 'Consistency review', _evaluate_plan('consistency'), start_consistency, ('consistency_summary',),
          _evaluate_stats(_consistency_done, 'Reviewed')),
 )}
-ORDER = {'prepare': ('media', 'hardcuts', 'missed_cuts', 'transcribe', 'subtitles', 'line_splits', 'voices', 'boxes', 'target_frames', 'cast'),
+ORDER = {'prepare': ('media', 'hardcuts', 'missed_cuts', 'transcribe', 'subtitles', 'line_splits', 'voices', 'second_ear', 'boxes',
+                     'target_frames', 'cast'),
          'prepare_cuts': ('boxes', 'target_frames', 'cast'),
          'evaluate': ('visual', 'beats', 'consistency')}
 

@@ -86,7 +86,7 @@ def _boxes(conn, cut):
         LEFT JOIN context_items i ON i.id=d.character_context_id WHERE d.run_id=? AND d.position='first' ORDER BY d.rowid""", (run['id'],)).fetchall()
     for number, row in enumerate(rows, 1):
         if not row['character_context_id']:
-            if row['label_source'] != 'manual':  # a box the person left unnamed is their decision (HARNESS.md D32)
+            if row['label_source'] not in ('manual', 'left'):  # a box the person (or the reviewer, 'left') left unnamed is their decision (HARNESS.md D32)
                 reasons.append(f'box {number} has no character')
         elif row['label_source'] == 'auto':
             settled, top, lead = strong_match(row['character_context_id'], _loads(row['candidates_json'], []))

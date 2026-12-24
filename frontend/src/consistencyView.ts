@@ -39,7 +39,7 @@ export type Question = {
 export const asked = (questions: Question[]) => questions.filter(question => !question.settled)
 
 /** How a settled correction reads: "the pictures", "the measured keypoints", "the gaze rule". */
-export const settledBy = (basis: string) => ({ picture: 'the pictures', keypoints: 'the measured keypoints', gaze_rule: 'the gaze rule' } as Record<string, string>)[basis] ?? basis.replace(/_/g, ' ')
+export const settledBy = (basis: string) => ({ picture: 'the pictures', keypoints: 'the measured keypoints', gaze_rule: 'the gaze rule', rule: 'the delivery rule' } as Record<string, string>)[basis] ?? basis.replace(/_/g, ' ')
 
 /** One comparison of a stored reading with a picture of the cut (results written by a reviewer that could see). */
 export type VisualCheck = {

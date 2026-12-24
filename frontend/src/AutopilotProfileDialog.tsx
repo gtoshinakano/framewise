@@ -5,7 +5,7 @@ import { api, type ContextItem } from './api'
 import { IconButton, SegmentedControl, Switch } from './EditorUi'
 import {
   addPair, modeOf, modesFor, orderCharacters, RELEVANCE_OPTIONS, relevanceOf, removePair, sameProfile, statText, TOPIC_HELP, UNSURE_OPTIONS,
-  withRelevance, type AutopilotProfile, type ProfileResponse, type WhenUnsure,
+  withRelevance, toggleNarrator, type AutopilotProfile, type ProfileResponse, type WhenUnsure,
 } from './autopilotView'
 
 const heading = 'mb-1 mt-5 text-sm font-semibold'
@@ -106,6 +106,9 @@ export function AutopilotProfileDialog({ projectId, onClose }: { projectId: stri
                 {UNSURE_OPTIONS.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
               </select></label>
           </div>
+          <label className="mt-1.5 flex items-center gap-2 text-[11px]">
+            <input type="checkbox" checked={!!entry.accept_recommended} onChange={event => setTopic({ accept_recommended: event.target.checked })} />
+            Accept the review's recommended answer (undoable; skipped where a picture contradicts it)</label>
         </fieldset>
       })}</div>
 
@@ -115,8 +118,13 @@ export function AutopilotProfileDialog({ projectId, onClose }: { projectId: stri
         <ul className="max-h-72 divide-y divide-[#333945] overflow-y-auto rounded-lg border hairline">{characters.map(item =>
           <li key={item.id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 text-xs">
             <span>{item.title}{item.is_main ? <span className="muted"> · main</span> : null}</span>
-            <SegmentedControl label={`${item.title}: relevance`} value={relevanceOf(draft, item.id)} options={RELEVANCE_OPTIONS}
-              onChange={relevance => change(withRelevance(draft, item.id, relevance))} />
+            <span className="flex items-center gap-3">
+              <label className="flex items-center gap-1 text-[11px]" title="Their lines play over the picture: never flagged as a speaker who is not in the scene">
+                <input type="checkbox" checked={(draft.narrators ?? []).includes(item.id)}
+                  onChange={event => change({ ...draft, narrators: toggleNarrator(draft.narrators, item.id, event.target.checked) })} />Narrator</label>
+              <SegmentedControl label={`${item.title}: relevance`} value={relevanceOf(draft, item.id)} options={RELEVANCE_OPTIONS}
+                onChange={relevance => change(withRelevance(draft, item.id, relevance))} />
+            </span>
           </li>)}
         </ul>}
 

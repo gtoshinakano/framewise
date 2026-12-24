@@ -571,12 +571,13 @@ def _question_view(question):
 
 def apply_answers(conn, *, episode_id, cut_id, result_id, questions, picks, tier, run_id=None, model=None, note=None, escalation_id=None, settled=False):
     """Write one line per pick into the cut's answers and log it as one decision. Picks whose question the user answered
-    meanwhile are skipped. ``pick``: ``{question, option, text?, why?, decider?}``. Returns the decision id or None."""
+    meanwhile are skipped, unless the pick says ``replace`` (an agent changing its own answer: the caller checked who wrote
+    it). ``pick``: ``{question, option, text?, why?, decider?, replace?}``. Returns the decision id or None."""
     before = review_answers.saved_answers(conn, cut_id)
     content, lines = before, []
     for pick in picks:
         question = pick['question']
-        if selection(content, question, questions) is not None:
+        if selection(content, question, questions) is not None and not pick.get('replace'):
             continue
         text = option_text(question, pick['option']) if pick.get('option') else pick.get('text')
         if not text:
@@ -598,6 +599,31 @@ def apply_answers(conn, *, episode_id, cut_id, result_id, questions, picks, tier
                                                       else f"Answered {len(lines)} review question(s) ({', '.join(topics)}; {agreed} recommended) [{tier}]"))
 
 
+def contradictions(content, keys=('character', 'picture', 'claim')):
+    """EP5_FIXES C4: the picture contradictions of a review that no question covers. A contradiction about a character the
+    review asked (or settled) something about is that question's business, open or answered, and is not listed again."""
+    content = content if isinstance(content, dict) else {}
+    covered = {str(question.get('character') or '').casefold() for question in content.get('questions') or []
+               if isinstance(question, dict) and question.get('character')}
+    return [{key: item.get(key) for key in keys} for item in content.get('visual_check') or []
+            if isinstance(item, dict) and item.get('verdict') == 'contradicts' and str(item.get('character') or '').casefold() not in covered]
+
+
+def written_by_agent(conn, cut_id, question, answers, questions):
+    """True when the cut's current answer to ``question`` is the text an agent's live decision wrote (not the person's)."""
+    found = selection(answers, question, questions)
+    if found is None:
+        return False
+    current = option_text(question, found['option']) if found['option'] else found['custom']
+    for row in conn.execute("""SELECT after_json FROM agent_decisions WHERE cut_id=? AND kind=? AND undone_at IS NULL AND overridden_at IS NULL
+            ORDER BY created_at DESC, rowid DESC""", (cut_id, KIND)):
+        for line in (json.loads(row['after_json'] or '{}').get('lines') or []):
+            if (line.get('topic'), line.get('character') or '') == (question.get('topic'), question.get('character') or ''):
+                # the newest agent line for this question decides: the person may have put back an older answer
+                return _norm(line.get('text') or '') == _norm(current or '')
+    return False
+
+
 def apply_settled(conn, *, episode_id, cut_id, result_id, questions, model=None):
     """Write the corrections the consistency reviewer settled itself (pose, gaze, state, position: questions with
     ``settled``) into the cut's answers, in the transaction that saves the review. One undoable decision; a correction
@@ -609,6 +635,34 @@ def apply_settled(conn, *, episode_id, cut_id, result_id, questions, model=None)
         return None
     return apply_answers(conn, episode_id=episode_id, cut_id=cut_id, result_id=result_id, questions=questions, picks=picks, tier='local', model=model,
                          note='settled by the consistency review', settled=True)
+
+
+def apply_accepted(conn, *, episode_id, cut_id, result_id, content, model=None):
+    """EP5_FIXES D1 (HARNESS D39, reverses D35's "emotions always asked"): in a topic whose profile entry says
+    ``accept_recommended`` (emotion by default) the review's recommended option is saved as the answer, in the review's
+    own transaction, one undoable decision of tier ``rules``. Skipped for a question without a recommendation or one the
+    saved answers already cover. A picture contradiction about the character does not hold it (Ep 6: 27 of 65 emotions
+    were held for a pose or mouth contradiction while the recommendation already followed the pictures, as the review
+    prompt asks)."""
+    from . import autopilot_profile
+    content = content if isinstance(content, dict) else {}
+    questions = content.get('questions') if isinstance(content.get('questions'), list) else []
+    try:
+        topics = autopilot_profile.profile_for(conn, episode_id).get('topics') or {}
+    except (KeyError, ValueError, TypeError):
+        return None
+    picks = []
+    for question in asked(questions):
+        topic = question.get('topic') or 'other'
+        if not (topics.get(topic) or {}).get('accept_recommended') or not question.get('recommended'):
+            continue
+        if option_text(question, question['recommended']) is None:
+            continue
+        picks.append({'question': question, 'option': question['recommended'], 'why': f'{topic}: the profile accepts the recommended answer'})
+    if not picks:
+        return None
+    return apply_answers(conn, episode_id=episode_id, cut_id=cut_id, result_id=result_id, questions=questions, picks=picks, tier='rules',
+                         model=model, note='accepted by the Autopilot profile')
 
 
 def undo(conn, decision):

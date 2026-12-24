@@ -511,6 +511,30 @@ def process(job_id, owner, runtime):
         runtime.inputs.pop(job_id, None)
 
 
+TINY_FILL = float(os.environ.get('TARGET_TINY_FILL', '0.12'))  # EP5_FIXES D3: box height share below which nobody can be told apart
+
+
+def ignore_tiny(conn, cut_id, frames, slots, stored):
+    """EP5_FIXES D3: a colour the tracker opened in this run (``appeared``), unnamed and never set by the person, whose
+    every box stays below ``TINY_FILL`` of the frame height is a background figure: ignored with ``label_source='rule'``.
+    The person's Restore (a ``restore`` correction on the cut) turns the rule off for that cut. Returns the slot numbers."""
+    if conn.execute("SELECT 1 FROM target_corrections WHERE cut_id=? AND action='restore'", (cut_id,)).fetchone():
+        return []
+    heights = {frame['ordinal']: (frame.get('image_size') or [0, 0])[1] for frame in frames}
+    fills = {}
+    for ordinal, number, box, _ in stored:
+        if heights.get(ordinal):
+            fills.setdefault(number, []).append(max(0.0, box[3] - box[1]) / heights[ordinal])
+    ignored = []
+    for slot in slots:
+        if slot.origin != 'appeared' or slot.character_id or slot.label_source or slot.ignored or not fills.get(slot.number):
+            continue
+        if max(fills[slot.number]) < TINY_FILL:
+            slot.ignored, slot.label_source = True, 'rule'
+            ignored.append(slot.number)
+    return ignored
+
+
 def _save(inputs, frames, slots, stored, renumbered, revision, mirror_ordinal, candidates, locked):
     from . import anime_models
     job = inputs.job
@@ -542,11 +566,12 @@ def _save(inputs, frames, slots, stored, renumbered, revision, mirror_ordinal, c
                          frames_json,candidates_json,cast_locked,review_version) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)''',
                          (run_id, cut['id'], key, cut['start_time'], cut['end_time'], job['id'], anime_models.ANIREF_MODEL_ID, revision, *values))
         numbers = set()
+        tiny = ignore_tiny(conn, cut['id'], frames, slots, stored)
         for slot in sorted(slots, key=lambda item: item.number):
             character_id = slot.character_id
             if character_id and not conn.execute("SELECT 1 FROM context_items WHERE id=? AND project_id=? AND kind='character'", (character_id, episode['project_id'])).fetchone():
                 character_id = None
-            label_source = slot.label_source if character_id or slot.label_source == 'manual' else None
+            label_source = slot.label_source if character_id or slot.label_source in ('manual', 'rule') else None
             conn.execute('''INSERT INTO target_slots(run_id,slot,origin,character_context_id,label_source,ignored,first_detection_id)
                             VALUES (?,?,?,?,?,?,?)''', (run_id, slot.number, slot.origin, character_id, label_source, int(slot.ignored), slot.first_detection_id))
             numbers.add(slot.number)
@@ -558,7 +583,7 @@ def _save(inputs, frames, slots, stored, renumbered, revision, mirror_ordinal, c
         provenance = {'fingerprint': inputs.stamp, 'selection_key': key, 'opening_boxes': [box['id'] for box in inputs.data['boxes']],
                       'opening': opening_signature(inputs.data['boxes']), 'opening_layout': opening_layout(inputs.data['boxes']),
                       'target_box_ids': [box['id'] for box in inputs.data['target_boxes']], 'cast_locked': locked,
-                      'exemplars': [row['id'] for row in inputs.data['gallery'][0]]}
+                      'exemplars': [row['id'] for row in inputs.data['gallery'][0]], **({'ignored_tiny': tiny} if tiny else {})}
         conn.execute('UPDATE target_detection_runs SET input_json=? WHERE id=?', (json.dumps(provenance), run_id))
         conn.execute('UPDATE jobs SET input_json=? WHERE id=?', (json.dumps(provenance), job['id']))
         anime_bulk.finish(conn, job)

@@ -73,3 +73,12 @@ TEXT_JOB_CONCURRENCY=4     # one slot stays reserved for chat, so 3 text jobs at
 ```
 
 Raise `QWEN4_CONTEXT_SIZE` together with `QWEN4_SLOTS`, because `text_context_limit` divides one by the other. Radiance measured 340 tok/s for one request and 665 tok/s in total for four. Eight at once was **not measured**, and no full visual job has run with these values yet. The keyframe stage still works on one cut at a time (`keyframe_analysis.stage`), so `KEYFRAME_PARALLEL` above 4 gains nothing. **When rolling back to Magnitude**, set `QWEN4_SLOTS=4`, `QWEN4_CONTEXT_SIZE=131072`, `FRAME_PARALLEL=4`, `KEYFRAME_PARALLEL=2`, `SUBTITLE_READ_PARALLEL=4`, `TEXT_JOB_CONCURRENCY=2` and recreate the inference worker.
+
+## Text beside picture work (2026-12-24, EP5_FIXES A2)
+
+On the standalone server a visual job no longer keeps text off it: `local_text_runtime.gpu_work_needed` holds the
+device only for a job whose kind really needs it (`Kind.needs_device`), so text lanes and chat keep running while a
+visual batch runs. A visual stage then leaves one slot per running or queued text job (`text_reserve`, at most
+`TEXT_JOB_CONCURRENCY`, so 4 of Radiance's 8) and never drops below two picture requests (`clamp_parallel`). On Ep 5 a
+visual batch held text jobs (beats, reviews, Cut summaries) for its whole length; with these settings they run beside it.
+Throughput on Ep 6 is to be measured in the live run (HARNESS.md progress log).

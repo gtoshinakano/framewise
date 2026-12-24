@@ -157,6 +157,15 @@ def set_cast_lock(cut_id: str, body: CastLock):
     return {'locked': body.locked}
 
 
+def _nobody_named(conn, run_id, slot):
+    """EP5_FIXES A4 (2026-12-24): a colour with no name and no box the person drew (a hand, legs, a far figure, a photo)
+    never reached the keyframe roster, which lists only named colours (``keyframe_analysis.target_roster``), and nothing
+    downstream reads it: hiding or restoring it stales nothing."""
+    if slot['character_context_id']:
+        return False
+    return not conn.execute("SELECT 1 FROM target_detections WHERE run_id=? AND slot=? AND source='manual'", (run_id, slot['slot'])).fetchone()
+
+
 def _slots(conn, run_id):
     return {row['slot']: dict(row) for row in conn.execute('SELECT * FROM target_slots WHERE run_id=? ORDER BY slot', (run_id,))}
 
@@ -231,7 +240,8 @@ def ignore_slot_in(conn, run_id: str, slot: int, body: SlotIgnored):
     if not source:
         raise HTTPException(404, 'Slot not found')
     if bool(source['ignored']) != body.ignored:
-        _people_changed(conn, run)
+        if not _nobody_named(conn, run_id, source):
+            _people_changed(conn, run)
         boxes = [target_reviews.box_row(row) for row in conn.execute('SELECT * FROM target_detections WHERE run_id=? AND slot=?', (run_id, slot))]
         conn.execute('UPDATE target_slots SET ignored=? WHERE run_id=? AND slot=?', (body.ignored, run_id, slot))
         target_reviews.record(conn, run, 'ignore' if body.ignored else 'restore', boxes if body.ignored else (),

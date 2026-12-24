@@ -18,7 +18,7 @@ CUT_FLAGS = """EXISTS(SELECT 1 FROM analysis_results a WHERE a.cut_id=c.id AND a
         EXISTS(SELECT 1 FROM analysis_results a WHERE a.cut_id=c.id AND a.title='Cut summary' AND a.superseded_by IS NULL) AS has_summary,
         EXISTS(SELECT 1 FROM character_detections d WHERE d.position='first' AND d.run_id=(SELECT r.id FROM character_detection_runs r WHERE r.cut_id=c.id ORDER BY r.rowid DESC LIMIT 1)) AS has_boxes,
         EXISTS(SELECT 1 FROM character_detections d WHERE d.position='first' AND d.character_context_id IS NOT NULL AND d.run_id=(SELECT r.id FROM character_detection_runs r WHERE r.cut_id=c.id ORDER BY r.rowid DESC LIMIT 1)) AS has_characters,
-        EXISTS(SELECT 1 FROM character_detections d WHERE d.position='first' AND d.character_context_id IS NULL AND COALESCE(d.label_source,'')<>'manual' AND d.run_id=(SELECT r.id FROM character_detection_runs r WHERE r.cut_id=c.id ORDER BY r.rowid DESC LIMIT 1)) AS has_unlabeled_boxes,
+        EXISTS(SELECT 1 FROM character_detections d WHERE d.position='first' AND d.character_context_id IS NULL AND COALESCE(d.label_source,'') NOT IN ('manual','left') AND d.run_id=(SELECT r.id FROM character_detection_runs r WHERE r.cut_id=c.id ORDER BY r.rowid DESC LIMIT 1)) AS has_unlabeled_boxes,
         EXISTS(SELECT 1 FROM target_detections t JOIN target_slots s ON s.run_id=t.run_id AND s.slot=t.slot WHERE s.ignored=0
                AND t.run_id=(SELECT r.id FROM target_detection_runs r WHERE r.cut_id=c.id AND r.cut_start=c.start_time AND r.cut_end=c.end_time ORDER BY r.rowid DESC LIMIT 1)) AS has_target_boxes,
         EXISTS(SELECT 1 FROM target_detections t JOIN target_slots s ON s.run_id=t.run_id AND s.slot=t.slot WHERE s.character_context_id IS NULL AND COALESCE(s.label_source,'')<>'manual' AND s.ignored=0
@@ -86,8 +86,7 @@ def _consistency(conn, cut_id):
     # corrections are written in the same transaction as the review).
     saved_since = bool(answers and text.strip() and answers['updated_at'] >= row['created_at'] and not review_decisions.agent_wrote(conn, cut_id, text))
     answered = not open_questions or saved_since
-    contradictions = [{'character': item.get('character'), 'picture': item.get('picture'), 'claim': item.get('claim')}
-                      for item in content.get('visual_check') or [] if isinstance(item, dict) and item.get('verdict') == 'contradicts']
+    contradictions = review_decisions.contradictions(content)
     draft = bool(conn.execute('SELECT 1 FROM cut_review_drafts WHERE cut_id=?', (cut_id,)).fetchone())
     return {'questions': len(open_questions) if not answered else 0, 'answered': answered, 'draft': draft, 'contradictions': contradictions}
 
@@ -163,7 +162,7 @@ def report(conn, episode_id, from_cut=None, to_cut=None):
                 checks['no_boxes'].append(number)
             if cut['has_unlabeled_boxes']:
                 unlabeled = conn.execute("""SELECT COUNT(*) FROM character_detections WHERE position='first' AND character_context_id IS NULL
-                    AND COALESCE(label_source,'')<>'manual'
+                    AND COALESCE(label_source,'') NOT IN ('manual','left')
                     AND run_id=(SELECT id FROM character_detection_runs WHERE cut_id=? ORDER BY rowid DESC LIMIT 1)""", (cut['id'],)).fetchone()[0]
                 gates['first_frame'].append({'cut': number, 'cut_id': cut['id'], 'unlabeled_boxes': unlabeled})
             auto = conn.execute("""SELECT COUNT(*) FROM character_detections WHERE position='first' AND label_source='auto'

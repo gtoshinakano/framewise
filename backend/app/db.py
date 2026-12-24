@@ -581,9 +581,13 @@ def init_db():
         point_detect.init_schema(db)
         from . import pose_service
         pose_service.init_schema(db)
-        from . import aux_state, subtitle_locate
+        from . import aux_state, second_ear, subtitle_locate
         aux_state.init_schema(db)
         subtitle_locate.init_schema(db)
+        second_ear.init_schema(db)
+        if "active_at" not in {row["name"] for row in db.execute("PRAGMA table_info(agent_runs)")}:
+            # EP5_FIXES B4: the last time a review agent run applied something; a running run active in the last minutes owns its cuts
+            db.execute("ALTER TABLE agent_runs ADD COLUMN active_at TEXT")
         if "reviewer" not in {row["name"] for row in db.execute("PRAGMA table_info(agent_escalations)")}:
             # Who answers an escalation next: 'claude' (the second reviewer, HARNESS.md tier 2) or 'human' (the inbox).
             db.execute("ALTER TABLE agent_escalations ADD COLUMN reviewer TEXT NOT NULL DEFAULT 'human'")
@@ -918,7 +922,54 @@ def init_db():
                 db.execute(f"UPDATE {table} SET stale_reason=NULL WHERE stale_reason='Episode subtitles changed'")
             db.execute("INSERT INTO app_flags(name) VALUES ('prep-flags-cleanup-v1')")
         add_reviewer_tier(db)
+        follow_opening(db)
         db.commit()
+
+
+def follow_opening(conn):
+    """2026-12-24 (EP5_FIXES A1): a first-frame box's name and place follow to the Target-frames colour that mirrors it.
+
+    Triggers, so every writer (the person, the agents, recognition, undo) carries the change in its own transaction. Only
+    the cut's latest Target run of the current boundaries moves. A colour the person named stays theirs, unless their name
+    was the box's old name (then it was the mirror of that box and follows it). Nothing is made stale here:
+    ``structured_results.opening_box_edited`` already decides that for the first-frame edit itself."""
+    current_run = """(SELECT r.id FROM target_detection_runs r JOIN cuts c ON c.id=r.cut_id
+                      WHERE r.cut_id=(SELECT cut_id FROM character_detection_runs WHERE id=NEW.run_id)
+                        AND r.cut_start=c.start_time AND r.cut_end=c.end_time ORDER BY r.rowid DESC LIMIT 1)"""
+    conn.execute('DROP TRIGGER IF EXISTS target_slot_follows_opening')
+    conn.execute(f"""CREATE TRIGGER target_slot_follows_opening AFTER UPDATE OF character_context_id ON character_detections
+    WHEN NEW.position='first' AND NEW.character_context_id IS NOT OLD.character_context_id
+    BEGIN
+        UPDATE target_slots SET character_context_id=NEW.character_context_id,
+            label_source=CASE WHEN label_source='manual' THEN 'manual'
+                              WHEN NEW.character_context_id IS NULL THEN NULL ELSE 'inherited' END
+        WHERE first_detection_id=NEW.id AND origin='first_frame'
+          AND (COALESCE(label_source,'')!='manual' OR character_context_id IS OLD.character_context_id)
+          AND run_id={current_run};
+    END""")
+    conn.execute('DROP TRIGGER IF EXISTS target_mirror_follows_opening')
+    conn.execute(f"""CREATE TRIGGER target_mirror_follows_opening AFTER UPDATE OF box_json ON character_detections
+    WHEN NEW.position='first' AND NEW.box_json IS NOT OLD.box_json
+    BEGIN
+        UPDATE target_detections SET box_json=NEW.box_json
+        WHERE run_id={current_run}
+          AND slot=(SELECT s.slot FROM target_slots s WHERE s.run_id=target_detections.run_id AND s.first_detection_id=NEW.id)
+          AND frame_ordinal IN (SELECT json_extract(f.value,'$.ordinal') FROM target_detection_runs fr, json_each(fr.frames_json) f
+                                WHERE fr.id=target_detections.run_id AND json_extract(f.value,'$.mirror'));
+    END""")
+    # A deleted first-frame box leaves the mirror too (Ep6 cuts 56/59: a wrongly named child was unboxed on the first
+    # frame, yet F1 kept the box and its colour kept the name). Its colour stays with its boxes on the later frames.
+    old_run = current_run.replace('NEW.run_id', 'OLD.run_id')
+    conn.execute('DROP TRIGGER IF EXISTS target_mirror_follows_opening_delete')
+    conn.execute(f"""CREATE TRIGGER target_mirror_follows_opening_delete AFTER DELETE ON character_detections
+    WHEN OLD.position='first'
+    BEGIN
+        DELETE FROM target_detections
+        WHERE run_id={old_run}
+          AND slot=(SELECT s.slot FROM target_slots s WHERE s.run_id=target_detections.run_id AND s.first_detection_id=OLD.id)
+          AND frame_ordinal IN (SELECT json_extract(f.value,'$.ordinal') FROM target_detection_runs fr, json_each(fr.frames_json) f
+                                WHERE fr.id=target_detections.run_id AND json_extract(f.value,'$.mirror'));
+    END""")
 
 
 def add_reviewer_tier(conn):

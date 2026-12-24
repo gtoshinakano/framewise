@@ -4,7 +4,8 @@
 # the Cut summary of cuts 1 to 43"). An optional first message starts the conversation:
 #   scripts/review-agent/chat.sh                      # then type: work on episode 3 of SBY
 #   scripts/review-agent/chat.sh "Work on Episode 3 of Seishun Buta Yarou"
-# Environment: FW_AGENT_MODEL (default: the global omp's default model), FW_THINKING (default off). Changes are undoable
+# Environment: FW_AGENT_MODEL (default: the global omp's default model), FW_THINKING (default off), FW_CUTS (a cut range such
+# as 2-60: the session owns only those cuts, so two agents can work one episode side by side; EP5_FIXES B4). Changes are undoable
 # agent decisions (tier reviewer) under one session run per episode; see docs/review-agent.md "Working with the person".
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -20,6 +21,11 @@ MODEL=${FW_AGENT_MODEL:-$(cd / && omp --profile framewise-review config get mode
 FW_AGENT_MODEL=$(printf '%s' "${MODEL#*/}" | sed -E 's/:(off|minimal|low|medium|high|xhigh|max|auto)$//')
 export FW_AGENT_MODEL
 cd "$REPO"
+if [ -n "${FW_CUTS:-}" ]; then
+  RANGE=$(mktemp)
+  printf 'Your cuts are %s. Pass cuts: "%s" to framewise_focus, and work only on those cuts; another agent owns the rest.\n' "$FW_CUTS" "$FW_CUTS" > "$RANGE"
+  set -- --append-system-prompt "$RANGE" "$@"
+fi
 set -- --profile framewise-review --model "$MODEL" --thinking "${FW_THINKING:-off}" --only-mcp framewise-review --no-lsp \
   --tools read --append-system-prompt "$HERE/omp/REVIEWER.md" "$@"
 exec omp "$@"

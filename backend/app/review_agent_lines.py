@@ -40,88 +40,7 @@ CONFUSABLE = 0.65        # samples of two characters this similar can make the t
 
 # --- whose line, which language ----------------------------------------------------------------------------------------
 
-def by_person(line):
-    """True when the person touched the line (its words, times or speaker): the agent leaves it exactly as it is."""
-    def value(key):
-        try:
-            return line[key]
-        except (KeyError, IndexError):
-            return None
-    return (value('origin') or 'model') != 'model' or (value('speaker_source') or '') == 'manual'
-
-
-def person_sql(alias=''):
-    """``by_person`` as an SQL condition."""
-    a = f'{alias}.' if alias else ''
-    return f"(COALESCE({a}origin,'model')<>'model' OR COALESCE({a}speaker_source,'')='manual')"
-
-
-def _kind(char):
-    if '぀' <= char <= 'ヿ' or char in 'ー々〆ヶ':
-        return 'kana'
-    if '㐀' <= char <= '鿿' or '豈' <= char <= '﫿':
-        return 'han'
-    if '가' <= char <= '힯' or 'ᄀ' <= char <= 'ᇿ':
-        return 'hangul'
-    if char.isascii() and char.isalpha():
-        return 'latin'
-    if char.isalpha():
-        return 'other'
-    return None
-
-
-def script_counts(text):
-    counts = {}
-    for char in text or '':
-        kind = _kind(char)
-        if kind:
-            counts[kind] = counts.get(kind, 0) + 1
-    return counts
-
-
-def language_of(counts):
-    """The language a set of characters is written in, as far as the script tells: Japanese (any kana), Korean, Chinese
-    (han without kana), Latin (English or romaji: the script cannot tell them apart), else None."""
-    if not counts:
-        return None
-    total = sum(counts.values())
-    if counts.get('kana', 0) / total >= 0.05 or (counts.get('kana') and counts.get('han')):
-        return 'Japanese'
-    if counts.get('hangul', 0) / total >= 0.3:
-        return 'Korean'
-    if counts.get('han', 0) / total >= 0.5:
-        return 'Chinese'
-    if counts.get('latin', 0) / total >= 0.5:
-        return 'Latin'
-    return None
-
-
-def spoken_language(conn, episode_id):
-    """The language the episode is spoken in, from the script of its automatic lines (the recogniser writes most lines in
-    the spoken language even when it translates some): ``{language, share, lines}``."""
-    totals, lines = {}, 0
-    for (text,) in conn.execute("SELECT text FROM transcript_segments WHERE episode_id=? AND superseded_by IS NULL AND deleted=0", (episode_id,)):
-        language = language_of(script_counts(text))
-        if language:
-            totals[language] = totals.get(language, 0) + 1
-            lines += 1
-    if not lines:
-        return {'language': None, 'share': 0.0, 'lines': 0}
-    language, count = max(totals.items(), key=lambda item: item[1])
-    return {'language': None if language == 'Latin' else language, 'share': round(count / lines, 2), 'lines': lines}
-
-
-def foreign(text, language):
-    """True when a line is written in another script than the spoken language (English or romaji in a Japanese episode)."""
-    if not language:
-        return False
-    counts = script_counts(text)
-    written = language_of(counts)
-    if written is None or written == language:
-        return False
-    if written == 'Latin':
-        return counts.get('latin', 0) >= 2
-    return not (language == 'Japanese' and written == 'Chinese')  # a Japanese line can be all kanji
+from .line_reading import (by_person, person_sql, _kind, script_counts, language_of, spoken_language, CHINESE_ONLY, chinese_only, foreign, MISSED_DB, MISSED_MIN, MISSED_JOIN, MISSED_SLACK, _ranges, voice_without_line)  # noqa: F401 (moved there for the aux worker, EP5_FIXES B3)
 
 
 def flags(line, language):
@@ -176,55 +95,6 @@ def transcript_report(conn, episode_id, numbers=None):
 
 # --- voice that no line covers (missed lines) ------------------------------------------------------------------------------
 
-MISSED_DB = -40.0       # a frame of the voice track louder than this is voice (RMS; the track sits near -88 dB in silence)
-MISSED_MIN = 0.35       # seconds of voice, at least, to count as a missed line
-MISSED_JOIN = 0.25      # voiced parts closer than this are one stretch
-MISSED_SLACK = 0.15     # voice this close to a line's edge belongs to the line
-
-
-def _ranges(conn, episode_id):
-    """The episode's opening/ending/repeat audio ranges: their voices are songs or a repeat, never lines to add."""
-    return [(row[0], row[1]) for row in conn.execute(
-        'SELECT start_time,end_time FROM episode_audio_ranges WHERE episode_id=? AND suppressed=0', (episode_id,))]
-
-
-def voice_without_line(conn, episode_id, start, end, lines=None):
-    """Stretches of the voice track in [start, end) that no current line covers (the waveform's amber marks):
-    ``[{start, end, seconds, peak_db}]`` in episode seconds; [] without a voice track."""
-    import numpy as np
-    from . import line_padding
-    track = line_padding.track_for(conn, episode_id)
-    if not track or end - start < MISSED_MIN:
-        return []
-    env = line_padding.envelope(track, start, end)
-    if lines is None:
-        lines = ra.current_lines(conn, episode_id, start - 1, end + 1)
-    frame = line_padding.FRAME
-    times = start + (np.arange(len(env)) + 0.5) * frame
-    covered = np.zeros(len(env), dtype=bool)
-    for line in lines:
-        covered |= (times >= line['start_time'] - MISSED_SLACK) & (times <= line['end_time'] + MISSED_SLACK)
-    for a, b in _ranges(conn, episode_id):
-        covered |= (times >= a) & (times <= b)
-    voiced = (env > MISSED_DB) & ~covered
-    found, current = [], None
-    for index in np.flatnonzero(voiced):
-        t = start + index * frame
-        if current and t - current[1] <= MISSED_JOIN:
-            current[1] = t + frame
-        else:
-            if current:
-                found.append(current)
-            current = [t, t + frame]
-    if current:
-        found.append(current)
-    out = []
-    for a, b in found:
-        if b - a < MISSED_MIN:
-            continue
-        i0, i1 = int((a - start) / frame), int((b - start) / frame)
-        out.append({'start': round(a, 2), 'end': round(b, 2), 'seconds': round(b - a, 2), 'peak_db': round(float(env[i0:i1].max()), 1)})
-    return out
 
 
 def lines_to_fix(conn, episode_id, start, end, language):
@@ -582,14 +452,30 @@ def _t(cut, moment):
     return f'{moment - cut["start_time"]:.2f}s'
 
 
-def checked_print(conn, episode_id, cut, lines=None):
-    """What the agent saw when it checked a cut's lines: the current line ids and the voice stretches no line covers.
-    Any edit (a new revision id) or a new stretch changes it, so the cut is checked again."""
+def checked_print(conn, episode_id, cut, lines=None, *, legacy=False):
+    """What the agent saw when it checked a cut's lines: each line's words and times and the voice stretches no line
+    covers. A change of words or times or a new stretch changes it, so the cut is checked again; a speaker given in the
+    speakers stage does not (Ep 6 cut 52: naming who says お put the cut back in the lines stage). ``legacy`` is the print
+    of checks made before that, from the line revision ids (``is_checked`` accepts both)."""
     import hashlib
     lines = ra.current_lines(conn, episode_id, cut['start_time'], cut['end_time']) if lines is None else lines
     missed = voice_without_line(conn, episode_id, cut['start_time'], cut['end_time'], lines)
-    text = '|'.join(sorted(line['id'] for line in lines)) + '#' + '|'.join(f"{p['start']:.1f}-{p['end']:.1f}" for p in missed)
+    key = (lambda line: line['id']) if legacy else (lambda line: f"{line['start_time']:.2f}-{line['end_time']:.2f}:{line['text']}")
+    text = '|'.join(sorted(key(line) for line in lines)) + '#' + '|'.join(f"{p['start']:.1f}-{p['end']:.1f}" for p in missed)
+    from . import second_ear
+    hearings = [(key(line), (second_ear.hearing(conn, line) or {}).get('heard')) for line in lines]
+    if any(heard is not None for _, heard in hearings):
+        # EP5_FIXES B3: a new hearing (the second ear ran after the check) puts the cut back on the list
+        text += '#' + '|'.join(f'{name}:{heard}' for name, heard in sorted(hearings) if heard is not None)
     return hashlib.sha1(text.encode()).hexdigest()[:16]
+
+
+def is_checked(conn, episode_id, cut, lines=None):
+    """The cut's lines are as the agent last checked them (by words and times, or by the older revision-id print)."""
+    checked = last_checked(conn, cut['id'])
+    if not checked:
+        return False
+    return checked in (checked_print(conn, episode_id, cut, lines), checked_print(conn, episode_id, cut, lines, legacy=True))
 
 
 def last_checked(conn, cut_id):
@@ -605,8 +491,31 @@ def _checked(conn, ctx, action, lines):
         raise ra.Refused('Say in "why" what you checked (e.g. "「何？」 is a real short word; the 0.5 s stretch is a breath")')
     cut = ctx['cut']
     stamp = checked_print(conn, cut['episode_id'], cut, lines)
-    return ra._log(conn, ctx, kind=KIND_LINES_CHECKED, table='cuts', target=cut['id'], before={}, after={'print': stamp},
-                   why=action.get('why'), summary=f"Lines of cut {cut['cut_index'] + 1} checked: {str(action.get('why'))[:200]}")
+    decision = ra._log(conn, ctx, kind=KIND_LINES_CHECKED, table='cuts', target=cut['id'], before={}, after={'print': stamp},
+                       why=action.get('why'), summary=f"Lines of cut {cut['cut_index'] + 1} checked: {str(action.get('why'))[:200]}")
+    # one line across a montage of short cuts (Ep 6 cuts 10-18: a 14 s laugh over nine cuts) was nine worklist items, each
+    # heard again: a cut whose lines are all among the lines just checked, with no voice stretch of its own, is checked too
+    lines = ra.current_lines(conn, cut['episode_id'], cut['start_time'], cut['end_time']) if lines is None else lines
+    ids = {line['id'] for line in lines}
+    if ids:
+        start, end = min(line['start_time'] for line in lines), max(line['end_time'] for line in lines)
+        for other in conn.execute("""SELECT * FROM cuts WHERE episode_id=? AND cut_index>=0 AND id<>? AND end_time>? AND start_time<?
+                ORDER BY cut_index""", (cut['episode_id'], cut['id'], start, end)).fetchall():
+            try:
+                ra.check_owner(conn, other, ctx['run_id'])  # never across into another agent's cuts
+            except ra.Refused:
+                continue
+            theirs = ra.current_lines(conn, cut['episode_id'], other['start_time'], other['end_time'])
+            if not theirs or not {line['id'] for line in theirs} <= ids:
+                continue
+            if voice_without_line(conn, cut['episode_id'], other['start_time'], other['end_time'], theirs):
+                continue
+            print_ = checked_print(conn, cut['episode_id'], other, theirs)
+            if is_checked(conn, cut['episode_id'], other, theirs):
+                continue
+            ra._log(conn, {**ctx, 'cut': other}, kind=KIND_LINES_CHECKED, table='cuts', target=other['id'], before={}, after={'print': print_},
+                    why=action.get('why'), summary=f"Lines of cut {other['cut_index'] + 1} checked with cut {cut['cut_index'] + 1}: the same line")
+    return decision
 
 
 agent_log.UNDO_KINDS[KIND_LINES_CHECKED] = lambda conn, decision: None  # only a note: undoing it puts the cut back on the list

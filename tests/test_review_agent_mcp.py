@@ -124,3 +124,134 @@ class SessionGuardsTest(Session):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ErgonomicsTest(Session):
+    """EP5_FIXES E3/E5: a blocked action never holds back the others; a malformed merge is explained."""
+
+    def test_blocked_actions_go_back_and_the_rest_apply(self):
+        mcp.STATE.update(run_id='run', seen={}, refusals={})
+        sent = []
+        ok = {'do': 'confirm', 'box': 'B1', 'why': 'right'}
+        bad = {'do': 'name', 'box': 'B2', 'character': 'Mai', 'why': 'looks like her'}
+        with mock.patch.object(mcp, 'cut_id', return_value='c1'), \
+                mock.patch.object(mcp, '_identity_check', side_effect=lambda cut, surface, actions: [{'action': bad, 'reason': 'compare first'}] if bad in actions else []), \
+                mock.patch.object(mcp, '_two_people_check', return_value=[]), mock.patch.object(mcp, '_split_check', return_value=[]), \
+                mock.patch.object(mcp, '_duplicate_check', return_value=[]), mock.patch.object(mcp, '_target_remove_check', return_value=[]), \
+                mock.patch.object(mcp, 'api', side_effect=lambda method, path, body=None, **kw: sent.append(body) or
+                                  {'applied': [{'action': a} for a in body['actions']], 'refused': [], 'now': {'boxes': []}}):
+            result = mcp.tool_apply({'cut': 1, 'surface': 'characters', 'actions': [ok, bad]})
+        self.assertEqual(sent[0]['actions'], [ok])
+        self.assertEqual([r['reason'] for r in result['refused']], ['compare first'])
+        self.assertIn('now', result)
+
+    def test_a_malformed_merge_is_explained(self):
+        mcp.STATE.update(batch={'stage': 'targets', 'episode': 'e', 'items': {1: {'cut': 3, 'key': 'k', 'flagged': []}}}, decided={})
+        with mock.patch.object(mcp, '_apply_on', return_value={'applied': [], 'refused': []}), mock.patch.object(mcp, '_skipped', return_value=set()):
+            answer = mcp.tool_decide({'decisions': [{'item': 1, 'merge': [{'colour': 3, 'into': 1}, 'x'], 'why': 'same girl'}]})
+        notes = [entry.get('note') for entry in answer['left']]
+        self.assertTrue(any('not understood' in (note or '') for note in notes), answer)
+
+    def test_frames_stay_open_when_a_fix_of_the_cut_is_refused(self):
+        # Ep 6 cut 40: Marika's promotes were refused, yet frames_ok marked the frames right and the item left the worklist
+        mcp.STATE.update(batch={'stage': 'targets', 'episode': 'e', 'items': {1: {'cut': 40, 'key': 'k40', 'flagged': ['F2']}}}, decided={})
+        sent, skipped = [], set()
+
+        def apply_on(cut, surface, actions):
+            sent.append([a['do'] for a in actions])
+            return {'applied': [], 'refused': [{'action': a, 'reason': 'no colour 3'} for a in actions if a['do'] == 'promote']}
+        with mock.patch.object(mcp, '_apply_on', side_effect=apply_on), mock.patch.object(mcp, '_skipped', return_value=skipped), \
+                mock.patch.object(mcp, '_unboxed_people', return_value=None):
+            answer = mcp.tool_decide({'decisions': [{'item': 1, 'actions': [{'do': 'promote', 'frame': 'F2', 'candidate': 'x', 'colour': 3}],
+                                                     'frames_ok': 'all', 'why': 'Marika walks in on F2'}]})
+        self.assertEqual(sent, [['promote']])
+        self.assertNotIn('k40', skipped)
+        self.assertTrue(any('not marked right' in (entry.get('note') or '') for entry in answer['left']), answer)
+
+    def test_a_session_marks_itself_active_at_most_once_a_minute(self):
+        mcp.STATE.update(mode='session', run_id='r1', alive_at=0)
+        with mock.patch.object(mcp, 'api') as api:
+            mcp._keep_alive()
+            mcp._keep_alive()
+        self.assertEqual(api.call_args_list, [mock.call('POST', '/api/agent-runs/r1/active')])
+        mcp.STATE.update(mode='block', alive_at=0)
+        with mock.patch.object(mcp, 'api') as api:
+            mcp._keep_alive()
+        api.assert_not_called()
+
+    def test_whisper_loops_are_shortened_before_the_model_reads_them(self):
+        # Ep 6 cut 65: about 1,000 ぁ in one reply ended Hermes's run in a repetition loop
+        text, looped = mcp._tame('はぁ' + 'ぁ' * 1000)
+        self.assertTrue(looped)
+        self.assertEqual(text, 'はぁぁぁ…')
+        self.assertEqual(mcp._tame('ありがとう、ありがとう'), ('ありがとう、ありがとう', False))
+        self.assertTrue(mcp._tame('いやいやいやいやいやいやいや')[1])
+
+    def test_all_frames_right_covers_frames_flagged_by_the_fixes(self):
+        # Ep 6 cut 47: Detect again kept the reviews (no flagged frame), the merge in the same answer cleared them
+        mcp.STATE.update(batch={'stage': 'targets', 'episode': 'e', 'items': {1: {'cut': 47, 'key': 'k47', 'flagged': []}}}, decided={})
+        sent = []
+
+        def apply_on(cut, surface, actions):
+            sent.append([(a['do'], a.get('frame')) for a in actions])
+            return {'applied': [{'action': a} for a in actions], 'refused': []}
+        with mock.patch.object(mcp, '_apply_on', side_effect=apply_on), mock.patch.object(mcp, '_skipped', return_value=set()), \
+                mock.patch.object(mcp, 'cut_id', return_value='c47'), \
+                mock.patch.object(mcp, 'api', return_value={'flagged': ['F2', 'F3']}):
+            mcp.tool_decide({'decisions': [{'item': 1, 'merge': [[4, 2]], 'frames_ok': 'all', 'why': 'colour 4 is Kippei too'}]})
+        self.assertEqual(sent, [[('merge', None)], [('reviewed', 'F2'), ('reviewed', 'F3')]])
+
+    def test_a_split_goes_whole_when_its_new_boxes_are_held(self):
+        mcp.STATE.update(run_id='run', seen={}, refusals={})
+        sent = []
+        add = {'do': 'add', 'xyxy': [0, 0, 10, 10], 'character': 'Ken', 'why': 'split'}
+        remove = {'do': 'remove', 'box': 'B2', 'why': 'split'}
+        ok = {'do': 'confirm', 'box': 'B1', 'why': 'right'}
+        with mock.patch.object(mcp, 'cut_id', return_value='c1'), \
+                mock.patch.object(mcp, '_identity_check', side_effect=lambda cut, surface, actions: [{'action': add, 'reason': 'compare first'}] if add in actions else []), \
+                mock.patch.object(mcp, '_two_people_check', return_value=[]), mock.patch.object(mcp, '_split_check', return_value=[]), \
+                mock.patch.object(mcp, '_duplicate_check', return_value=[]), mock.patch.object(mcp, '_target_remove_check', return_value=[]), \
+                mock.patch.object(mcp, 'api', side_effect=lambda method, path, body=None, **kw: sent.append(body) or
+                                  {'applied': [{'action': a} for a in body['actions']], 'refused': [], 'now': {}}):
+            mcp.tool_apply({'cut': 1, 'surface': 'characters', 'actions': [ok, add, remove]})
+        self.assertEqual(sent[0]['actions'], [ok])
+
+
+    def test_a_split_does_not_box_a_person_inside_another_loose_box(self):
+        # Ep 6 cut 34: Yuzuyu's loose B2 held her detection; the split of B1 must box only the two others, named left to right
+        mcp.STATE.update(batch={'stage': 'names', 'episode': 'e', 'items': {1: {'cut': 34, 'box': 'B1', 'kind': 'unnamed', 'now': None}}},
+                         decided={})
+        seen = {'app_boxes': [{'name': 'B1', 'xyxy': [130, 100, 400, 450]}, {'name': 'B2', 'xyxy': [100, 90, 260, 440]}],
+                'comparison': {'matched': [], 'no_detection': ['B1', 'B2'],
+                               'two_people_in_one_box': [{'box': 'B1', 'people_inside': [[140, 180, 220, 400], [220, 190, 310, 360],
+                                                                                         [300, 190, 380, 420]]}]}}
+        sent = []
+        with mock.patch.object(mcp, 'tool_detect_people', return_value=seen), mock.patch.object(mcp, '_skipped', return_value=set()), \
+                mock.patch.object(mcp, '_apply_on', side_effect=lambda cut, surface, actions, *a, **k: sent.extend(actions) or
+                                  {'applied': [{'action': x} for x in actions], 'refused': []}):
+            mcp.tool_decide({'decisions': [{'item': 1, 'do': 'split', 'names': ['Marika', 'Ken'], 'why': 'two children in one box'}]})
+        adds = [(a['xyxy'][0], a.get('character')) for a in sent if a['do'] == 'add']
+        self.assertEqual(adds, [(220, 'Marika'), (300, 'Ken')])
+
+    def test_a_refused_connection_is_waited_out(self):
+        import urllib.error
+        calls = []
+
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return b'{"ok": true}'
+
+        def urlopen(request, timeout=None):
+            calls.append(1)
+            if len(calls) < 3:
+                raise urllib.error.URLError(ConnectionRefusedError(111, 'refused'))
+            return Response()
+        with mock.patch.object(mcp.urllib.request, 'urlopen', urlopen), mock.patch.object(mcp.time, 'sleep', lambda s: None):
+            self.assertEqual(mcp.api('GET', '/api/health'), {'ok': True})
+        self.assertEqual(len(calls), 3)

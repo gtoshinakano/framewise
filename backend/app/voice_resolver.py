@@ -526,8 +526,7 @@ def assign(conn, episode_id, line_ids, character, *, speaker_source='agent', man
         made.append((row, new_id))
     changed = [row for row, _ in made if row['character_context_id'] != character]
     if changed and manual:  # only the person's answer stales the cuts' text results (HARNESS.md D37)
-        structured_results.invalidate_transcript(conn, episode_id, min(row['start_time'] for row in changed), max(row['end_time'] for row in changed),
-                                                 reason='Speaker changed')
+        structured_results.speaker_changed(conn, episode_id, min(row['start_time'] for row in changed), max(row['end_time'] for row in changed))
     return made
 
 
@@ -619,7 +618,7 @@ def undo(conn, decision):
         conn.execute('UPDATE transcript_segments SET superseded_by=? WHERE id=?', (restored, row['id']))
     starts = [current[item['id']]['start_time'] for item in rows]
     ends = [current[item['id']]['end_time'] for item in rows]
-    structured_results.invalidate_transcript(conn, episode_id, min(starts), max(ends), reason='Speaker changed')
+    structured_results.speaker_changed(conn, episode_id, min(starts), max(ends))
 
 
 agent_log.UNDO_KINDS[KIND] = undo

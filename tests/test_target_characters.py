@@ -425,6 +425,72 @@ class TargetCharactersTest(unittest.TestCase):
         self.assertEqual(self.client.put(f"/api/target-slots/{run['id']}/{slot['slot']}", json={'character_context_id': 'ctx2'}).status_code, 200)
         self.assertEqual(stale(), 'Target frame edits changed')
 
+    def test_a_first_frame_name_follows_to_its_mirrored_colour_and_stales_nothing_new(self):
+        """EP5_FIXES A1: renaming or naming a first-frame box renames the Target colour that mirrors it."""
+        run = self.detected()
+        with db.connect() as conn:
+            conn.execute("""INSERT INTO analysis_results(id,cut_id,kind,title,content,origin,settings_json)
+                VALUES ('k1','c1','cut_description','Keyframe analysis','{}','model',?)""", (json.dumps({'structured_type': 'keyframe_analysis'}),))
+        slots = lambda: {s['slot']: (s['character_context_id'], s['label_source']) for s in self.state()['run']['slots']}
+        self.assertEqual(slots(), {0: ('ctx', 'inherited'), 1: (None, None)})
+        self.assertEqual(self.client.put('/api/character-detections/fd-c1-1', json={'character_context_id': 'ctx2'}).status_code, 200)
+        self.assertEqual(slots(), {0: ('ctx', 'inherited'), 1: ('ctx2', 'inherited')})
+        self.assertEqual(self.client.put('/api/character-detections/fd-c1-0', json={'character_context_id': 'ctx2'}).status_code, 200)
+        self.assertEqual(slots()[0], ('ctx2', 'inherited'))
+        # The colour following adds no staling of its own (D38: a first-frame rename never stales the keyframes).
+        self.assertIsNone(db.one("SELECT stale_reason FROM analysis_results WHERE id='k1'")['stale_reason'])
+        self.assertEqual(run['id'], self.state()['run']['id'])
+
+    def test_a_colour_the_person_named_otherwise_keeps_its_name(self):
+        run = self.detected()
+        self.assertEqual(self.client.put(f"/api/target-slots/{run['id']}/1", json={'character_context_id': 'ctx'}).status_code, 200)
+        self.assertEqual(self.client.put('/api/character-detections/fd-c1-1', json={'character_context_id': 'ctx2'}).status_code, 200)
+        slot = next(s for s in self.state()['run']['slots'] if s['slot'] == 1)
+        self.assertEqual((slot['character_context_id'], slot['label_source']), ('ctx', 'manual'))
+        # A colour the person named the same as the box follows the box (it was its mirror) and stays theirs.
+        self.assertEqual(self.client.put(f"/api/target-slots/{run['id']}/0", json={'character_context_id': 'ctx'}).status_code, 200)
+        self.assertEqual(self.client.put('/api/character-detections/fd-c1-0', json={'character_context_id': 'ctx2'}).status_code, 200)
+        slot = next(s for s in self.state()['run']['slots'] if s['slot'] == 0)
+        self.assertEqual((slot['character_context_id'], slot['label_source']), ('ctx2', 'manual'))
+
+    def test_a_moved_first_frame_box_moves_its_mirror_only(self):
+        self.detected()
+        moved = [6, 6, 50, 70]
+        self.assertEqual(self.client.put('/api/character-detections/fd-c1-0/box', json={'box': moved}).status_code, 200)
+        layout = self.layout(self.state())
+        self.assertEqual(layout[10][0], moved)
+        self.assertEqual(layout[15][0], A)  # the tracked frames keep their own boxes
+        self.assertEqual(layout[10][1], B)
+
+    def test_a_deleted_first_frame_box_leaves_its_mirror_only(self):
+        self.detected()
+        self.assertEqual(self.client.delete('/api/character-detections/fd-c1-0').status_code, 200)
+        layout = self.layout(self.state())
+        self.assertNotIn(0, layout[10])
+        self.assertEqual(layout[10][1], B)
+        self.assertEqual(layout[15][0], A)  # the tracked frames keep their own boxes
+
+    def test_an_old_run_of_other_boundaries_is_left_alone(self):
+        run = self.detected()
+        with db.connect() as conn:
+            conn.execute('UPDATE target_detection_runs SET cut_end=cut_end+1 WHERE id=?', (run['id'],))
+        self.assertEqual(self.client.put('/api/character-detections/fd-c1-1', json={'character_context_id': 'ctx2'}).status_code, 200)
+        self.assertIsNone(db.one('SELECT character_context_id FROM target_slots WHERE run_id=? AND slot=1', (run['id'],))['character_context_id'])
+
+    def test_hiding_an_unnamed_colour_stales_nothing_but_a_named_one_does(self):
+        """EP5_FIXES A4: an unnamed colour (a hand, a far figure) never reached the keyframe roster."""
+        run = self.detected()
+        with db.connect() as conn:
+            conn.execute("""INSERT INTO analysis_results(id,cut_id,kind,title,content,origin,settings_json)
+                VALUES ('k1','c1','cut_description','Keyframe analysis','{}','model',?)""", (json.dumps({'structured_type': 'keyframe_analysis'}),))
+        stale = lambda: db.one("SELECT stale_reason FROM analysis_results WHERE id='k1'")['stale_reason']
+        self.assertEqual(self.client.put(f"/api/target-slots/{run['id']}/1/ignored", json={'ignored': True}).status_code, 200)
+        self.assertIsNone(stale())
+        self.assertEqual(self.client.put(f"/api/target-slots/{run['id']}/1/ignored", json={'ignored': False}).status_code, 200)
+        self.assertIsNone(stale())
+        self.assertEqual(self.client.put(f"/api/target-slots/{run['id']}/0/ignored", json={'ignored': True}).status_code, 200)
+        self.assertEqual(stale(), 'Target frame edits changed')
+
     def test_labelling_a_slot_labels_every_box_of_that_colour(self):
         run = self.detected()
         self.assertEqual(self.client.put(f"/api/target-slots/{run['id']}/1", json={'character_context_id': 'ctx2'}).status_code, 200)
@@ -788,3 +854,24 @@ class FrameCapacityTest(unittest.TestCase):
         self.assertEqual(target_characters.frame_capacity(self.slots(2, other=3)), colours)
         self.assertEqual(target_characters.frame_capacity(self.slots(2, ignored=3)), colours)
         self.assertEqual(target_characters.frame_capacity(self.slots(0)), colours)
+
+
+class IgnoreTinyTest(unittest.TestCase):
+    """EP5_FIXES D3: a new unnamed colour whose boxes all stay tiny is ignored by rule, unless the person restored one."""
+
+    def test_rule(self):
+        import sqlite3
+        from app import target_characters, target_tracking
+        conn = sqlite3.connect(':memory:')
+        conn.execute('CREATE TABLE target_corrections(cut_id TEXT, action TEXT)')
+        frames = [{'ordinal': 1, 'image_size': [1280, 720]}, {'ordinal': 5, 'image_size': [1280, 720]}]
+        tiny, big, named = (target_tracking.Slot(n, 'appeared') for n in (1, 2, 3))
+        named.character_id = 'ctx'
+        opening = target_tracking.Slot(0, 'first_frame')
+        stored = [(1, 1, [0, 0, 20, 40], None), (5, 1, [0, 0, 20, 60], None), (5, 2, [0, 0, 200, 400], None),
+                  (5, 3, [0, 0, 10, 20], None), (1, 0, [0, 0, 10, 20], None)]
+        self.assertEqual(target_characters.ignore_tiny(conn, 'c', frames, [opening, tiny, big, named], stored), [1])
+        self.assertEqual((tiny.ignored, tiny.label_source, big.ignored, named.ignored, opening.ignored), (True, 'rule', False, False, False))
+        conn.execute("INSERT INTO target_corrections VALUES ('c','restore')")
+        again = target_tracking.Slot(1, 'appeared')
+        self.assertEqual(target_characters.ignore_tiny(conn, 'c', frames, [again], stored), [])

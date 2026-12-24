@@ -28,7 +28,7 @@ from __future__ import annotations
 import json
 from collections import Counter, defaultdict
 
-from . import character_decisions, cut_readiness, review_agent as ra, review_agent_cuts, review_agent_lines
+from . import character_decisions, cut_readiness, review_agent as ra, review_agent_cuts, review_agent_lines, second_ear
 
 STAGES = ('prepare', 'names', 'empty', 'targets', 'lines', 'speakers')
 BATCH = {'names': 8, 'empty': 6, 'targets': 3, 'lines': 4, 'speakers': 16}
@@ -78,12 +78,15 @@ def targets_behind(conn, row):
 def _behind(conn, cut_id, packet=None):
     """The Target frames' F1 (the opening as it was when they were detected) has another number of people than the first
     frame now: boxes were added, split or removed there since (cut 6: two duplicate boxes removed, their colours stayed)."""
-    boxes = len(ra.first_frame(conn, cut_id)[2])
     packet = packet or ra.targets_packet(conn, cut_id)
     first = next((frame for frame in packet.get('frames') or [] if frame['frame'] == 'F1'), None)
     if first is None:
         return False
     ignored = {c['colour'] for c in packet.get('colours') or [] if c.get('ignored')}
+    # a first-frame box whose colour is ignored (a background shopper, Ep6 cut 47) is left out on both sides
+    hidden = {row[0] for row in conn.execute('SELECT first_detection_id FROM target_slots WHERE run_id=? AND ignored=1 '
+                                             'AND first_detection_id IS NOT NULL', (packet.get('run_id'),))}
+    boxes = len([box for box in ra.first_frame(conn, cut_id)[2] if box.get('id') not in hidden])
     return len([box for box in first['boxes'] if box['colour'] not in ignored]) != boxes
 
 
@@ -107,6 +110,36 @@ def stage_of(row):
     return found
 
 
+# Inbox question kind -> the stage that settles it (EP5_FIXES B1: one worklist for the inbox, the gates and the agent).
+INBOX_STAGES = {'target_frame': 'targets', 'box_label': 'names', 'new_person': 'names', 'voice': 'speakers'}
+
+
+def inbox_cuts(conn, episode_id, rows):
+    """{stage: {cut number}} of the open inbox questions on these cuts (``cut_readiness.inbox``): they hold the cuts, so the
+    agent's stages show them too, and settling the item through the agent closes the question (``agent_log.settle``)."""
+    wanted = {row['cut_id'] for row in rows}
+    cuts = [cut for cut in ra.active_cuts(conn, episode_id) if cut['id'] in wanted]
+    number = {row['cut_id']: row['cut'] for row in rows}
+    found = defaultdict(set)
+    for cut_id, kinds in cut_readiness.inbox(conn, episode_id, cuts).items():
+        for kind in kinds:
+            if kind in INBOX_STAGES and cut_id in number:
+                found[INBOX_STAGES[kind]].add(number[cut_id])
+    return found
+
+
+def open_target_questions(conn, episode_id):
+    """{cut id: [open target_frame question evidence]} (Prepare's character resolver asks them; the agent settles them)."""
+    from . import agent_log
+    found = defaultdict(list)
+    for item in agent_log.escalations(conn, episode_id, 'open', kind='target_frame', limit=5000):
+        if character_decisions.target_settled(conn, item['evidence'] or {}):
+            continue
+        for cut_id in item['cut_ids']:
+            found[cut_id].append(item['evidence'] or {})
+    return found
+
+
 def worklist(conn, episode_id, numbers=None, *, skipped=()):
     """Every stage with the cuts it still has, in order, and ``next``: the first stage with work. ``skipped`` holds item
     keys the agent chose to leave this session (they are counted, never handed out again)."""
@@ -122,6 +155,8 @@ def worklist(conn, episode_id, numbers=None, *, skipped=()):
             stages[stage].append(row['cut'])
         for step in _prepare_steps(row):
             prepare[step].append(row['cut'])
+    for stage, found in inbox_cuts(conn, episode_id, rows).items():
+        stages[stage] = sorted(set(stages[stage]) | found)
     own = {item['cut'] for item in items(conn, episode_id, 'speakers', [row['cut'] for row in rows], skipped=skipped) if item.get('check')}
     stages['speakers'] = sorted(set(stages['speakers']) | own)
     counts = {}
@@ -188,7 +223,7 @@ def _name_items(conn, episode_id, cuts):
         around = None
         for number, box in enumerate(boxes, 1):
             label = box.get('label_source')
-            if label == 'manual':
+            if label in ('manual', 'left'):
                 continue
             unnamed = not box.get('character_context_id')
             if not unnamed and label != 'auto':
@@ -248,6 +283,7 @@ def _empty_items(conn, episode_id, cuts):
 
 def _target_items(conn, episode_id, cuts):
     from . import target_characters
+    questions = open_target_questions(conn, episode_id)
     for cut in cuts:
         if cut['no_characters']:
             continue
@@ -258,8 +294,14 @@ def _target_items(conn, episode_id, cuts):
         packet = ra.targets_packet(conn, cut['id'])
         if _behind(conn, cut['id'], packet):
             continue  # waits for Detect again (prepare: target_frames_again)
-        flagged = packet.get('flagged') or []
+        flagged = list(packet.get('flagged') or [])
         unnamed = packet.get('unnamed_colours') or []
+        labels = {frame['ordinal']: frame['frame'] for frame in packet.get('frames') or [] if frame.get('ordinal') is not None}
+        for question in questions.get(cut['id']) or []:
+            for frame in question.get('frames') or []:
+                label = labels.get(frame.get('ordinal')) or frame.get('frame')
+                if label and label not in flagged and label != 'F1':
+                    flagged.append(label)
         if not flagged and not unnamed:
             continue
         frames = [{'frame': frame['frame'], 'flags': frame['flags'],
@@ -272,6 +314,8 @@ def _target_items(conn, episode_id, cuts):
                 'colours': [{'colour': c['colour'], 'character': c['character'], **({'ignored': True} if c['ignored'] else {}),
                              **({'set_by_person': True} if c.get('set_by_person') else {})} for c in packet.get('colours') or []],
                 'flagged': flagged, 'unnamed_colours': unnamed, 'frames': frames}
+        if questions.get(cut['id']):
+            item['inbox_question'] = 'Prepare asked about these frames; marking them right (frames_ok) or fixing them closes the question'
         if packet.get('same_person_on_two_colours'):
             item['same_person_on_two_colours'] = packet['same_person_on_two_colours']
         suspects = target_suspects(packet.get('frames') or [])
@@ -322,24 +366,36 @@ def _line_items(conn, episode_id, cuts):
     for cut in cuts:
         lines = ra.current_lines(conn, episode_id, cut['start_time'], cut['end_time'])
         flagged = []
+        heard = {}
         for number, line in enumerate(lines, 1):
             if review_agent_lines.by_person(line):
                 continue
             found = review_agent_lines.flags(line, language)
+            hearing = second_ear.hearing(conn, line)
+            if hearing and hearing['heard']:  # an empty hearing: Whisper heard nothing readable there (second_ear.unreliable)
+                heard[line['id']] = hearing
+                if hearing['same_words'] is not None and hearing['same_words'] < second_ear.DIFFERS:
+                    found.append('heard_other_words')  # EP5_FIXES B3: Whisper on the voice track heard something else
             if found:
                 flagged.append({'line': f'L{number}', 'flags': found})
         missed = review_agent_lines.voice_without_line(conn, episode_id, cut['start_time'], cut['end_time'], lines)
         if not flagged and not missed:
             continue
-        checked = review_agent_lines.last_checked(conn, cut['id'])
-        if checked and checked == review_agent_lines.checked_print(conn, episode_id, cut, lines):
+        if review_agent_lines.is_checked(conn, episode_id, cut, lines):
             continue  # the agent listened and kept it as it is; nothing changed since
         yield {'key': cut['id'], 'cut': cut['cut_index'] + 1, 'seconds': ra._round(cut['end_time'] - cut['start_time']),
                'lines': [{'line': f'L{n}', 'id': l['id'], 'from': ra._round(l['start_time'] - cut['start_time']), 'to': ra._round(l['end_time'] - cut['start_time']),
-                          'text': l['text'], **({'set_by_person': True} if review_agent_lines.by_person(l) else {})} for n, l in enumerate(lines, 1)],
+                          'text': l['text'], **({'set_by_person': True} if review_agent_lines.by_person(l) else {}),
+                          **({'heard': heard[l['id']]['heard'], 'same_words': heard[l['id']]['same_words']} if l['id'] in heard else {})}
+                         for n, l in enumerate(lines, 1)],
                'flagged': flagged,
                'voice_without_line': [{'from': ra._round(p['start'] - cut['start_time']), 'to': ra._round(p['end'] - cut['start_time']),
-                                       'seconds': p['seconds']} for p in missed]}
+                                       'seconds': p['seconds'], **_heard_in(conn, episode_id, p)} for p in missed]}
+
+
+def _heard_in(conn, episode_id, part):
+    texts = [row['heard'] for row in second_ear.heard_between(conn, episode_id, part['start'], part['end'])]
+    return {'heard': ' / '.join(texts)[:200]} if texts else {}
 
 
 def label_usage(conn, episode_id):
@@ -361,9 +417,12 @@ def _speaker_items(conn, episode_id, cuts):
     everything = ra.current_lines(conn, episode_id)
     order = {line['id']: index for index, line in enumerate(everything)}
     seen = set()
+    narrating = ra.narrators(conn, episode_id)
     for cut in cuts:
         lines = ra.current_lines(conn, episode_id, cut['start_time'], cut['end_time'])
         boxed = sorted({b.get('character_name') for b in ra.first_frame(conn, cut['id'])[2] if b.get('character_name')})
+        cut = {**cut, 'episode_id': episode_id}
+        cast = ra.scene_cast(conn, cut)
         for number, line in enumerate(lines, 1):
             if line['id'] in seen or review_agent_lines.by_person(line):
                 continue
@@ -371,7 +430,8 @@ def _speaker_items(conn, episode_id, cuts):
             # 「ちょっとレイコ！…」 was given to Reiko; her mother says it).
             own_name = (line['character_context_id'] and line['speaker_source'] not in ('agent', 'manual')
                         and ra.says_name(conn, line['character_context_id'], line['text']))
-            if not cut_readiness.speaker_open(line) and not own_name:
+            absent = not own_name and ra.absent_speaker(conn, line, cut, cast, narrating)
+            if not cut_readiness.speaker_open(line) and not own_name and not absent:
                 continue
             seen.add(line['id'])
             evidence = ra._load(line['evidence_json'], {}) or {}
@@ -392,6 +452,10 @@ def _speaker_items(conn, episode_id, cuts):
             if own_name:
                 item['check'] = (f"set automatically to {names.get(line['character_context_id'])}, but the line says that name: usually "
                                  'spoken TO them. Give it to who says it (says_own_name: true only if they really name themselves).')
+            if absent:
+                item['check'] = (f"set automatically to {names.get(line['character_context_id'])}, who is not in this scene (not boxed on this "
+                                 'cut or the two on each side): give it to who speaks here, or keep them with off_screen: true and say '
+                                 'where the voice comes from (a phone, off screen, a memory)')
             if scores:
                 item['voice_scores'] = {name: round(score, 2) for name, score in scores[:3]}
             if line['speaker_label'] and usage.get(line['speaker_label']):

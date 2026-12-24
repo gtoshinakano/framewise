@@ -86,6 +86,7 @@ export const DECISION_LABEL: Record<string, string> = {
   voices: 'Voices assigned',
   box_names: 'Boxes named or unboxed',
   target_frames: 'Target frames settled',
+  no_characters: 'Cuts marked No characters',
   review_answers: 'Review answers',
   stale_reruns: 'Stale results re-run',
 }

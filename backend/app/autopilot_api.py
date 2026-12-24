@@ -59,6 +59,19 @@ def finish_agent_run(run_id: str, body: AgentRunFinish):
         return agent_log.run_view(require_run(conn, run_id))
 
 
+@router.post('/api/agent-runs/{run_id}/active')
+def mark_agent_run_active(run_id: str):
+    """The agent of a running session is still working (reading counts, not only writing): its run keeps owning its cuts
+    (EP5_FIXES B4). A finished run answers 409, so the agent knows another session replaced it."""
+    with db.connect() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        run = require_run(conn, run_id)
+        if run['status'] != 'running':
+            raise HTTPException(409, 'This run is finished: start a new session (framewise_focus)')
+        conn.execute('UPDATE agent_runs SET active_at=CURRENT_TIMESTAMP WHERE id=?', (run_id,))
+        return {'id': run_id, 'active': True}
+
+
 @router.get('/api/episodes/{episode_id}/agent-runs')
 def list_agent_runs(episode_id: str, limit: int = 50):
     with db.connect() as conn:

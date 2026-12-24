@@ -342,12 +342,44 @@ def kv_unified():
     return os.environ.get('QWEN36_KV_UNIFIED', '1').strip().lower() not in ('0', 'false', 'off', 'no')
 
 
+def text_reserve():
+    """Slots the visual stages leave to text jobs on the standalone server (EP5_FIXES A2, 2026-12-24).
+
+    With ``QWEN4_BASE_URL`` the text lanes run beside a visual job, so a stage leaves a slot for each text job that runs
+    or waits (at most ``TEXT_JOB_CONCURRENCY``): text then never queues behind eight picture requests in the proxy."""
+    if not external_url():
+        return 0
+    busy = getattr(runtime, 'text_users', 0) if runtime else 0
+    try:
+        from . import db, worker
+        names = tuple(worker.TEXT_PIPELINES)
+        queued = db.one(f"SELECT COUNT(*) AS n FROM jobs WHERE status='queued' AND pipeline IN ({','.join('?' for _ in names)})", names)['n']
+    except Exception:
+        queued = 0
+    return min(text_job_concurrency(), busy + queued)
+
+
+def gpu_work_needed(needs_device):
+    """Whether a GPU job must keep text and chat off the device (EP5_FIXES A2).
+
+    With the standalone server (``QWEN4_BASE_URL``) a job whose models all run on that server touches no local device, so
+    text lanes and chat keep running beside it; a job that needs the device itself (``Kind.needs_device``) still blocks."""
+    return bool(needs_device) or not external_url()
+
+
 def clamp_parallel(wanted, what='stage'):
-    """Threads a stage may use against the server: never more than its slots (the rest would only queue)."""
+    """Threads a stage may use against the server: never more than its slots (the rest would only queue), and on the
+    standalone server never the slots text jobs need (``text_reserve``), down to two."""
     slots = server_slots()
     if wanted > slots:
         logging.getLogger('framewise.text').warning('%s asks for %d parallel requests but the server has %d slots (QWEN36_SLOTS); using %d', what, wanted, slots, slots)
-        return slots
+        wanted = slots
+    reserve = text_reserve()
+    if reserve:
+        capped = max(min(2, wanted), min(wanted, slots - reserve))
+        if capped < wanted:
+            logging.getLogger('framewise.text').info('%s uses %d of %d parallel requests: %d slots stay free for text jobs', what, capped, wanted, reserve)
+        return capped
     return wanted
 
 
@@ -368,6 +400,7 @@ class LocalTextRuntime:
         self.lock = threading.RLock()
         self.changed = threading.Condition(self.lock)
         self.chat_users = 0
+        self.text_users = 0  # chat sessions (text jobs and chat turns) right now, for text_reserve
         self.inflight = 0  # generation requests on the wire; the model is never switched under one
         self.variant = None  # variant of the running llama-server
         self.vision = False  # the running server loaded the projector, so chat requests may carry images
@@ -512,7 +545,9 @@ class LocalTextRuntime:
         return None, ''
 
     def begin_gpu_work(self):
-        """Visual work owns the GPU: block new chat loads, then wait for active chat turns."""
+        """Visual work owns the GPU: block new chat loads, then wait for active chat turns.
+
+        Not called for a job that runs on the standalone server (``gpu_work_needed``): nothing local needs the device."""
         with self.changed:
             self.gpu_busy = True
 
@@ -547,12 +582,14 @@ class LocalTextRuntime:
                 if cancel_check:
                     cancel_check()
             self.chat_users += 1
+            self.text_users += 1
             self.held.count = getattr(self.held, 'count', 0) + 1
         try:
             yield
         finally:
             with self.changed:
                 self.chat_users -= 1
+                self.text_users -= 1
                 self.held.count -= 1
                 self.changed.notify_all()
 

@@ -182,7 +182,7 @@ def eligible_cuts(conn, episode_id, phase, *, rerun=False, cut_id=None, depends_
     if rerun:
         need = f"""AND ({latest} IS NULL OR EXISTS (SELECT 1 FROM character_detection_runs r WHERE r.id={latest} AND {incomplete_frames})
             OR EXISTS (SELECT 1 FROM character_detections d WHERE d.run_id={latest}
-            AND d.position='first' AND (d.label_source IS NULL OR d.label_source!='manual')))"""
+            AND d.position='first' AND (d.label_source IS NULL OR d.label_source NOT IN ('manual','left'))))"""
     elif phase == 'boxes':
         need = f"AND ({latest} IS NULL OR EXISTS (SELECT 1 FROM character_detection_runs r WHERE r.id={latest} AND {incomplete_frames}))"
     elif phase == 'full':

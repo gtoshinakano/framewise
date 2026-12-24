@@ -105,6 +105,25 @@ class WorklistTest(Base):
         self.assertEqual([item['box'] for item in names], ['B2'])
 
 
+class BehindTest(Base):
+    def test_an_ignored_opening_colour_is_not_a_missing_one(self):
+        # Ep6 cut 47: the shopper's colour was ignored; F1 then had one visible box against two first-frame boxes and the
+        # worklist asked for Detect again although nothing on the first frame changed
+        packet = {'run_id': 'tr', 'colours': [{'colour': 1}, {'colour': 2}, {'colour': 3, 'ignored': True}],
+                  'frames': [{'frame': 'F1', 'boxes': [{'colour': 1}, {'colour': 2}, {'colour': 3}]}]}
+        with db.connect() as conn:
+            conn.execute("""INSERT INTO target_detection_runs(id,cut_id,selection_key,cut_start,cut_end,frames_json,candidates_json,input_json)
+                VALUES ('tr','c1','k',0,10,'[]','[]','{}')""")
+            for slot, detection in enumerate(('d1', 'd2', 'd3')):
+                conn.execute('INSERT INTO target_slots(run_id,slot,origin,first_detection_id,ignored) VALUES (?,?,?,?,?)',
+                             ('tr', slot, 'first_frame', detection, int(slot == 2)))
+            self.assertFalse(batch._behind(conn, 'c1', packet))
+            conn.execute("DELETE FROM target_slots WHERE run_id='tr' AND slot=2")  # a first-frame box with no colour
+            packet['colours'] = packet['colours'][:2]
+            packet['frames'][0]['boxes'] = packet['frames'][0]['boxes'][:2]
+            self.assertTrue(batch._behind(conn, 'c1', packet))
+
+
 class LineActionsTest(Base):
     def act(self, actions, cut='c1'):
         return self.client.post(f'/api/cuts/{cut}/review-agent/voices', json={'actions': actions, 'run_id': self.run}).json()
@@ -145,6 +164,36 @@ class LineActionsTest(Base):
         self.act([{'do': 'rewrite', 'line': 't1', 'text': 'こんばんは', 'why': 'heard こんばんは'}])
         with db.connect() as conn:
             self.assertIn(1, [item['cut'] for item in batch.items(conn, 'e', 'lines')])
+
+    def test_a_speaker_given_later_keeps_the_cut_checked(self):
+        # Ep 6 cut 52: naming who says お (a new revision, the same words and times) put the cut back in the lines stage
+        self.assertEqual(self.act([{'do': 'checked', 'why': 'the stretch is music, no words'}])['refused'], [])
+        row = db.one("SELECT * FROM transcript_segments WHERE id='t1'")
+        with db.connect() as conn:
+            conn.execute("""INSERT INTO transcript_segments(id,episode_id,start_time,end_time,text,character_context_id,speaker_source,origin,parent_id)
+                VALUES ('t1b','e',?,?,?,?,'agent','model','t1')""", (row['start_time'], row['end_time'], row['text'], SAKUTA))
+            conn.execute("UPDATE transcript_segments SET superseded_by='t1b' WHERE id='t1'")
+            self.assertNotIn(1, [item['cut'] for item in batch.items(conn, 'e', 'lines')])
+
+    def test_a_check_made_with_the_older_print_still_counts(self):
+        with db.connect() as conn:
+            cut = conn.execute("SELECT * FROM cuts WHERE id='c1'").fetchone()
+            old = lines.checked_print(conn, 'e', cut, legacy=True)
+        self.assertEqual(self.act([{'do': 'checked', 'why': 'the stretch is music, no words'}])['refused'], [])
+        with db.connect() as conn:
+            conn.execute("UPDATE agent_decisions SET after_json=? WHERE kind=?", (json.dumps({'print': old}), lines.KIND_LINES_CHECKED))
+            self.assertNotIn(1, [item['cut'] for item in batch.items(conn, 'e', 'lines')])
+
+    def test_a_line_across_cuts_is_checked_once_for_all_of_them(self):
+        # Ep 6 cuts 10-18: one laugh over a montage was one worklist item per cut
+        with db.connect() as conn:
+            conn.execute("UPDATE transcript_segments SET end_time=22.3 WHERE id='t3'")
+            conn.execute("UPDATE transcript_segments SET deleted=1 WHERE id='t4'")
+        answer = self.act([{'do': 'checked', 'why': 'one laugh over two cuts, the words are right'}], cut='c2')
+        self.assertEqual(answer['refused'], [])
+        with db.connect() as conn:
+            self.assertIsNotNone(lines.last_checked(conn, 'c3'))
+            self.assertIsNone(lines.last_checked(conn, 'c1'))  # its own lines are not among the checked ones
 
     def test_add_refuses_a_copy_of_a_nearby_line(self):
         answer = self.act([{'do': 'add', 'from': 6.2, 'to': 7.3, 'text': 'こんにちは！', 'why': 'voice without a line, heard こんにちは'}])

@@ -191,7 +191,7 @@ def track_for(conn, episode_id):
 
 def automatic(line) -> bool:
     """A line nobody touched: the review agent's own revisions count as automatic (they keep origin 'model')."""
-    from .review_agent_lines import by_person
+    from .line_reading import by_person
     return not by_person(line)
 
 

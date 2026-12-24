@@ -115,3 +115,56 @@ class StaleRulesTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class SpeakerFollowTest(unittest.TestCase):
+    """EP5_FIXES A4: a speaker fix carries into the beats in place and stales only the review and Cut summary."""
+    setUp = analysis_tests.AnalysisTest.setUp
+    tearDown = analysis_tests.AnalysisTest.tearDown
+
+    def seed(self):
+        from tests.test_performance_beats import BeatsTest, answer
+        from app import performance_beats
+        BeatsTest.seed(self)
+        with db.connect() as conn:
+            conn.execute("INSERT INTO context_items(id,project_id,kind,title) VALUES ('ctx2','p','character','Other')")
+            data, ctx, based_on = performance_beats.gather(conn, 'c1')
+        given = answer(('S1', 'S2'))
+        given['speech'][1]['delivery'] = 'off_screen'
+        content = {**performance_beats.validate(given, ctx), 'based_on': based_on}
+        with db.connect() as conn:
+            conn.execute("""INSERT INTO analysis_results(id,cut_id,kind,title,content,origin,settings_json)
+                VALUES ('beats','c1','cut_description','Performance beats',?,'model',?)""", (json.dumps(content), json.dumps({'structured_type': 'performance_beats'})))
+            conn.execute("""INSERT INTO analysis_results(id,cut_id,kind,title,content,origin,settings_json)
+                VALUES ('review','c1','cut_description','Consistency summary','{}','model',?)""", (json.dumps({'structured_type': 'consistency_summary'}),))
+
+    def beats(self):
+        return db.one("""SELECT id,content,stale_reason,settings_json FROM analysis_results WHERE cut_id='c1' AND superseded_by IS NULL
+            AND json_extract(settings_json,'$.structured_type')='performance_beats'""")
+
+    def put(self, segment_id, **changes):
+        row = db.one('SELECT * FROM transcript_segments WHERE id=?', (segment_id,))
+        body = {key: row[key] for key in ('start_time', 'end_time', 'text', 'speaker_label', 'character_context_id')}
+        response = self.client.put(f'/api/transcript-segments/{segment_id}', json={**body, **changes})
+        self.assertEqual(response.status_code, 200, response.text)
+
+    def test_an_off_screen_line_takes_its_new_speaker_in_place(self):
+        self.seed()
+        self.put('t2', character_context_id='ctx2')
+        beats = self.beats()
+        self.assertNotEqual(beats['id'], 'beats')
+        self.assertIsNone(beats['stale_reason'])
+        speech = json.loads(beats['content'])['speech']
+        self.assertEqual((speech[1]['speaker'], speech[1]['character_context_id'], speech[1]['delivery']), ('Other', 'ctx2', 'off_screen'))
+        self.assertEqual(json.loads(beats['settings_json'])['speakers_followed'][0]['to'], 'Other')
+        self.assertEqual(db.one("SELECT stale_reason FROM analysis_results WHERE id='review'")['stale_reason'], 'Speaker changed')
+
+    def test_beats_whose_acting_names_the_old_speaker_turn_stale(self):
+        self.seed()
+        self.put('t1', character_context_id='ctx2')  # Hero acts in the beats and is lip-synced
+        self.assertEqual(self.beats()['stale_reason'], 'Speaker changed')
+
+    def test_a_text_change_still_stales_the_beats(self):
+        self.seed()
+        self.put('t2', text='Hello once more')
+        self.assertEqual(self.beats()['stale_reason'], 'Transcript changed')

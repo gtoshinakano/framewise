@@ -3,7 +3,7 @@
 export type Mode = 'apply' | 'ask' | 'off'
 export type WhenUnsure = 'evidence' | 'recommended' | 'ask'
 export type Relevance = 'auto' | 'always' | 'background'
-export type TopicRule = { rule: string; when_unsure: WhenUnsure }
+export type TopicRule = { rule: string; when_unsure: WhenUnsure; accept_recommended?: boolean }
 export type TopicStat = { asked: number; answered: number; recommended: number }
 export type AutopilotProfile = {
   version: number
@@ -12,6 +12,7 @@ export type AutopilotProfile = {
   topics: Record<string, TopicRule>
   characters: Record<string, { relevance: Relevance }>
   look_alikes: [string, string][]
+  narrators?: string[]
   notes: string
 }
 export type ProfileResponse = {
@@ -96,3 +97,10 @@ export function orderCharacters<T extends { title: string; is_main?: number }>(i
 export function sameProfile(a: AutopilotProfile | null, b: AutopilotProfile | null): boolean {
   return JSON.stringify(a) === JSON.stringify(b)
 }
+
+/** The narrators with one character added or taken away (EP5_FIXES B2). */
+export function toggleNarrator(narrators: string[] | undefined, id: string, on: boolean): string[] {
+  const rest = (narrators ?? []).filter(item => item !== id)
+  return on ? [...rest, id].sort() : rest
+}
+

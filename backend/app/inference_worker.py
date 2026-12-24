@@ -849,11 +849,15 @@ def process_consistency_summary(job_id, owner):
             elapsed = time.monotonic() - started
             vision = bool(rendered) and 'visual_check' in output
             with snapshot.publish() as conn:
+                # EP5_FIXES C2: a visible speaker facing the camera with voice on the track is lip-synced: settled, not asked
+                output['questions'] = consistency_summary.delivery_rule(conn, cut_id, output.get('questions') or [])
                 result_id = structured_results.save_generated(conn, cut_id, job_id, owner, 'consistency_summary', output, actual_model,
                     consistency_summary.system(vision), {'source_result_ids': values['source_result_ids'], 'provider': payload['config'].get('text_provider', 'openrouter'), 'model_revision': local_text_runtime.revision_for(telemetry.get('model_variant')) if payload['config'].get('text_provider') == 'local' else None, 'thinking': payload['config'].get('local_thinking', False) if payload['config'].get('text_provider') == 'local' else None, 'thinking_budget_tokens': int(os.environ.get('QWEN36_THINKING_BUDGET', '2048')) if payload['config'].get('text_provider') == 'local' and payload['config'].get('local_thinking') else None, 'summary_generation_seconds': elapsed, 'usage': telemetry,
                     'vision': vision, 'pictures': len(rendered) if vision else 0}, {**evidence, 'inputs': provenance, **({'pictures': sent} if vision else {})})
                 # The pose, gaze, state and position the reviewer settled go into the answers, never to the person.
                 review_decisions.apply_settled(conn, episode_id=job['episode_id'], cut_id=cut_id, result_id=result_id, questions=output.get('questions') or [], model=actual_model)
+                # EP5_FIXES D1: topics the profile accepts (emotion by default) take the recommended option
+                review_decisions.apply_accepted(conn, episode_id=job['episode_id'], cut_id=cut_id, result_id=result_id, content=output, model=actual_model)
         with db.connect() as conn:
             worker.require_lease(conn, job_id, owner)
             conn.execute("UPDATE jobs SET status='done',stage='Complete',error=NULL,lease_owner=NULL,lease_until=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?", (job_id,))
@@ -912,6 +916,8 @@ def process_review_answers(job_id, owner):
             review_answers.save_draft(conn, cut_id, job_id, content, actual_model)
             if autosave:
                 review_answers.save_answers(conn, cut_id, content)
+                from . import performance_beats
+                performance_beats.delivery_answered(conn, cut_id)
             stage = 'Complete' if autosave or not payload.get('auto_save') else 'Draft ready · saved answers kept'
             conn.execute("UPDATE jobs SET input_json=json_patch(COALESCE(input_json,'{}'),?) WHERE id=?",
                          (json.dumps({**provenance, 'usage': telemetry}), job_id))
@@ -1183,7 +1189,8 @@ CHARACTER_WORKFLOWS = ('anime_bulk_v1', 'target_frames_v1')
 def aux_pipelines():
     """The auxiliary lane (character detection) when this worker runs it; ``CLAIM_AUX_LANE=0`` leaves it to aux_worker.py."""
     if os.environ.get('CLAIM_AUX_LANE', '1') != '0':
-        return job_kinds.pipelines_for('aux')
+        # the second ear needs Whisper, which only the aux worker mounts (it is queued only while that worker serves it)
+        return tuple(name for name in job_kinds.pipelines_for('aux') if name != 'second_ear')
     # A subtitle strip queued while the aux worker ran must not wait forever once it is gone: claim it here (on the CPU).
     from . import aux_state
     return () if aux_state.serves('subtitle_locate') else ('subtitle_locate',)
@@ -1425,9 +1432,11 @@ def main():
                     mixed_legacy_analysis = kind == 'analyze' and payload.get('workflow') != 'single_cut_v2'
                     job_episode = db.one('SELECT episode_id FROM jobs WHERE id=?', (job_id,))['episode_id']
                     with contextlib.ExitStack() as devices:
-                        if use_gpu:
+                        needs_device = use_gpu and kind_entry.needs_device(payload)
+                        if use_gpu and local_text_runtime.gpu_work_needed(needs_device):
                             local_text_runtime.runtime.begin_gpu_work()  # new chat turns wait (or fall back) while the job runs
-                            if kind_entry.needs_device(payload):
+                        if use_gpu:
+                            if needs_device:
                                 local_text_runtime.runtime.stop('Released for visual analysis')
                                 if not mixed_legacy_analysis:
                                     devices.enter_context(gpu_device.hold(cancel_check))

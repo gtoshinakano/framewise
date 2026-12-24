@@ -45,6 +45,8 @@ services:
       # The keyframe stage's DWPose (pose_service.py) and the keyframe selection's frame scoring run here, on the RTX.
       POSE_SERVICE_WORKER: ${POSE_SERVICE_WORKER:-1}
       KEYFRAME_DEVICE: ${KEYFRAME_DEVICE:-cuda}
+      # The second ear (second_ear.py): Whisper large-v3-turbo re-hears the automatic lines on the voice track.
+      WHISPER_MODEL_PATH: /models/whisper-large-v3-turbo
     volumes:
       - video_data:/data
       - model_cache:/models/cache
@@ -53,6 +55,8 @@ services:
       - ${CCIP_MODEL_DIR:-./.models/ccip}:/models/ccip:ro
       - ${DWPOSE_MODEL_DIR:-./.models/dwpose}:/models/dwpose:ro
       - ${WEVISONE_MODEL_DIR:-./.models/wevisone-4b}:/models/wevisone-4b:ro
+      # python3 scripts/install-model.py whisper-large-v3-turbo
+      - ${WHISPER_MODEL_DIR:-./.models/whisper-large-v3-turbo}:/models/whisper-large-v3-turbo:ro
     # CPU safety net: the decode and camera fit of the keyframe selection stay on the CPU.
     cpus: ${AUX_CPUS:-6}
     cpu_shares: 768

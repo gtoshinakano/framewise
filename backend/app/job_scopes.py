@@ -58,6 +58,11 @@ class Footprint:
     writes: dict
 
 
+def _on_standalone_server(kind, payload):
+    from . import local_text_runtime
+    return bool(local_text_runtime.external_url()) and not kind.needs_device(payload)
+
+
 def footprint(conn, job, owner):
     kind = job_kinds.kind_of(job['pipeline'])
     payload = json.loads(job['payload_json'])
@@ -69,11 +74,23 @@ def footprint(conn, job, owner):
         resources = resources - {'text'}
         if not owner.startswith(REMOTE_OWNER) and text_provider(payload) == 'local':
             resources |= {'gpu_text'}
+    if 'gpu' in resources and _on_standalone_server(kind, payload):
+        # EP5_FIXES A2 (2026-12-24): on the standalone Qwen4 server a visual job holds server slots like a text job, not
+        # the device, so text jobs of its episode run beside it (the data scopes below still keep them off its cuts).
+        resources = (resources - {'gpu'}) | {'gpu_text'}
     project_id = conn.execute('SELECT project_id FROM episodes WHERE id=?', (job['episode_id'],)).fetchone()['project_id']
     reads = {domain: nearby if domain in scope.adjacent_reads else cut_ids for domain in scope.reads | scope.adjacent_reads}
     if scope.previous_shot_to and (previous := _preceding_shot(conn, scope.sequence_id, scope.previous_shot_to)):
         reads[f'sequence:{scope.sequence_id}:shot:{previous}'] = cut_ids
     writes = dict.fromkeys(scope.writes, cut_ids)
+    if job['pipeline'] == 'analyze' and cut_ids:
+        # A visual job no longer writes a stage of a cut it has finished (its checkpoint is done): beats and the review of
+        # those cuts run while it works on the rest (Ep6: 23 beats jobs waited for a 59-cut keyframe batch to end).
+        for stage, cut_id in conn.execute("SELECT stage_key, cut_id FROM analysis_job_stages WHERE job_id=? AND status='done'",
+                                          (job['id'],)).fetchall():
+            domain = f'results:{stage}'
+            if domain in writes and writes[domain] is not None:
+                writes[domain] = writes[domain] - {cut_id}
     return Footprint(job['episode_id'], project_id, owner, resources, reads, writes)
 
 

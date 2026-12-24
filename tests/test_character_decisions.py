@@ -162,6 +162,28 @@ class JobTest(unittest.TestCase):
         self.assertEqual(self.client.put('/api/character-detections/d-auto', json={'character_context_id': RIO}).status_code, 200)
         self.assertEqual(stale(), {'c3-consistency_summary', 'c3-summary'})
 
+    def test_a_cut_nobody_is_on_is_marked_no_characters_once_and_undoes(self):
+        """EP5_FIXES D2: no first-frame box and no live Target colour -> No characters (undoable, never set twice)."""
+        with db.connect() as conn:
+            conn.execute("INSERT INTO cuts(id,episode_id,cut_index,start_time,end_time) VALUES ('c5','e',4,20,25),('c6','e',5,25,30)")
+            for cut, start in (('c5', 20.0), ('c6', 25.0)):
+                conn.execute("""INSERT INTO character_detection_runs(id,cut_id,cut_start,cut_end,frames_json,model_id,phase)
+                    VALUES (?,?,?,?,?,'m','complete')""", (f'r-{cut}', cut, start, start + 5, json.dumps([{'position': 'first', 'time': start}])))
+                conn.execute("""INSERT INTO target_detection_runs(id,cut_id,selection_key,cut_start,cut_end,frames_json)
+                    VALUES (?,?,'k',?,?,?)""", (f't-{cut}', cut, start, start + 5, json.dumps([{'ordinal': 1}, {'ordinal': 9}])))
+            # c6: a person walks in on F2 (an unnamed colour): not empty
+            conn.execute("INSERT INTO target_slots(run_id,slot,origin) VALUES ('t-c6',0,'tracker')")
+            conn.execute("INSERT INTO target_detections(id,run_id,frame_ordinal,slot,box_json) VALUES ('td','t-c6',9,0,'[0,0,10,10]')")
+        result = self.run_job()
+        self.assertEqual(result.get('marked_no_characters'), 1)
+        flags = {row['id']: row['no_characters'] for row in db.all_rows("SELECT id,no_characters FROM cuts WHERE id IN ('c5','c6')")}
+        self.assertEqual(flags, {'c5': 1, 'c6': 0})
+        with db.connect() as conn:
+            decision = conn.execute("SELECT id FROM agent_decisions WHERE kind='no_characters'").fetchone()[0]
+            agent_log.undo_decision(conn, decision)
+        self.run_job()
+        self.assertEqual(db.one("SELECT no_characters FROM cuts WHERE id='c5'")['no_characters'], 0)  # the person's undo stays
+
     def test_names_removes_groups_and_asks_then_undo(self):
         result = self.run_job()
         self.assertEqual(self.label('d-name'), (SAKUTA, 'agent'))
