@@ -72,6 +72,17 @@ def release_on_request(runtime, since):
     return at
 
 
+def make_room_for(pipeline, runtime):
+    """Before an aux job, under the ``aux`` lock: when the RTX is short, ComfyUI unloads its models and this worker drops
+    its own kept ones (they load again for the job). The audio worker does the same for its jobs (``aux_room``)."""
+    def drop_own():
+        if holds_models(runtime):
+            runtime.close()
+        else:
+            empty_cuda_cache()
+    return aux_room.make_room(pipeline, ask_aux=drop_own)
+
+
 def run(job_id, owner, runtime=None):
     job = db.one('SELECT pipeline,payload_json,episode_id FROM jobs WHERE id=?', (job_id,))
     payload = json.loads(job['payload_json'])
@@ -141,6 +152,8 @@ def main():
             beat.start()
             try:
                 with gpu_device.hold(lambda: inference_worker.check_summary_lease(job_id, owner), device='aux'):
+                    pipeline = (db.one('SELECT pipeline FROM jobs WHERE id=?', (job_id,)) or {'pipeline': None})['pipeline']
+                    make_room_for(pipeline, runtime)
                     run(job_id, owner, runtime)
             except (inference_worker.SummaryCancelled, worker.LeaseLost):
                 log.info('Aux job %s stopped before its next checkpoint', job_id)

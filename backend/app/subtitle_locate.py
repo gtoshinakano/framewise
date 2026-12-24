@@ -16,7 +16,7 @@ import logging
 import time
 import uuid
 
-from . import db, job_inputs, media, worker
+from . import aux_room, db, job_inputs, media, worker
 
 log = logging.getLogger('framewise.subtitle_locate')
 
@@ -109,8 +109,17 @@ def process(job_id, owner):
                 return
         started = time.monotonic()
         device = subtitle_pipeline.wevisone_device()
-        band = subtitle_pipeline.locate_band(original, episode['duration'], subtitle_pipeline.speech_spans(snapshot.data['speech']),
-                                             cancel_check, progress)
+        spans = subtitle_pipeline.speech_spans(snapshot.data['speech'])
+        try:
+            band = subtitle_pipeline.locate_band(original, episode['duration'], spans, cancel_check, progress)
+        except Exception as exc:
+            # ComfyUI can load a model between the aux worker's room check and WeVisOne's load: free the card and try once more.
+            if not aux_room.is_out_of_memory(exc):
+                raise
+            log.warning('Subtitle locate %s ran out of GPU memory; making room and trying once more', job_id)
+            progress('Out of GPU memory: freeing the card and trying again', force=True)
+            aux_room.make_room(PIPELINE, ask_aux=lambda: None)
+            band = subtitle_pipeline.locate_band(original, episode['duration'], spans, cancel_check, progress)
         seconds = round(time.monotonic() - started, 1)
         with snapshot.publish(invalidate=False) as conn:  # a strip marks nothing stale (subtitle_pipeline.invalidate)
             conn.execute('''INSERT INTO subtitle_bands(id,episode_id,input_fingerprint,media_json,band_json,device,seconds,job_id,created_at)

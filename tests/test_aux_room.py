@@ -68,6 +68,31 @@ class MakeRoomTest(unittest.TestCase):
         with patch.dict(os.environ, {'AUX_FREE_COMFYUI_URLS': ''}):
             self.assertEqual(aux_room.comfyui_urls(), [])
 
+    def test_aux_jobs_have_their_own_needs(self):
+        self.assertGreaterEqual(aux_room.needed_mb('subtitle_locate'), 10000)
+        self.assertEqual(aux_room.needed_mb('character_detect'), aux_room.NEEDS_MB['character_detect'])
+
+    def test_out_of_memory_is_recognised_without_torch(self):
+        class OutOfMemoryError(RuntimeError):
+            pass
+        self.assertTrue(aux_room.is_out_of_memory(OutOfMemoryError('x')))
+        self.assertTrue(aux_room.is_out_of_memory(RuntimeError('CUDA out of memory. Tried to allocate 48.00 MiB')))
+        self.assertFalse(aux_room.is_out_of_memory(ValueError('bad frame')))
+
+    def test_aux_worker_drops_its_own_models_when_short(self):
+        runtime = anime_bulk.BulkRuntime()
+        runtime.detector = object()
+        seen = {}
+
+        def fake_make_room(pipeline, ask_aux):
+            seen['pipeline'] = pipeline
+            ask_aux()
+            return {'freed': True}
+        with patch.object(aux_room, 'make_room', fake_make_room), patch.object(runtime, 'close') as close:
+            aux_worker.make_room_for('subtitle_locate', runtime)
+        self.assertEqual(seen['pipeline'], 'subtitle_locate')
+        close.assert_called_once()
+
     def test_aux_worker_releases_once_per_request(self):
         runtime = anime_bulk.BulkRuntime()
         runtime.detector = object()

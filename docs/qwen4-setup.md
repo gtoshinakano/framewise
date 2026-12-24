@@ -58,3 +58,18 @@ Configuration (`~/.magnitude/config.json`): the R9700 only (automatic mode picke
 Verified with Framewise's own `chat_json` inside the inference worker: a JSON schema with thinking off and on, and a picture, through `:8087`. Results record `model_variant: qwen4`, and the llama.cpp-style `timings` statistics arrive as before. The worker reported "Standalone Qwen4 connected". No full visual job has run on Magnitude yet.
 
 Magnitude loads the model on the first request after it starts (about 20 s) and unloads it after an hour without requests. Never run another LLM server beside it: on 2026-12-10 its background speed measurement, together with the old server (which had fallen back to about 28 GB of GTT), ran the host out of memory and the kernel killed the old server.
+
+## Radiance and eight slots (2026-12-23)
+
+Radiance now serves Qwen4 behind the same proxy on `:8087` (`~/server-setup/radiance/README.md`: `SEQS=8`, `CTX=262144`, about 957K tokens of shared i8 KV; Magnitude stays the rollback). Framewise was raised to match it in `.env`, and the inference worker was recreated:
+
+```
+QWEN4_SLOTS=8              # cap for every stage below (frame_model.workers / clamp_parallel)
+QWEN4_CONTEXT_SIZE=262144  # / slots = 32768 tokens per text request, as before
+FRAME_PARALLEL=8           # first frames at once, across cuts
+KEYFRAME_PARALLEL=4        # keyframe windows at once inside one cut (a 15-frame cut has 4 windows)
+SUBTITLE_READ_PARALLEL=8
+TEXT_JOB_CONCURRENCY=4     # one slot stays reserved for chat, so 3 text jobs at once
+```
+
+Raise `QWEN4_CONTEXT_SIZE` together with `QWEN4_SLOTS`, because `text_context_limit` divides one by the other. Radiance measured 340 tok/s for one request and 665 tok/s in total for four. Eight at once was **not measured**, and no full visual job has run with these values yet. The keyframe stage still works on one cut at a time (`keyframe_analysis.stage`), so `KEYFRAME_PARALLEL` above 4 gains nothing. **When rolling back to Magnitude**, set `QWEN4_SLOTS=4`, `QWEN4_CONTEXT_SIZE=131072`, `FRAME_PARALLEL=4`, `KEYFRAME_PARALLEL=2`, `SUBTITLE_READ_PARALLEL=4`, `TEXT_JOB_CONCURRENCY=2` and recreate the inference worker.

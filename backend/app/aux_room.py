@@ -11,6 +11,10 @@ ComfyUI in ``AUX_FREE_COMFYUI_URLS`` to unload its cached models (``POST /free``
 asks the aux worker to drop its kept models (a request file in ``DATA_DIR`` the idle worker reads within 2 s), then waits
 up to ``AUX_ROOM_WAIT_SECONDS`` for the memory to come back. It never fails a job: a card that stays short is logged and
 the job runs as before. Stdlib only; PyTorch is used when present to read the free memory.
+
+Since 2026-12-23 the aux worker calls it too, before each of its own jobs under the same lock, with ``ask_aux`` dropping
+its own kept models in place (``aux_worker.make_room_for``); ``subtitle_locate`` also retries once after an out-of-memory
+error, making room again first, because ComfyUI can load a model between the check and WeVisOne's load.
 """
 import json
 import logging
@@ -24,7 +28,10 @@ log = logging.getLogger('framewise.aux_room')
 
 REQUEST_FILE = '.aux-release-request'
 # Free VRAM (MB) each audio job wants before it starts. Transcription loads Community-1, Qwen3-ASR and its aligner.
-NEEDS_MB = {'transcribe': 8000, 'voice_sample': 3000, 'voice_resolver': 3000, 'vocals': 3000}
+# The aux worker's own jobs ask too (2026-12-23): WeVisOne for the subtitle strip reached 9.1 GB in the process while
+# loading, and failed beside ComfyUI's 6 GB; character detection failed beside ComfyUI's 13.8 GB on 2026-12-22.
+NEEDS_MB = {'transcribe': 8000, 'voice_sample': 3000, 'voice_resolver': 3000, 'vocals': 3000,
+            'subtitle_locate': 10500, 'character_detect': 3000}
 DEFAULT_NEED_MB = 4000
 
 
@@ -75,6 +82,11 @@ def release_requested_since(since):
     except (OSError, ValueError):
         return None
     return at if at > since else None
+
+
+def is_out_of_memory(exc):
+    """True for PyTorch's CUDA out-of-memory error (matched by name so this module needs no torch)."""
+    return type(exc).__name__ == 'OutOfMemoryError' or 'CUDA out of memory' in str(exc)
 
 
 def make_room(pipeline, *, measure=free_mb, free_comfy=free_comfyui, ask_aux=request_release,

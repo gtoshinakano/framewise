@@ -95,6 +95,15 @@ when no model is loaded). It then waits up to `AUX_ROOM_WAIT_SECONDS` (20) for t
 still short is logged and the job runs. A ComfyUI prompt that is running keeps its memory until it ends. Tests:
 `tests/test_aux_room.py`.
 
+**The aux worker's own jobs (2026-12-23).** The aux worker never made room for itself: a `subtitle_locate` job failed
+with "CUDA out of memory" while ComfyUI held 6.1 GB and WeVisOne had reached 9.1 GB during its load (a
+`character_detect` failed the same way on 2026-12-22 beside ComfyUI's 13.8 GB). Now `aux_worker.make_room_for(pipeline,
+runtime)` calls `aux_room.make_room` under the `aux` lock before every aux job, dropping the worker's own kept models in
+place instead of writing the request file. `NEEDS_MB` has `subtitle_locate` 10500 and `character_detect` 3000. Because
+ComfyUI can load a model between the check and WeVisOne's load, `subtitle_locate.process` makes room once more and
+retries once after an out-of-memory error. Verified live: 8920 MB free → 10808 MB after ComfyUI's `/free`, strip
+located on CUDA in 22.5 s.
+
 ## Voice track (2026-12-17)
 
 The audio worker also runs the `vocals` job (`backend/app/vocal_track.py`): Mel-Band RoFormer fp32 (about 0.9 GB of weights) separates an episode's voices from its music and effects for the line editor's waveform. It holds `aux_gpu` like transcription, loads the model for the job and frees it after (`release_gpu`). On the CPU one 8 s window takes about 19 s, so it is only practical on the RTX; `VOCALS_DEVICE` overrides the device.
