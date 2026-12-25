@@ -412,12 +412,13 @@ def validate(answer, ctx):
             continue
         before['end'] = after['start'] = edge
     repairs = []
+    shortest = min(MIN_BEAT, duration)  # a cut shorter than MIN_BEAT is one beat as long as the cut (Ep 6 cuts 100, 102: 0.17 s)
     if not errors:
         # Ep 6 cut 16: a good answer was refused three times for one 0.10 s beat between two anchors. The app folds a
         # beat shorter than MIN_BEAT into its longer neighbour (the edge between them goes; the other edges stay on
         # anchors) and keeps the short beat's intent after the neighbour's.
         while len(beats) > 1:
-            short = next((index for index, beat in enumerate(beats) if beat['end'] - beat['start'] < MIN_BEAT - 1e-6), None)
+            short = next((index for index, beat in enumerate(beats) if beat['end'] - beat['start'] < shortest - 1e-6), None)
             if short is None:
                 break
             sides = [index for index in (short - 1, short + 1) if 0 <= index < len(beats)]
@@ -431,7 +432,7 @@ def validate(answer, ctx):
             beats[into] = {'start': min(gone['start'], kept['start']), 'end': max(gone['end'], kept['end']), 'raw': raw}
             del beats[short]
     for number, beat in enumerate(beats, 1):
-        if beat['end'] - beat['start'] < MIN_BEAT - 1e-6:
+        if beat['end'] - beat['start'] < shortest - 1e-6:
             errors.append(f"Beat {number} ({beat['start']:.2f}-{beat['end']:.2f} s) is shorter than {MIN_BEAT} s; merge it with a neighbour.")
     line_ids = [line['line'] for line in ctx['lines']]
     given = {}

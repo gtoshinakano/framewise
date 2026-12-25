@@ -20,6 +20,7 @@ import base64
 import difflib
 import io
 import json
+import socket
 import os
 import re
 import sys
@@ -106,6 +107,7 @@ STATE = {'mode': None, 'episode': None, 'episode_name': None, 'from_cut': None, 
 # Budgets that keep a stuck session from circling (live run 4: 466 looks at five frames, F1 marked reviewed 15 times).
 LOOKS_PER_FRAME = int(os.environ.get('FW_LOOKS_PER_FRAME', '4'))
 LOOKS_PER_BLOCK = int(os.environ.get('FW_LOOKS_PER_BLOCK', '120'))
+LOOKS_PER_CUT = int(os.environ.get('FW_LOOKS_PER_CUT', '3'))  # a session over many cuts (Ep 6: 246 cuts ran out of looks at cut 100)
 SAME_REFUSAL = 2
 GUARD_THRESHOLD = float(os.environ.get('FW_GUARD_THRESHOLD', '0.3'))  # the two-people check: lower than a look, a refusal is cheap
 PLACES = {'characters': '/analysis/characters', 'targets': '/analysis/target-frames', 'voices': '/analysis', 'review': '/analysis'}
@@ -140,7 +142,8 @@ def api(method, path, body=None, params=None, raw=False, timeout=120):
         except (urllib.error.URLError, OSError) as exc:
             # the app is being recreated (Ep 6: an API redeploy refused connections for ~15 s and Hermes gave up its
             # session): a refused connection never reached the app, so it is waited out for a minute and sent again
-            if isinstance(getattr(exc, 'reason', exc), ConnectionRefusedError) and waited < RESTART_WAIT:
+            # a failed name lookup (chopper.local over mDNS, Ep 6) never reached the app either
+            if isinstance(getattr(exc, 'reason', exc), (ConnectionRefusedError, socket.gaierror)) and waited < RESTART_WAIT:
                 time.sleep(5)
                 waited += 5
                 continue
@@ -423,6 +426,13 @@ def tool_cut(args):
     return packet
 
 
+def look_budget():
+    """The looks this run may spend: a block's fixed budget, or for a session that owns cuts, LOOKS_PER_CUT per cut (never less)."""
+    if STATE.get('mode') == 'session' and STATE.get('own_cuts'):
+        return max(LOOKS_PER_BLOCK, LOOKS_PER_CUT * len(_numbers(STATE['own_cuts'])))
+    return LOOKS_PER_BLOCK
+
+
 def _budget_note():
     if STATE['mode'] != 'block':
         return {'note': 'Go on with what the person asked; when it is done, report and stop.'}
@@ -438,9 +448,9 @@ def tool_look(args):
         raise ToolError('Ask a question about the picture')
     where = (cut, str(args.get('frame') or surface), str(args.get('box') or ''))
     seen = STATE['looks_at'].get(where, 0)
-    if seen >= LOOKS_PER_FRAME or STATE['looks'] >= LOOKS_PER_BLOCK:
+    if seen >= LOOKS_PER_FRAME or STATE['looks'] >= look_budget():
         return {'refused': (f'You already looked at this picture {seen} times' if seen >= LOOKS_PER_FRAME else
-                            f'You used the block\'s {LOOKS_PER_BLOCK} looks') +
+                            f'You used this run\'s {look_budget()} looks') +
                 ': decide from what the earlier answers said, or leave it for the person and say so in your summary. '
                 'Asking again will not show anything new.', **_budget_note()}
     STATE['looks_at'][where] = seen + 1
@@ -643,7 +653,7 @@ def tool_refine_boxes(args):
             if not item.get('_action'):
                 continue  # nothing it could change (fits already, set by the person, a split, nothing found): no look spent
             where = (cut, frame, f"refine {item['box']}")
-            if STATE['looks_at'].get(where, 0) >= LOOKS_PER_FRAME or STATE['looks'] >= LOOKS_PER_BLOCK:
+            if STATE['looks_at'].get(where, 0) >= LOOKS_PER_FRAME or STATE['looks'] >= look_budget():
                 item['verified'] = 'skipped: look budget used'
                 continue
             STATE['looks_at'][where] = STATE['looks_at'].get(where, 0) + 1

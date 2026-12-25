@@ -818,6 +818,20 @@ def process_consistency_summary(job_id, owner):
             snapshot = job_inputs.JobInputs(conn, job, owner)
         values = snapshot.data
         if values.get('missing'):
+            from . import performance_beats, summary_queue
+            with db.connect() as conn:
+                conn.execute('BEGIN IMMEDIATE')
+                # Ep 6: the beats went stale (a speaker change) after the review was queued: write them first and wait
+                # for them instead of failing (EP5_FIXES A3 at run time; once only, a second miss fails as before).
+                beats = None
+                if not payload.get('beats_requeued') and summary_queue.beats_needed(conn, cut_id):
+                    beats = performance_beats.ensure_queued(conn, job['episode_id'], cut_id, {
+                        key: value for key, value in (payload.get('config') or {}).items() if key in ('text_provider', 'openrouter_model', 'local_thinking')})
+                if beats:
+                    conn.execute("UPDATE jobs SET payload_json=json_set(payload_json,'$.beats_requeued',json('true')) WHERE id=?", (job_id,))
+                    worker.defer_for_dependencies(conn, dict(conn.execute('SELECT * FROM jobs WHERE id=?', (job_id,)).fetchone()), owner, [beats], 'Waiting for performance beats')
+                    conn.execute("UPDATE jobs SET lease_owner=NULL,lease_until=NULL WHERE id=?", (job_id,))
+                    return
             with snapshot.publish(invalidate=False):
                 raise RuntimeError(values['missing'])
         current = values.get('base') or {}

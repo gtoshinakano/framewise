@@ -82,6 +82,24 @@ class StandaloneQwen4Test(unittest.TestCase):
             other = {**beats, 'payload_json': json.dumps({'cut_id': 'c2', 'text_provider': 'local'})}
             self.assertTrue(job_scopes.conflict(job_scopes.footprint(conn, visual, 'w1'), job_scopes.footprint(conn, other, 'w2')))
 
+    def test_a_job_waiting_on_a_visual_batch_starts_when_its_cut_is_done(self):
+        """Ep 6: beats queued behind a 137-cut visual job waited for all of it though their cut's keyframes were saved."""
+        from app import worker
+        visual = json.dumps({'workflow': 'single_cut_v2', 'cuts': [{'cut_id': 'c1'}, {'cut_id': 'c2'}]})
+        with db.connect() as conn:
+            conn.execute("INSERT INTO jobs(id,episode_id,pipeline,status,payload_json) VALUES ('v','e','analyze','running',?)", (visual,))
+            for job_id, cut in (('b1', 'c1'), ('b2', 'c2')):
+                conn.execute("INSERT INTO jobs(id,episode_id,pipeline,status,payload_json) VALUES (?,'e','performance_beats','queued',?)",
+                             (job_id, json.dumps({'cut_id': cut, 'depends_on': ['v']})))
+            ready = lambda: [row[0] for row in conn.execute(f"SELECT id FROM jobs WHERE pipeline='performance_beats' AND {worker.DEPENDENCIES_DONE} ORDER BY id")]
+            self.assertEqual(ready(), [])
+            conn.execute("INSERT INTO analysis_job_stages(id,job_id,cut_id,stage_key,label,status,started_at,last_seen_at) VALUES ('s1','v','c1','initial_frame','x','done',0,0)")
+            self.assertEqual(ready(), [])  # the keyframes of c1 are not saved yet
+            conn.execute("INSERT INTO analysis_job_stages(id,job_id,cut_id,stage_key,label,status,started_at,last_seen_at) VALUES ('s2','v','c1','keyframe_analysis','x','done',0,0)")
+            self.assertEqual(ready(), ['b1'])
+            conn.execute("UPDATE jobs SET status='failed' WHERE id='v'")
+            self.assertEqual(ready(), [])  # a job that failed holds its dependents (they are cancelled with it)
+
     def test_visual_stages_leave_slots_to_text_jobs(self):
         env = {'QWEN4_BASE_URL': 'http://standalone:8087', 'QWEN4_SLOTS': '8', 'TEXT_JOB_CONCURRENCY': '4'}
         with patch.dict(os.environ, env), patch.object(local_text_runtime, 'runtime', local_text_runtime.LocalTextRuntime()) as runtime:

@@ -460,7 +460,7 @@ checks still count, `is_checked`); a lines check also covers the other cuts whos
 a restarted agent (same `agent` name) takes its range back from its own earlier live run; the MCP waits out a refused
 connection for up to 60 s (an API redeploy ended Hermes's first run); the second ear drops Whisper's stock phrases
 (ご視聴ありがとうございました…), loops and impossibly fast text (`second_ear.unreliable`), and its FastAPI-free helpers
-are in `line_reading.py` (the aux worker has no FastAPI).
+are in `line_reading.py` (the aux worker has no FastAPI). A session's looks scale with its cuts: `FW_LOOKS_PER_CUT` (3) per owned cut, at least the block's 120.
 
 Undo is row by row for boxes, colours, frame reviews and candidates, and follows the revision chain for lines, so
 decisions undo newest first even when a later decision or Detect again touched the same run.

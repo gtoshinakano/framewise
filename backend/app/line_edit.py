@@ -67,7 +67,8 @@ def merge(conn, episode_id, segment_ids, text, speaker_label, character_context_
     first = rows[0]
     start, end = min(row['start_time'] for row in rows), max(row['end_time'] for row in rows)
     new_id = str(uuid.uuid4())
-    _insert(conn, first, new_id, start=start, end=end, text=text.strip(), speaker_label=speaker_label, character_context_id=character_context_id,
+    # speaker_label '' = no diarization label (Ep 6 cut 236: merging lines of two labels answered 500)
+    _insert(conn, first, new_id, start=start, end=end, text=text.strip(), speaker_label=speaker_label or '', character_context_id=character_context_id,
             words=words, speaker_source=first['speaker_source'] if same_speaker else (speaker_source or 'manual'),
             confidence=first['confidence'] if same_speaker else confidence, origin=origin)
     for row in rows:

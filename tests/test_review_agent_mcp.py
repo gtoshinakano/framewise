@@ -168,6 +168,14 @@ class ErgonomicsTest(Session):
         self.assertNotIn('k40', skipped)
         self.assertTrue(any('not marked right' in (entry.get('note') or '') for entry in answer['left']), answer)
 
+    def test_a_session_over_many_cuts_has_looks_for_them(self):
+        mcp.STATE.update(mode='session', own_cuts='61-306')
+        self.assertEqual(mcp.look_budget(), 3 * 246)
+        mcp.STATE.update(own_cuts='2-5')
+        self.assertEqual(mcp.look_budget(), mcp.LOOKS_PER_BLOCK)
+        mcp.STATE.update(mode='block')
+        self.assertEqual(mcp.look_budget(), mcp.LOOKS_PER_BLOCK)
+
     def test_a_session_marks_itself_active_at_most_once_a_minute(self):
         mcp.STATE.update(mode='session', run_id='r1', alive_at=0)
         with mock.patch.object(mcp, 'api') as api:
@@ -249,8 +257,10 @@ class ErgonomicsTest(Session):
 
         def urlopen(request, timeout=None):
             calls.append(1)
-            if len(calls) < 3:
+            if len(calls) == 1:
                 raise urllib.error.URLError(ConnectionRefusedError(111, 'refused'))
+            if len(calls) == 2:  # Ep 6: chopper.local did not resolve once
+                raise urllib.error.URLError(mcp.socket.gaierror(-2, 'Name or service not known'))
             return Response()
         with mock.patch.object(mcp.urllib.request, 'urlopen', urlopen), mock.patch.object(mcp.time, 'sleep', lambda s: None):
             self.assertEqual(mcp.api('GET', '/api/health'), {'ok': True})

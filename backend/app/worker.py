@@ -204,8 +204,14 @@ TEXT_PIPELINES = job_kinds.pipelines_for('text')
 # The provider a text job was queued with: ``regen`` keeps it at the top of its payload, the others in ``config``.
 JOB_TEXT_PROVIDER_SQL = "COALESCE(json_extract(jobs.payload_json,'$.text_provider'), json_extract(jobs.payload_json,'$.config.text_provider'), 'openrouter')"
 REMOTE_OWNER = job_scopes.REMOTE_OWNER
+# A dependency is done when its job is, or (Ep 6) when it is a running multi-cut visual job that has finished every stage
+# of this job's own cut: its results are saved per cut, so the beats of cut 61 need not wait for cut 197's keyframes.
 DEPENDENCIES_DONE = """NOT EXISTS (SELECT 1 FROM json_each(jobs.payload_json,'$.depends_on') parent
-    LEFT JOIN jobs dep ON dep.id=parent.value WHERE dep.id IS NULL OR dep.status!='done')"""
+    LEFT JOIN jobs dep ON dep.id=parent.value WHERE dep.id IS NULL OR (dep.status!='done' AND NOT (
+        dep.pipeline='analyze' AND dep.status='running' AND json_extract(jobs.payload_json,'$.cut_id') IS NOT NULL
+        AND (SELECT count(DISTINCT stage.stage_key) FROM analysis_job_stages stage WHERE stage.job_id=dep.id
+             AND stage.cut_id=json_extract(jobs.payload_json,'$.cut_id') AND stage.status='done')
+            >= COALESCE(json_array_length(dep.payload_json,'$.stages'), %d))))""" % len(job_kinds.DEFAULT_STAGES)
 
 
 def claim_job(pipelines=None, remote_only=(), local_provider_only=False, remote_lane=False, local_text_slot=True):

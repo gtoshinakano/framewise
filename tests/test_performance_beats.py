@@ -145,6 +145,16 @@ class BeatsTest(unittest.TestCase):
         self.assertEqual(len(out['app_repairs']), 1)
         self.assertNotIn('app_repairs', beats.validate(answer(('S1', 'S2')), ctx))
 
+    def test_a_cut_shorter_than_a_beat_is_one_beat(self):
+        # Ep 6 cuts 100 and 102: 0.17 s flashes failed three answers on the 0.2 s minimum
+        self.seed()
+        _, ctx, _ = self.gather()
+        ctx = {**ctx, 'duration': 0.17, 'anchors': [0.0, 0.17], 'lines': []}
+        one = answer(())
+        one['beats'] = [{**one['beats'][0], 'start': 0, 'end': 0.17}]
+        out = beats.validate(one, ctx)
+        self.assertEqual([(beat['start'], beat['end']) for beat in out['beats']], [(0.0, 0.17)])
+
     def test_validator_sentences_go_back_to_the_model(self):
         self.seed()
         _, ctx, _ = self.gather()
@@ -292,6 +302,26 @@ class StaleBeatsFirstTest(unittest.TestCase):
         with db.connect() as conn:
             summary_queue.prerequisites(conn, 'e', 'c1', {})
         self.assertEqual(db.one("SELECT COUNT(*) AS n FROM jobs WHERE pipeline='performance_beats'")['n'], 1)
+
+    def test_beats_gone_stale_after_queueing_put_the_review_back_behind_them(self):
+        # Ep 6: a speaker change between queueing and running failed the review; it now waits for new beats once
+        self.seed()
+        self.beats_result()
+        self.client.post('/api/episodes/e/consistency-summaries?from_cut=1&to_cut=1')
+        review = db.one("SELECT id FROM jobs WHERE pipeline='consistency_summary'")['id']
+        with db.connect() as conn:
+            conn.execute("UPDATE analysis_results SET stale_reason='Speaker changed' WHERE id='beats'")
+            conn.execute("UPDATE jobs SET status='running',lease_owner='w',lease_until=datetime('now','+60 seconds') WHERE id=?", (review,))
+        inference_worker.process_consistency_summary(review, 'w')
+        job = db.one('SELECT status,stage,lease_owner,payload_json FROM jobs WHERE id=?', (review,))
+        self.assertEqual((job['status'], job['stage'], job['lease_owner']), ('queued', 'Waiting for performance beats', None))
+        beats_job = db.one("SELECT id FROM jobs WHERE pipeline='performance_beats'")['id']
+        self.assertIn(beats_job, json.loads(job['payload_json'])['depends_on'])
+        # a second miss fails as before instead of waiting forever
+        with db.connect() as conn:
+            conn.execute("UPDATE jobs SET status='running',lease_owner='w',lease_until=datetime('now','+60 seconds') WHERE id=?", (review,))
+        inference_worker.process_consistency_summary(review, 'w')
+        self.assertEqual(db.one('SELECT status FROM jobs WHERE id=?', (review,))['status'], 'failed')
 
     def test_current_beats_queue_nothing_more(self):
         self.seed()

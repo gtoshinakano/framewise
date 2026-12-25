@@ -226,6 +226,15 @@ class EditTest(Base):
         self.assertEqual(self.undo_run()['conflicts'], [])
         self.assertEqual([r['text'] for r in current() if 16 < r['start_time'] < 18.5], ['ね', 'そうだね'])
 
+    def test_merge_of_lines_with_two_diarization_labels(self):
+        # Ep 6 cut 236: the merge answered 500 (speaker_label NOT NULL); the merged line has no label
+        with db.connect() as conn:
+            labels = [row[0] for row in conn.execute("SELECT speaker_label FROM transcript_segments WHERE start_time>16 AND start_time<18.5 ORDER BY start_time")]
+            conn.execute("UPDATE transcript_segments SET speaker_label='SPEAKER_09' WHERE start_time>17 AND start_time<18.5")
+        answer = self.act([{'do': 'merge', 'lines': ['L3', 'L4'], 'character': 'Mai'}])
+        self.assertEqual(answer['refused'], [], labels)
+        self.assertEqual(db.one("SELECT speaker_label FROM transcript_segments WHERE start_time=16.5 AND superseded_by IS NULL")['speaker_label'], '')
+
     def test_merge_refuses_far_or_non_neighbouring_lines(self):
         self.assertIn('another line', self.act([{'do': 'merge', 'lines': ['L1', 'L3']}])['refused'][0]['reason'])
         with db.connect() as conn:
